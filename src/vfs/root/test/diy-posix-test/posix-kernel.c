@@ -863,19 +863,19 @@ static void test_record_lock_ownership(void) {
           child->lock_owner != parent->lock_owner,
           "actual fork assigns an independent lock owner");
     CHECK(posix_kernel_record_lock(child, fd, POSIX_F_SETLKW, &lock) == -POSIX_EAGAIN &&
-          child->wait.active && child->wait.lock_file == file,
+          posix_kernel_thread(child)->wait.active && posix_kernel_thread(child)->wait.lock_file == file,
           "blocking interest retains the original inode");
     uint32_t waiting_refs = file->refs;
-    uint64_t generation = child->wait.generation;
-    CHECK(child->wait.lock_start == 0 && child->wait.lock_end == 3 &&
-          child->wait.lock_type == POSIX_F_WRLCK &&
+    uint64_t generation = posix_kernel_thread(child)->wait.generation;
+    CHECK(posix_kernel_thread(child)->wait.lock_start == 0 && posix_kernel_thread(child)->wait.lock_end == 3 &&
+          posix_kernel_thread(child)->wait.lock_type == POSIX_F_WRLCK &&
           posix_kernel_wait_poll(child) == POSIX_WAIT_BLOCKED,
           "wait owns normalized range independent of guest bytes");
     scratch = posix_kernel_clone(child);
-    CHECK(scratch && !scratch->wait.active && !scratch->wait.lock_file,
+    CHECK(scratch && !posix_kernel_thread(scratch)->wait.active && !posix_kernel_thread(scratch)->wait.lock_file,
           "clone never copies a pending lock continuation reference");
     posix_kernel_destroy(scratch);
-    CHECK(file->refs == waiting_refs && child->wait.generation == generation &&
+    CHECK(file->refs == waiting_refs && posix_kernel_thread(child)->wait.generation == generation &&
           posix_kernel_wait_poll(child) == POSIX_WAIT_BLOCKED,
           "scratch teardown preserves original wait interest");
     lock.type = POSIX_F_UNLCK;
@@ -884,7 +884,7 @@ static void test_record_lock_ownership(void) {
           "raw wait becomes ready after owner unlock");
     lock.type = 123; lock.whence = 123; lock.start = INT64_MAX;
     CHECK(posix_kernel_record_lock(child, fd, POSIX_F_SETLKW, &lock) == 0 &&
-          !child->wait.active && !child->wait.lock_file && file->lock_count == 1,
+          !posix_kernel_thread(child)->wait.active && !posix_kernel_thread(child)->wait.lock_file && file->lock_count == 1,
           "resume uses copied interest and releases its wait reference");
     posix_kernel_close_all_fds(child);
     CHECK(file->lock_count == 0, "exit close releases the child record");
@@ -920,7 +920,7 @@ static void test_record_lock_ownership(void) {
     waiting_refs = file->refs;
     file->refs = UINT32_MAX;
     CHECK(posix_kernel_record_lock(child, fd, POSIX_F_SETLKW, &lock) == -POSIX_ENOLCK &&
-          file->refs == UINT32_MAX && !child->wait.active,
+          file->refs == UINT32_MAX && !posix_kernel_thread(child)->wait.active,
           "wait rejects a saturated retained inode without publishing interest");
     file->refs = waiting_refs;
     CHECK(posix_kernel_record_lock(child, fd, POSIX_F_SETLKW, &lock) == -POSIX_EAGAIN,
@@ -929,7 +929,7 @@ static void test_record_lock_ownership(void) {
     CHECK(posix_kernel_wait_poll(child) == POSIX_WAIT_READY,
           "closed descriptor wakes for revalidation");
     CHECK(posix_kernel_record_lock(child, fd, POSIX_F_SETLKW, &lock) == -POSIX_EBADF &&
-          !child->wait.active && !child->wait.lock_file,
+          !posix_kernel_thread(child)->wait.active && !posix_kernel_thread(child)->wait.lock_file,
           "descriptor revalidation cancels the retained interest");
     posix_kernel_destroy(child);
     CHECK(file->lock_count == 1, "child descriptor teardown preserves parent record");
@@ -988,29 +988,29 @@ static void test_child_deadline_ownership(void) {
     CHECK(parent != NULL, "deadline ownership parent");
     if (!parent) return;
     CHECK(posix_kernel_wait_until(parent, UINT64_MAX) == -POSIX_ENOSYS &&
-          !parent->wait.active, "missing clock cannot register a child deadline");
+          !posix_kernel_thread(parent)->wait.active, "missing clock cannot register a child deadline");
     uint64_t now = 42;
     posix_kernel_set_clock(parent, test_clock_now, &now);
     CHECK(posix_kernel_alarm(parent, 1) == 0, "independent parent alarm");
     CHECK(posix_kernel_wait_until(parent, 100) == -POSIX_EAGAIN,
           "register child deadline");
-    uint64_t generation = parent->wait.generation;
+    uint64_t generation = posix_kernel_thread(parent)->wait.generation;
     CHECK(posix_kernel_wait_until(parent, 100) == -POSIX_EAGAIN &&
-          parent->wait.generation == generation, "retry retains the wait token");
+          posix_kernel_thread(parent)->wait.generation == generation, "retry retains the wait token");
     posix_kernel *child = posix_kernel_clone(parent);
     CHECK(child != NULL, "deadline ownership clone");
     if (child) {
-        CHECK(!child->wait.active && child->alarm_active &&
+        CHECK(!posix_kernel_thread(child)->wait.active && child->alarm_active &&
               child->alarm_deadline_ns == parent->alarm_deadline_ns,
               "transaction clone drops wait token and preserves independent alarm");
         posix_kernel_destroy(child);
     }
     posix_kernel_cancel_wait(parent);
-    CHECK(!parent->wait.active && parent->alarm_active &&
+    CHECK(!posix_kernel_thread(parent)->wait.active && parent->alarm_active &&
           parent->alarm_deadline_ns == 1000000042,
           "cancelling child wait preserves alarm ownership");
     now = 100;
-    CHECK(posix_kernel_wait_until(parent, 100) == 0 && !parent->wait.active,
+    CHECK(posix_kernel_wait_until(parent, 100) == 0 && !posix_kernel_thread(parent)->wait.active,
           "expired child deadline leaves no wait token");
     posix_kernel_alarm(parent, 0);
     now = UINT64_MAX - 1;
@@ -1033,13 +1033,13 @@ static void test_status_wait_ownership(void) {
     CHECK(result == 0, "status ownership pipe");
     if (result) { posix_kernel_destroy(parent); return; }
     CHECK(posix_kernel_read(parent, fds[0], &byte, 1) == -POSIX_EAGAIN &&
-          parent->wait.active, "blocking raw read registers a wait");
-    uint64_t generation = parent->wait.generation;
+          posix_kernel_thread(parent)->wait.active, "blocking raw read registers a wait");
+    uint64_t generation = posix_kernel_thread(parent)->wait.generation;
     CHECK(posix_kernel_set_status_flags(parent, fds[0], POSIX_O_NONBLOCK) == 0 &&
-          parent->wait.active && parent->wait.generation == generation,
+          posix_kernel_thread(parent)->wait.active && posix_kernel_thread(parent)->wait.generation == generation,
           "status mutation does not replace an existing wait token");
     CHECK(posix_kernel_read(parent, fds[0], &byte, 1) == -POSIX_EAGAIN &&
-          !parent->wait.active, "nonblocking retry cancels the old wait");
+          !posix_kernel_thread(parent)->wait.active, "nonblocking retry cancels the old wait");
     posix_kernel *child = posix_kernel_clone(parent);
     CHECK(child && child->fds[fds[0]].ofd == parent->fds[fds[0]].ofd,
           "fork shares the status-bearing description");
@@ -1050,7 +1050,7 @@ static void test_status_wait_ownership(void) {
         posix_kernel_destroy(child);
     }
     CHECK(posix_kernel_read(parent, fds[0], &byte, 1) == -POSIX_EAGAIN &&
-          parent->wait.active && parent->wait.generation != generation,
+          posix_kernel_thread(parent)->wait.active && posix_kernel_thread(parent)->wait.generation != generation,
           "restored blocking mode registers a fresh wait");
     posix_kernel_cancel_wait(parent);
     posix_termios termios;
@@ -1061,20 +1061,20 @@ static void test_status_wait_ownership(void) {
           "host seeds partial VMIN input");
     uint8_t buffer[4];
     CHECK(posix_kernel_read(parent, 0, buffer, sizeof(buffer)) == -POSIX_EAGAIN &&
-          parent->wait.active && parent->wait.read_minimum == 3 &&
+          posix_kernel_thread(parent)->wait.active && posix_kernel_thread(parent)->wait.read_minimum == 3 &&
           (posix_kernel_query_readiness(parent, 0) & POSIX_POLL_IN) &&
           posix_kernel_wait_poll(parent) == POSIX_WAIT_BLOCKED,
           "READ copies its minimum independently of ordinary SELECT readiness");
     CHECK(posix_kernel_set_status_flags(parent, 0, POSIX_O_NONBLOCK) == 0 &&
           posix_kernel_read(parent, 0, &byte, 1) == 1 && byte == 'x' &&
           posix_kernel_read(parent, 0, &byte, 1) == -POSIX_EAGAIN &&
-          !parent->wait.active && !parent->wait.read_minimum,
+          !posix_kernel_thread(parent)->wait.active && !posix_kernel_thread(parent)->wait.read_minimum,
           "nonblocking terminal bypasses VMIN and clears the read token");
     (void)posix_kernel_set_status_flags(parent, 0, 0);
     int fd = posix_kernel_attach_stream(parent, 10, 0, 1, -1, 0);
     CHECK(fd == 0 && posix_kernel_set_status_flags(parent, 10, POSIX_O_NONBLOCK) == 0 &&
           posix_kernel_read(parent, 10, &byte, 1) == -POSIX_EAGAIN &&
-          !parent->wait.active, "nonblocking stream has no read token");
+          !posix_kernel_thread(parent)->wait.active, "nonblocking stream has no read token");
     posix_path_metadata metadata = {POSIX_NODE_REGULAR, 0666, 0, 0, 1, 99, 0, 0};
     int regular_fd = -1;
     if (!posix_kernel_path_add_data(parent, "/status", &metadata, (const uint8_t *)"x", 1))
@@ -1103,7 +1103,212 @@ static void test_status_wait_ownership(void) {
     posix_kernel_destroy(parent);
 }
 
+/* These saved-ID states cannot yet be established through set-ID exec,
+ * so retain direct kernel checks alongside the public compiled gate. */
+static void test_credentials(void) {
+    posix_kernel *kernel=posix_kernel_create(0);
+    CHECK(kernel!=NULL,"credential kernel allocation");
+    if(!kernel)return;
+    CHECK(posix_kernel_credentials(kernel,WASTE_CREDENTIAL_REAL_UID,0)==0,"root real UID");
+    CHECK(posix_kernel_credentials(kernel,99,0)==-POSIX_EINVAL,"unknown credential operation");
+    uint32_t groups[]={12,27,0x80000000u};
+    CHECK(posix_kernel_set_groups(kernel,3,groups)==0&&kernel->supplementary_count==3,"publish groups");
+    uint32_t invalid[]={99,UINT32_MAX};
+    CHECK(posix_kernel_set_groups(kernel,2,invalid)==-POSIX_EINVAL&&kernel->supplementary_count==3&&
+          !memcmp(kernel->supplementary_groups,groups,sizeof(groups)),"invalid group leaves old vector");
+    CHECK(posix_kernel_set_groups(kernel,WASTE_SUPPLEMENTARY_GROUP_MAX+1,NULL)==-POSIX_EINVAL,"group count bound");
+    CHECK(posix_kernel_set_groups(kernel,1,NULL)==-POSIX_EFAULT,"group pointer guard");
+    posix_kernel *clone=posix_kernel_clone(kernel);
+    CHECK(clone!=NULL,"credential clone");
+    if(clone){
+        CHECK(posix_kernel_credentials(clone,WASTE_CREDENTIAL_SET_GID,77)==0&&clone->real_gid==77&&clone->saved_gid==77,"root gid sets all IDs");
+        CHECK(posix_kernel_set_groups(clone,0,NULL)==0&&kernel->supplementary_count==3,"cloned group vector private");
+        CHECK(posix_kernel_credentials(clone,WASTE_CREDENTIAL_SET_UID,1000)==0&&clone->real_uid==1000&&clone->saved_uid==1000,"root uid sets all IDs");
+        CHECK(kernel->uid==0&&kernel->gid==0,"clone leaves parent credentials");
+        CHECK(posix_kernel_credentials(clone,WASTE_CREDENTIAL_SET_UID,0)==-POSIX_EPERM&&clone->uid==1000,"dropped root cannot return");
+        CHECK(posix_kernel_set_groups(clone,1,groups)==-POSIX_EPERM,"group update privileged");
+        clone->real_uid=1000;clone->saved_uid=2000;clone->uid=1500;
+        CHECK(posix_kernel_credentials(clone,WASTE_CREDENTIAL_SET_UID,2000)==0&&clone->uid==2000&&
+              clone->real_uid==1000&&clone->saved_uid==2000,"unprivileged saved UID transition");
+        CHECK(posix_kernel_credentials(clone,WASTE_CREDENTIAL_SET_UID,1000)==0&&clone->uid==1000,"unprivileged real UID transition");
+        CHECK(posix_kernel_credentials(clone,WASTE_CREDENTIAL_SET_UID,UINT32_MAX)==-POSIX_EINVAL&&clone->uid==1000,"invalid UID rollback");
+        clone->real_gid=5;clone->saved_gid=6;clone->gid=7;
+        CHECK(posix_kernel_credentials(clone,WASTE_CREDENTIAL_SET_GID,6)==0&&clone->gid==6&&clone->real_gid==5&&clone->saved_gid==6,"unprivileged saved GID transition");
+        CHECK(posix_kernel_credentials(clone,WASTE_CREDENTIAL_SET_GID,99)==-POSIX_EPERM&&clone->gid==6,"GID privilege rejection");
+        clone->uid=1500;
+        posix_kernel_exec_credentials(clone);
+        CHECK(clone->saved_uid==1500&&clone->real_uid==1000&&clone->saved_gid==6&&clone->real_gid==5,"exec saves effective IDs without replacing real IDs");
+        posix_kernel_destroy(clone);
+    }
+    posix_kernel_destroy(kernel);
+}
+
+static void test_descriptor_limits(void) {
+    posix_kernel *kernel=posix_kernel_create(1);
+    CHECK(kernel!=NULL,"resource kernel creation");
+    if(!kernel)return;
+    uint64_t current=91,maximum=92;
+    CHECK(posix_kernel_getrlimit(kernel,WASTE_RLIMIT_NPROC,&current,&maximum)==0&&
+          current==UINT64_MAX&&maximum==UINT64_MAX,"task limits default independently to infinity");
+    CHECK(posix_kernel_getrlimit(kernel,WASTE_RLIMIT_NPROC,NULL,&maximum)==-POSIX_EFAULT,"task query output guard");
+    CHECK(posix_kernel_setrlimit(kernel,WASTE_RLIMIT_NPROC,3,2)==-POSIX_EINVAL&&
+          kernel->nproc_cur==UINT64_MAX&&kernel->nproc_max==UINT64_MAX,"invalid task tuple preserves state");
+    CHECK(posix_kernel_setrlimit(kernel,WASTE_RLIMIT_NPROC,0,UINT64_MAX)==0,"zero task soft bound and unsigned infinity");
+    CHECK(posix_kernel_getrlimit(kernel,WASTE_RLIMIT_NOFILE,&current,&maximum)==0&&
+          current==POSIX_KERNEL_FD_MAX&&maximum==POSIX_KERNEL_FD_MAX,"physical descriptor defaults");
+    current=91;maximum=92;
+    CHECK(posix_kernel_getrlimit(kernel,WASTE_RLIMIT_STACK,&current,&maximum)==0&&
+          current==UINT64_MAX&&maximum==UINT64_MAX,"stack limits default independently to infinity");
+    current=91;maximum=92;
+    CHECK(posix_kernel_getrlimit(kernel,WASTE_RLIMIT_DATA,&current,&maximum)==0&&
+          current==UINT64_MAX&&maximum==UINT64_MAX&&
+          posix_kernel_getrlimit(kernel,WASTE_RLIMIT_AS,&current,&maximum)==0&&
+          current==UINT64_MAX&&maximum==UINT64_MAX&&
+          posix_kernel_getrlimit(kernel,WASTE_RLIMIT_RSS,&current,&maximum)==0&&
+          current==UINT64_MAX&&maximum==UINT64_MAX,
+          "data, address-space and resident limits default independently to infinity");
+    current=91;maximum=92;
+    CHECK(posix_kernel_getrlimit(kernel,WASTE_RLIMIT_CORE,&current,&maximum)==0&&
+          current==0&&maximum==0&&
+          posix_kernel_setrlimit(kernel,WASTE_RLIMIT_CORE,0,0)==0&&
+          posix_kernel_setrlimit(kernel,WASTE_RLIMIT_CORE,0,1)==-POSIX_EPERM&&
+          posix_kernel_setrlimit(kernel,WASTE_RLIMIT_CORE,1,0)==-POSIX_EINVAL,
+          "core limit is fixed at zero and rejects non-zero maximum even for root");
+    current=91;maximum=92;
+    CHECK(posix_kernel_getrlimit(kernel,WASTE_RLIMIT_CPU,&current,&maximum)==-POSIX_ENOSYS&&
+          current==91&&maximum==92,"unimplemented class preserves output");
+    CHECK(posix_kernel_getrlimit(kernel,99,NULL,NULL)==-POSIX_EINVAL,"unknown resource selector");
+    CHECK(posix_kernel_getrlimit(kernel,WASTE_RLIMIT_NOFILE,NULL,&maximum)==-POSIX_EFAULT,"resource output guard");
+    CHECK(posix_kernel_setrlimit(kernel,WASTE_RLIMIT_CPU,1,2)==-POSIX_ENOSYS,"unimplemented resource setter");
+    CHECK(posix_kernel_setrlimit(kernel,WASTE_RLIMIT_NOFILE,10,9)==-POSIX_EINVAL,"soft exceeds hard rollback");
+    CHECK(posix_kernel_setrlimit(kernel,WASTE_RLIMIT_NOFILE,10,UINT64_MAX)==-POSIX_EPERM,"physical descriptor ceiling");
+    int fd=posix_kernel_open(kernel,(const uint8_t *)"/dev/null",9,POSIX_O_RDWR,0);
+    CHECK(fd==3&&posix_kernel_dup2(kernel,fd,10)==10,"retain high descriptor before reducing limit");
+    posix_ofd *high=kernel->fds[10].ofd;
+    CHECK(posix_kernel_dup2(kernel,fd,POSIX_KERNEL_FD_MAX)==-POSIX_EBADF,"dup2 physical boundary error");
+    CHECK(posix_kernel_dup2(kernel,fd,-1)==-POSIX_EBADF,"dup2 negative target error");
+    CHECK(posix_kernel_setrlimit(kernel,WASTE_RLIMIT_NOFILE,4,32)==0,"publish lower descriptor limit");
+    CHECK(posix_kernel_dup(kernel,fd)==-POSIX_EMFILE,"dup obeys soft limit");
+    CHECK(posix_kernel_dupfd(kernel,fd,4,0)==-POSIX_EINVAL,"F_DUPFD minimum at limit");
+    CHECK(posix_kernel_dup2(kernel,fd,10)==-POSIX_EBADF&&kernel->fds[10].ofd==high,"dup2 rejects target without closing it");
+    CHECK(posix_kernel_dup2(kernel,10,10)==10,"same descriptor noop above new soft limit");
+    CHECK(posix_kernel_write(kernel,10,"x",1)==1,"existing high descriptor remains usable");
+    int fds[2]={91,92};
+    CHECK(posix_kernel_pipe(kernel,fds)==-POSIX_EMFILE&&fds[0]==91&&fds[1]==92,"pipe failure preserves output");
+    CHECK(posix_kernel_open(kernel,(const uint8_t *)"/tmp/limit",10,POSIX_O_CREAT|POSIX_O_RDWR,0600)==-POSIX_EMFILE,"create obeys descriptor admission");
+    posix_path_metadata metadata;
+    CHECK(posix_kernel_path_stat(kernel,(const uint8_t *)"/tmp/limit",10,1,&metadata)==-POSIX_ENOENT,"failed admission creates no pathname");
+    uint32_t objects=kernel->shm_namespace->count;
+    CHECK(posix_kernel_shm_open(kernel,(const uint8_t *)"/limit",6,POSIX_O_CREAT|POSIX_O_RDWR,0600)==-POSIX_EMFILE&&
+          kernel->shm_namespace->count==objects,"failed shm admission creates no object");
+    CHECK(posix_kernel_setrlimit(kernel,WASTE_RLIMIT_NOFILE,6,32)==0,"raise soft limit within hard limit");
+    int spare=posix_kernel_open(kernel,(const uint8_t *)"/dev/null",9,POSIX_O_RDWR,0);
+    CHECK(spare==4,"allocation reuses allowed low descriptor");
+    CHECK(posix_kernel_pipe(kernel,fds)==-POSIX_EMFILE&&!kernel->fds[5].ofd,"two-ended pipe admission is atomic");
+    CHECK(posix_kernel_setrlimit(kernel,WASTE_RLIMIT_NOFILE,0,64)==0,"root raises hard limit within physical bound");
+    CHECK(posix_kernel_open(kernel,(const uint8_t *)"/dev/null",9,0,0)==-POSIX_EMFILE,"zero soft limit admits nothing");
+    posix_kernel *child=posix_kernel_clone(kernel);
+    CHECK(child&&child->nofile_cur==0&&child->nofile_max==64,"clone inherits resource tuple");
+    if(child){
+        CHECK(child->nproc_cur==0&&child->nproc_max==UINT64_MAX,"clone inherits task tuple");
+        CHECK(posix_kernel_setrlimit(child,WASTE_RLIMIT_NPROC,2,3)==0&&
+              kernel->nproc_cur==0&&kernel->nproc_max==UINT64_MAX,"cloned task tuple remains private");
+        CHECK(posix_kernel_setrlimit(child,WASTE_RLIMIT_NOFILE,4,4)==0&&kernel->nofile_cur==0&&kernel->nofile_max==64,"child limit update remains private");
+        CHECK(posix_kernel_set_credentials(child,1000,1000)==0,"resource privilege fixture");
+        CHECK(posix_kernel_setrlimit(child,WASTE_RLIMIT_NPROC,2,UINT64_MAX)==-POSIX_EPERM&&
+              child->nproc_cur==2&&child->nproc_max==3,"task hard raise requires privilege");
+        CHECK(posix_kernel_setrlimit(child,WASTE_RLIMIT_NPROC,3,3)==0&&
+              posix_kernel_setrlimit(child,WASTE_RLIMIT_NPROC,1,1)==0&&
+              posix_kernel_setrlimit(child,WASTE_RLIMIT_NPROC,2,2)==-POSIX_EPERM,
+              "unprivileged task soft changes and irreversible hard reduction");
+        CHECK(posix_kernel_setrlimit(child,WASTE_RLIMIT_NOFILE,4,64)==-POSIX_EPERM&&child->nofile_max==4,"unprivileged hard raise rejected");
+        CHECK(posix_kernel_setrlimit(child,WASTE_RLIMIT_NOFILE,2,4)==0&&
+              posix_kernel_setrlimit(child,WASTE_RLIMIT_NOFILE,4,4)==0,"unprivileged soft changes within hard bound");
+        CHECK(posix_kernel_setrlimit(child,WASTE_RLIMIT_NOFILE,2,2)==0&&
+              posix_kernel_setrlimit(child,WASTE_RLIMIT_NOFILE,3,3)==-POSIX_EPERM,"unprivileged hard decrease is irreversible");
+        posix_kernel_destroy(child);
+    }
+    CHECK(posix_kernel_close(kernel,10)==0,"existing high descriptor can close after reduction");
+    posix_kernel_destroy(kernel);
+}
+
+static void test_wide_file_positions(void) {
+    posix_kernel *k = posix_kernel_create(0);
+    const char *path = "/tmp/wide-positions";
+    int fd = posix_kernel_open(k, (const uint8_t *)path, strlen(path), POSIX_O_CREAT | POSIX_O_RDWR, 0600);
+    CHECK(k && fd >= 0, "wide position setup");
+    if (!k || fd < 0) { posix_kernel_destroy(k); return; }
+    const int64_t big = INT64_C(0x100000003);
+    int64_t position = -1;
+    CHECK(posix_kernel_write(k, fd, "abcdef", 6) == 6, "create real file payload");
+    CHECK(posix_kernel_lseek(k, fd, big, 0, &position) == 0 && position == big,
+          "seek beyond 32-bit address and signed-offset ranges without allocating");
+    int alias = posix_kernel_dup(k, fd);
+    CHECK(alias >= 0 && k->fds[alias].ofd == k->fds[fd].ofd, "dup retains the same wide cursor");
+    uint8_t bytes[8] = {0};
+    CHECK(posix_kernel_read(k, alias, bytes, sizeof(bytes)) == 0, "wide cursor reads EOF");
+    CHECK(posix_kernel_pwrite(k, alias, "XY", 2, 2) == 2 && k->fds[fd].ofd->regular.offset == (uint64_t)big,
+          "positional write preserves the duplicate cursor");
+    CHECK(posix_kernel_pread(k, fd, bytes, sizeof(bytes), 0) == 6 && !memcmp(bytes, "abXYef", 6),
+          "positional read returns a short EOF prefix");
+    CHECK(posix_kernel_set_status_flags(k, fd, POSIX_O_APPEND) == 0 &&
+          posix_kernel_pwrite(k, fd, "Q", 1, 0) == 1 &&
+          posix_kernel_pread(k, alias, bytes, 1, 0) == 1 && bytes[0] == 'Q',
+          "explicit writes ignore O_APPEND and preserve file length");
+    CHECK(posix_kernel_seek(k, fd, 0, 1, INT32_MAX, &position) == -POSIX_EOVERFLOW &&
+          k->fds[fd].ofd->regular.offset == (uint64_t)big && position == big,
+          "narrow result overflow cannot commit a changed cursor");
+    CHECK(posix_kernel_lseek(k, fd, INT64_MAX, 1, &position) == -POSIX_EOVERFLOW &&
+          k->fds[fd].ofd->regular.offset == (uint64_t)big, "relative seek addition is checked");
+    CHECK(posix_kernel_lseek(k, fd, INT64_MAX, 0, &position) == 0 && position == INT64_MAX,
+          "largest signed wide position is representable");
+    CHECK(posix_kernel_pwrite(k, fd, "!", 1, INT64_MAX) == -POSIX_EFBIG,
+          "write end overflow fails before allocation");
+    CHECK(posix_kernel_lseek(k, fd, INT64_MIN, 1, &position) == -POSIX_EINVAL &&
+          k->fds[fd].ofd->regular.offset == INT64_MAX, "negative seek failure preserves cursor");
+    CHECK(posix_kernel_pwrite(k, fd, NULL, 0, INT64_MAX) == 0 &&
+          k->fds[fd].ofd->regular.file->data_capacity == 6, "zero write cannot extend a file");
+    CHECK(posix_kernel_pread(k, fd, bytes, 1, -1) == -POSIX_EINVAL,
+          "negative positional offset fails");
+    CHECK(posix_kernel_fallocate(k, fd, 8, 4) == 0 &&
+          k->fds[fd].ofd->regular.file->data_capacity == 12 &&
+          k->fds[fd].ofd->regular.offset == INT64_MAX,
+          "allocation commits real backing bytes without moving the cursor");
+    memset(bytes, 1, sizeof(bytes));
+    CHECK(posix_kernel_pread(k, fd, bytes, 6, 6) == 6 && !memcmp(bytes, "\0\0\0\0\0\0", 6),
+          "allocation and positional-write gaps are zero-filled");
+    CHECK(posix_kernel_fallocate(k, fd, INT64_MAX, 1) == -POSIX_EFBIG &&
+          k->fds[fd].ofd->regular.file->data_capacity == 12, "allocation end overflow is transactional");
+    CHECK(posix_kernel_ftruncate(k, fd, (uint64_t)big) == -POSIX_EFBIG &&
+          posix_kernel_pwrite(k, fd, "!", 1, big) == -POSIX_EFBIG &&
+          posix_kernel_fallocate(k, fd, big, 1) == -POSIX_EFBIG &&
+          k->fds[fd].ofd->regular.file->data_capacity == 12,
+          "materialized-file bound is independent of wide cursor storage");
+    posix_flock lock = {POSIX_F_WRLCK, 0, big, 7, 0};
+    CHECK(posix_kernel_record_lock64(k, fd, POSIX_F_SETLK, &lock) == 0,
+          "wide record lock accepts a range beyond 4 GiB");
+    posix_kernel *child = posix_kernel_clone(k);
+    CHECK(child && !posix_kernel_set_lock_pid(child, 99), "give a clone an independent lock owner");
+    if (child) {
+        CHECK(posix_kernel_record_lock64(child, fd, POSIX_F_GETLK, &lock) == 0 &&
+              lock.start == big && lock.length == 7 && lock.type == POSIX_F_WRLCK,
+              "wide conflict query retains the full range");
+        lock = (posix_flock){POSIX_F_WRLCK, 0, 0, 0, 0};
+        CHECK(posix_kernel_record_lock(child, fd, POSIX_F_GETLK, &lock) == -POSIX_EOVERFLOW &&
+              lock.start == 0 && lock.length == 0, "narrow conflict query rejects unrepresentable output");
+        posix_kernel_destroy(child);
+    }
+    CHECK(posix_kernel_fadvise(k, fd, big, 7, 0) == 0 &&
+          posix_kernel_fadvise(k, fd, 0, 0, 99) == -POSIX_EINVAL &&
+          posix_kernel_fadvise(k, -1, 0, 0, 0) == -POSIX_EBADF,
+          "resident-file hints validate their actual descriptor and arguments");
+    posix_kernel_destroy(k);
+}
+
 int main(void) {
+    test_wide_file_positions();
+    test_descriptor_limits();
+    test_credentials();
     test_status_wait_ownership();
     test_child_deadline_ownership();
     test_record_lock_ownership();

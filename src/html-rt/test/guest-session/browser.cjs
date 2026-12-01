@@ -51,6 +51,8 @@ const screen = scenario.events.some(event => event.screen)
   const source = fs.readFileSync(scenario.fixture);
   if (scenario.pumpQuantumMs)
     assert.equal(exp.waste_wast_set_pump_quantum_ms(scenario.pumpQuantumMs), 0);
+  if (scenario.executionLimits?.maxMemoryPages !== undefined)
+    assert.equal(exp.waste_wast_set_memory_budget_pages(scenario.executionLimits.maxMemoryPages), 0);
   const sourcePtr = allocate(source);
   if (scenario.events.some(event => event.monotonicNs !== undefined))
     assert.equal(exp.waste_wast_advance_clock_monotonic_ns(1, 0), -1,
@@ -97,7 +99,7 @@ const screen = scenario.events.some(event => event.screen)
   }
   for (const event of scenario.events) {
     assert.equal(status, 1, output);
-    assert([1, 2].includes(exp.waste_wast_wait_kind()));
+    assert([1, 2, 12].includes(exp.waste_wast_wait_kind()));
     if (event.screen) screen.check(event.screen);
     const at = output.indexOf(event.after || "", consumed);
     const evidence = exp.waste_wast_transition_evidence_ptr ? Buffer.from(
@@ -141,7 +143,7 @@ const screen = scenario.events.some(event => event.screen)
     drainHostIo();
     if (event.drainTimers) {
       const deadline = Date.now() + 10000;
-      while (status === 1 && [1, 2, 6].includes(exp.waste_wast_wait_kind())) {
+      while (status === 1 && [1, 2, 6, 12].includes(exp.waste_wast_wait_kind())) {
         const pumping = exp.waste_wast_wait_kind() === 6;
         const milliseconds = pumping ? 0 : exp.waste_wast_wait_timeout_ms();
         if (!pumping && !milliseconds) break;

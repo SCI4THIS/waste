@@ -11,16 +11,40 @@ void *reallocarray(void *pointer, size_t count, size_t size) {
 
 /* ---- Random numbers ---- */
 
-u32 random_state=0x6d2b79f5U;
-void waste_random_seed(u32 seed){random_state=seed?seed:1;}
-u32 arc4random(void){u32 x=random_state;x^=x<<13;x^=x>>17;x^=x<<5;return random_state=x;}
-i32 rand(void){return (i32)(arc4random()&0x7fffffffU);}
+static u32 random_state=1;
+void waste_random_seed(u32 seed){
+#ifdef WASTE_SHARED_MEMORY_V1
+  __atomic_store_n(&random_state,seed?seed:1,__ATOMIC_SEQ_CST);
+#else
+  random_state=seed?seed:1;
+#endif
+}
+i32 rand(void){
+#ifdef WASTE_SHARED_MEMORY_V1
+  u32 previous=__atomic_load_n(&random_state,__ATOMIC_SEQ_CST);
+  for(;;){
+    u32 next=previous;next^=next<<13;next^=next>>17;next^=next<<5;
+    if(__atomic_compare_exchange_n(&random_state,&previous,next,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST))
+      return(i32)(next&0x7fffffffU);
+  }
+#else
+  u32 next=random_state;next^=next<<13;next^=next>>17;next^=next<<5;
+  random_state=next;return(i32)(next&0x7fffffffU);
+#endif
+}
 void srand(u32 seed){waste_random_seed(seed);}
 
 /* ---- Temporary files ---- */
 
 static u32 temporary_counter;
-char *mktemp(char*pattern){u32 n=c_length(pattern),value=++temporary_counter;for(u32 i=n;i&&pattern[i-1]=='X';i--){pattern[i-1]=(char)('a'+value%26);value/=26;}return pattern;}
+static u32 temporary_next(void) {
+#ifdef WASTE_SHARED_MEMORY_V1
+  return __atomic_add_fetch(&temporary_counter,1,__ATOMIC_SEQ_CST);
+#else
+  return ++temporary_counter;
+#endif
+}
+char *mktemp(char*pattern){u32 n=c_length(pattern),value=temporary_next();for(u32 i=n;i&&pattern[i-1]=='X';i--){pattern[i-1]=(char)('a'+value%26);value/=26;}return pattern;}
 extern i32 open(const char *path, i32 flags, ...);
 
 static i32 temporary_open(char *pattern, i32 flags) {
@@ -29,7 +53,7 @@ static i32 temporary_open(char *pattern, i32 flags) {
     placeholders++;
   if (placeholders < 6) { *__errno_location() = 22; return -1; }
   for (u32 attempt = 0; attempt < 256; attempt++) {
-    u32 value = ++temporary_counter;
+    u32 value = temporary_next();
     for (u32 at = 0; at < placeholders; at++) {
       pattern[length - at - 1] = (char)('a' + value % 26);
       value /= 26;
@@ -84,27 +108,6 @@ __attribute__((noinline)) static u64 multiply_high(u64 a,u64 b){volatile u64 lo=
 void __multi3(u64*out,u64 a0,u64 a1,u64 b0,u64 b1){out[0]=a0*b0;out[1]=multiply_high(a0,b0)+a0*b1+a1*b0;}
 void imaxdiv(i64*out,i64 numerator,i64 denominator){out[0]=numerator/denominator;out[1]=numerator%denominator;}
 
-char **environ;
-
-void waste_environ_set(char **environment) { environ = environment; }
-
-char *getenv(const char *name) {
-  u32 name_length;
-  if (!name || !*name || !environ) return 0;
-  name_length = c_length(name);
-  for (u32 i = 0; environ[i]; i++) {
-    char *entry = environ[i];
-    u32 at = 0;
-    while (at < name_length && entry[at] == name[at]) at++;
-    if (at == name_length && entry[at] == '=') return entry + at + 1;
-  }
-  return 0;
-}
-char *secure_getenv(const char *name) { return getenv(name); }
-i32 setenv(const char *name,const char *value,i32 overwrite){
-  (void)name;(void)value;(void)overwrite;return 0;
-}
-i32 unsetenv(const char *name){(void)name;return 0;}
 
 void *sh_malloc(u32 size,const char*file,i32 line){(void)file;(void)line;return malloc(size);}
 void *sh_realloc(void*p,u32 size,const char*file,i32 line){(void)file;(void)line;return realloc(p,size);}
@@ -129,11 +132,13 @@ void *bsearch(const void *key, const void *base, size_t count, size_t size,
 }
 
 /* pthread stubs — single-threaded environment. */
+#ifndef WASTE_SHARED_MEMORY_V1
 i32 pthread_mutex_init(void*m,const void*a){(void)m;(void)a;return 0;}
 i32 pthread_mutex_destroy(void*m){(void)m;return 0;}
 i32 pthread_mutex_lock(void*m){(void)m;return 0;}
 i32 pthread_mutex_unlock(void*m){(void)m;return 0;}
 i32 pthread_mutex_trylock(void*m){(void)m;return 0;}
+#endif
 
 /* uselocale — single C.UTF-8 locale. */
 void *uselocale(void *locale){(void)locale;return (void *)0;}

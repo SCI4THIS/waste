@@ -5,6 +5,11 @@
 #include <stdint.h>
 #include "../../../config.h"
 #include "../../../vfs/usr/include/waste/abi/posix.h"
+#include "../../../vfs/usr/include/waste/abi/limits.h"
+
+#if VFS_PATH_MAX_BYTES != WASTE_PATH_MAX_BYTES
+#error "Engine pathname storage and the guest PATH_MAX ABI must agree"
+#endif
 
 /* POSIX values used by the engine-owned pathname boundary.  They are kept
  * here, rather than taking host errno values, so native and Wasm runtimes
@@ -22,6 +27,7 @@
 #define POSIX_ESPIPE   29
 #define POSIX_ENOSYS  38
 #define POSIX_ENOSPC  28
+#define POSIX_EFBIG   27
 #define POSIX_EOPNOTSUPP 95
 #define POSIX_AT_FDCWD (-100)
 #define POSIX_AT_SYMLINK_NOFOLLOW 0x100

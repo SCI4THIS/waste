@@ -1,0 +1,170 @@
+--- a/src/hotspot/share/utilities/globalDefinitions_gcc.hpp
++++ b/src/hotspot/share/utilities/globalDefinitions_gcc.hpp
+@@ -48,6 +48,14 @@
+ #include <limits.h>
+ #include <errno.h>
+ 
++#ifdef WASTE
++#include <inttypes.h>
++#include <alloca.h>
++#include <strings.h>
++#include <signal.h>
++#include <sys/time.h>
++#endif
++
+ #if defined(LINUX) || defined(_ALLBSD_SOURCE)
+ #include <inttypes.h>
+ #include <signal.h>
+@@ -79,7 +87,7 @@
+   #define NULL_WORD  NULL
+ #endif
+ 
+-#if !defined(LINUX) && !defined(_ALLBSD_SOURCE)
++#if !defined(LINUX) && !defined(_ALLBSD_SOURCE) && !defined(WASTE)
+ // Compiler-specific primitive types
+ typedef unsigned short     uint16_t;
+ #ifndef _UINT32_T
+@@ -104,7 +112,7 @@
+ // checking for nanness
+ #if defined(__APPLE__)
+ inline int g_isnan(double f) { return isnan(f); }
+-#elif defined(LINUX) || defined(_ALLBSD_SOURCE)
++#elif defined(LINUX) || defined(_ALLBSD_SOURCE) || defined(WASTE)
+ inline int g_isnan(float  f) { return isnan(f); }
+ inline int g_isnan(double f) { return isnan(f); }
+ #else
+--- a/src/hotspot/share/runtime/mutex.hpp
++++ b/src/hotspot/share/runtime/mutex.hpp
+@@ -28,7 +28,7 @@
+ #include "memory/allocation.hpp"
+ #include "runtime/atomic.hpp"
+ 
+-#if defined(LINUX) || defined(AIX) || defined(BSD)
++#if defined(LINUX) || defined(AIX) || defined(BSD) || defined(WASTE)
+ # include "mutex_posix.hpp"
+ #else
+ # include OS_HEADER(mutex)
+--- a/src/hotspot/share/runtime/park.hpp
++++ b/src/hotspot/share/runtime/park.hpp
+@@ -28,7 +28,7 @@
+ #include "utilities/debug.hpp"
+ #include "utilities/globalDefinitions.hpp"
+ 
+-#if defined(LINUX) || defined(AIX) || defined(BSD)
++#if defined(LINUX) || defined(AIX) || defined(BSD) || defined(WASTE)
+ # include "park_posix.hpp"
+ #else
+ # include OS_HEADER(park)
+--- a/src/hotspot/share/runtime/semaphore.hpp
++++ b/src/hotspot/share/runtime/semaphore.hpp
+@@ -28,7 +28,7 @@
+ #include "memory/allocation.hpp"
+ #include "utilities/globalDefinitions.hpp"
+ 
+-#if defined(LINUX) || defined(AIX)
++#if defined(LINUX) || defined(AIX) || defined(WASTE)
+ # include "semaphore_posix.hpp"
+ #else
+ # include OS_HEADER(semaphore)
+--- a/src/hotspot/os/posix/include/jvm_md.h
++++ b/src/hotspot/os/posix/include/jvm_md.h
+@@ -32,7 +32,11 @@
+  */
+ 
+ #include <dirent.h>             /* For DIR */
++#ifdef WASTE
++#include <limits.h>             /* For PATH_MAX */
++#else
+ #include <sys/param.h>          /* For MAXPATHLEN */
++#endif
+ #include <unistd.h>             /* For F_OK, R_OK, W_OK */
+ #include <stddef.h>             /* For ptrdiff_t */
+ #include <stdint.h>             /* For uintptr_t */
+@@ -45,7 +49,10 @@
+ #define AGENT_ONATTACH_SYMBOLS  {"Agent_OnAttach"}
+ 
+ #define JNI_LIB_PREFIX "lib"
+-#ifdef __APPLE__
++#ifdef WASTE
++#define JNI_LIB_SUFFIX ".so.wasm"
++#define VERSIONED_JNI_LIB_NAME(NAME, VERSION) JNI_LIB_PREFIX NAME JNI_LIB_SUFFIX "." VERSION
++#elif defined(__APPLE__)
+ #define JNI_LIB_SUFFIX ".dylib"
+ #define VERSIONED_JNI_LIB_NAME(NAME, VERSION) JNI_LIB_PREFIX NAME "." VERSION JNI_LIB_SUFFIX
+ #else
+@@ -54,7 +61,9 @@
+ #endif
+ #define JNI_LIB_NAME(NAME) JNI_LIB_PREFIX NAME JNI_LIB_SUFFIX
+ 
+-#if defined(AIX)
++#if defined(WASTE)
++#define JVM_MAXPATHLEN WASTE_PATH_MAX_BYTES
++#elif defined(AIX)
+ #define JVM_MAXPATHLEN MAXPATHLEN
+ #else
+ // Hack: MAXPATHLEN is 4095 on some Linux and 4096 on others. This may
+--- a/src/hotspot/os/posix/os_posix.hpp
++++ b/src/hotspot/os/posix/os_posix.hpp
+@@ -92,9 +92,11 @@
+ 
+   static void print_umask(outputStream* st, mode_t umsk);
+ 
+-  // Set PC into context. Needed for continuation after signal.
++#ifndef WASTE
++  // Set PC into a native signal context. WASTE retains explicit Zero frames.
+   static address ucontext_get_pc(const ucontext_t* ctx);
+   static void    ucontext_set_pc(ucontext_t* ctx, address pc);
++#endif
+ 
+   static void to_RTC_abstime(timespec* abstime, int64_t millis);
+ 
+--- a/src/hotspot/share/utilities/decoder.cpp
++++ b/src/hotspot/share/utilities/decoder.cpp
+@@ -34,7 +34,7 @@
+   #include "decoder_machO.hpp"
+ #elif defined(AIX)
+   #include "decoder_aix.hpp"
+-#else
++#elif !defined(WASTE)
+   #include "decoder_elf.hpp"
+ #endif
+ 
+@@ -60,6 +60,10 @@
+ 
+ 
+ AbstractDecoder* Decoder::create_decoder() {
++#ifdef WASTE
++  // Native address/symbol decoding is unavailable for guest table handles.
++  return &_do_nothing_decoder;
++#else
+   AbstractDecoder* decoder;
+ #if defined (__APPLE__)
+   decoder = new (std::nothrow)MachODecoder();
+@@ -76,6 +80,7 @@
+     decoder = &_do_nothing_decoder;
+   }
+   return decoder;
++#endif
+ }
+ 
+ Mutex* Decoder::shared_decoder_lock() {
+--- a/src/hotspot/share/runtime/javaThread.cpp
++++ b/src/hotspot/share/runtime/javaThread.cpp
+@@ -1452,7 +1452,7 @@
+   st->print_raw("\" ");
+   oop thread_oop = threadObj();
+   if (thread_oop != nullptr) {
+-    st->print("#" INT64_FORMAT " [%ld] ", (int64_t)java_lang_Thread::thread_id(thread_oop), (long) osthread()->thread_id());
++    st->print("#" INT64_FORMAT " [" UINT64_FORMAT "] ", (int64_t)java_lang_Thread::thread_id(thread_oop), (uint64_t) osthread()->thread_id());
+     if (java_lang_Thread::is_daemon(thread_oop))  st->print("daemon ");
+     st->print("prio=%d ", java_lang_Thread::priority(thread_oop));
+   }
+@@ -1507,7 +1507,7 @@
+   st->print(" [");
+   st->print("%s", _get_thread_state_name(_thread_state));
+   if (osthread()) {
+-    st->print(", id=%d", osthread()->thread_id());
++    st->print(", id=" UINT64_FORMAT, (uint64_t)osthread()->thread_id());
+   }
+   st->print(", stack(" PTR_FORMAT "," PTR_FORMAT ") (" PROPERFMT ")",
+             p2i(stack_end()), p2i(stack_base()),

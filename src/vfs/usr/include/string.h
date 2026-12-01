@@ -43,6 +43,8 @@ char *strndup(const char *, size_t);
 char *strtok(char *, const char *);
 char *strtok_r(char *, const char *, char **);
 char *strerror(int);
+int strerror_r(int, char *, size_t);
+int strcasecmp(const char *, const char *);
 
 static inline int memeq(const void *a, const void *b, size_t n) {
   return memcmp(a, b, n) == 0;

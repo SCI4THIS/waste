@@ -1,0 +1,36 @@
+--- a/src/hotspot/cpu/zero/zeroInterpreter_zero.cpp
++++ b/src/hotspot/cpu/zero/zeroInterpreter_zero.cpp
+@@ -318,6 +318,8 @@ int ZeroInterpreter::native_entry(Method* method, intptr_t UNUSED, TRAPS) {
+ 
+   JavaThread *thread = THREAD;
+   ZeroStack *stack = thread->zero_stack();
++  JNIHandleMark jni_handles(thread);
++  jobject *global_roots = nullptr;
+ 
+   // Allocate and initialize our frame
+   InterpreterFrame *frame = InterpreterFrame::build(method, CHECK_0);
+@@ -380,4 +382,4 @@ int ZeroInterpreter::native_entry(Method* method, intptr_t UNUSED, TRAPS) {
+   // Build the argument list
+-  stack->overflow_check(handler->argument_count() * 2, THREAD);
++  stack->overflow_check(handler->argument_count() * 3, THREAD);
+   if (HAS_PENDING_EXCEPTION)
+     goto unlock_unwind_and_return;
+@@ -388,2 +390,4 @@ int ZeroInterpreter::native_entry(Method* method, intptr_t UNUSED, TRAPS) {
+       (void **) stack->alloc(handler->argument_count() * sizeof(void **));
++    global_roots = (jobject *) stack->alloc(handler->argument_count() * sizeof(jobject));
++    for (int i = 0; i < handler->argument_count(); i++) global_roots[i] = nullptr;
+     void **dst = arguments;
+@@ -406,1 +410,5 @@ int ZeroInterpreter::native_entry(Method* method, intptr_t UNUSED, TRAPS) {
+-          stack->push((intptr_t) src);
++          oop object = *(oop *)src;
++          jobject handle = JNIHandles::make_local(thread, object);
++          // A parked Wasm call needs GC roots independent of its suspended stack.
++          global_roots[i] = JNIHandles::make_global(Handle(thread, object));
++          stack->push((intptr_t) handle);
+@@ -475,2 +482,3 @@ int ZeroInterpreter::native_entry(Method* method, intptr_t UNUSED, TRAPS) {
+-  // Reset handle block
+-  thread->active_handles()->clear();
++  for (int i = 0; i < handler->argument_count(); i++) {
++    if (global_roots[i] != nullptr) JNIHandles::destroy_global(global_roots[i]);
++  }
+ 

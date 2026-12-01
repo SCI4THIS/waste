@@ -1,0 +1,5 @@
+@startuml
+!pragma layout smetana
+class "Café Book" as Book
+Book : render SVG
+@enduml

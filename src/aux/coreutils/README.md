@@ -10,6 +10,8 @@ make -C src/aux cat
 make -C src/aux install-cat
 make -C src/aux -j4 coreutils
 make -C src/aux install-coreutils
+make -C src/aux test-coreutils
+make -C src/aux test-coreutils-browser
 make -C src/aux coreutils-source-package
 ```
 
@@ -24,6 +26,21 @@ to `src/vfs/usr/bin/NAME`; `start.sh` delegates to those targets.
 and staged Gnulib templates are only for this package. Configure assumptions
 are documented in `config.site`. The inherited limited C23/SELinux compatibility
 surface remains unchanged by this build migration.
+
+Configure links permit unresolved Wasm imports, so a successful link alone
+does not prove a guest provider exists. The profile disables absent
+`fpathconf` and selects Gnulib's real `memrchr` implementation, whose declaration
+stays in the private `include/string.h`. The managed patch separates the
+`pathconf`/`fpathconf` availability guards and preserves the SDK's large-file
+`fcntl` redirection in Gnulib diagnostics. Cross answers for close-on-exec
+duplication and input flushing use the guest implementations rather than
+host-layout replacements.
+
+The shared package acceptance invokes all 13 installed commands by explicit
+`/usr/bin/NAME` paths. Guest setup captures outputs and statuses; canonical
+WAST checks names, byte copies/counts, permissions, epoch formatting, ordering,
+numeric formatting, cwd and the intentional `false` status. Its browser target
+runs the same assertions in the production worker and offline Chromium.
 
 Bootstrap requires the Autotools/Gnulib prerequisites listed by
 `bootstrap.sh --check`. Normal Make builds use `--no-install`. Binaryen's

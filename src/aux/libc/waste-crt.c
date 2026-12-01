@@ -28,10 +28,10 @@ typedef i32 (*waste_main_entry)(i32, char **, char **);
 
 __attribute__((import_module("waste_kernel"), import_name("startup_v1")))
 extern i32 waste_kernel_startup_v1(void);
-__attribute__((import_module("env"), import_name("exit")))
-extern void waste_env_exit(i32 status);
-
-extern i32 fflush(__waste_crt_FILE *stream) WASTE_CRT_LIBC_IMPORT;
+/* Keep a distinct link symbol so clients with raw env declarations can be
+   assigned to libc after linking without conflicting import attributes. */
+extern _Noreturn void waste_crt_exit(i32 status)
+    __attribute__((import_name("exit"))) WASTE_CRT_LIBC_IMPORT;
 #undef WASTE_CRT_LIBC_IMPORT
 
 #ifdef WASTE_NOTICE_PACKAGE
@@ -40,6 +40,15 @@ extern i32 fflush(__waste_crt_FILE *stream) WASTE_CRT_LIBC_IMPORT;
 
 /* Linkers may provide this when constructors are present. */
 extern void __wasm_call_ctors(void) __attribute__((weak));
+
+#ifdef WASTE_SHARED_MEMORY_V1
+/* A process entry for each secondary C thread. The ordinary typed indirect
+ * call resolves routines in either the executable or a loaded guest DSO. */
+__attribute__((export_name("__waste_thread_start_v1")))
+void *__waste_thread_start_v1(void *(*routine)(void *), void *argument) {
+  return routine(argument);
+}
+#endif
 
 i32 __waste_startup_call(waste_main_entry entry) {
   i32 block;
@@ -80,6 +89,7 @@ void _start(void) {
   stderr = waste_stderr();
   if (__wasm_call_ctors) __wasm_call_ctors();
   status = __waste_startup_call(main);
-  fflush((void *)0);
-  waste_env_exit(status);
+  /* libc drains callbacks before flushing: a callback may release a stream
+     owned by another thread. A preliminary flush can deadlock before it runs. */
+  waste_crt_exit(status);
 }

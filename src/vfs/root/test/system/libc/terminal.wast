@@ -1,7 +1,8 @@
 ;; Run from Bash with /bin/wast --verbose; imports the installed shared libc.
 (module $terminal_tests
   (import "waste-runtime" "memory" (memory 4))
-  (import "waste-runtime" "__indirect_function_table" (table 513 funcref))
+  ;; env selects the loader-coordinated process table, including its reserve.
+  (import "env" "__indirect_function_table" (table 513 funcref))
   (import "libc" "strcmp" (func $strcmp (param i32 i32) (result i32)))
   (import "libc" "ttyname" (func $ttyname (param i32) (result i32)))
   (import "libc" "tcflow" (func $tcflow (param i32 i32) (result i32)))

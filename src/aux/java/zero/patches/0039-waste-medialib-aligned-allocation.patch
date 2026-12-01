@@ -1,0 +1,21 @@
+--- a/src/java.desktop/share/native/common/awt/medialib/mlib_sys.c
++++ b/src/java.desktop/share/native/common/awt/medialib/mlib_sys.c
+@@ -29,7 +29,7 @@
+ #ifdef MACOSX
+ #include <unistd.h>
+ #include <sys/param.h>
+-#else
++#elif !defined(WASTE_WASM)
+ #include <malloc.h>
+ #endif
+ #include <mlib_types.h>
+@@ -81,6 +81,9 @@
+   return (void *) malloc(size);
+ #elif defined(MACOSX)
+   return valloc(size);
++#elif defined(WASTE_WASM)
++  void *result = NULL;
++  return posix_memalign(&result, 8, size) == 0 ? result : NULL;
+ #else
+   return (void *) memalign(8, size);
+ #endif /* _MSC_VER */

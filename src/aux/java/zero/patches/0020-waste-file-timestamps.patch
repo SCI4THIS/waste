@@ -1,0 +1,24 @@
+--- a/src/java.base/unix/native/libjava/UnixFileSystem_md.c
++++ b/src/java.base/unix/native/libjava/UnixFileSystem_md.c
+@@ -241,6 +241,8 @@
+ #elif defined(MACOSX)
+             rv  = (jlong)sb.st_mtimespec.tv_sec * 1000;
+             rv += (jlong)sb.st_mtimespec.tv_nsec / 1000000;
++#elif defined(WASTE)
++            rv = (jlong)sb.st_mtime * 1000 + (jlong)sb.st_mtime_nsec / 1000000;
+ #else
+             rv  = (jlong)sb.st_mtim.tv_sec * 1000;
+             rv += (jlong)sb.st_mtim.tv_nsec / 1000000;
+@@ -407,6 +409,9 @@
+     jboolean rv = JNI_FALSE;
+ 
+     WITH_FIELD_PLATFORM_STRING(env, file, ids.path, path) {
++#ifdef WASTE
++        (void) path; (void) time; /* VFS timestamp mutation is not available yet. */
++#else
+         struct stat64 sb;
+ 
+         if (stat64(path, &sb) == 0) {
+@@ -439,1 +442,2 @@
++#endif /* !WASTE */
+     } END_PLATFORM_STRING(env, path);

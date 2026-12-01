@@ -309,7 +309,7 @@ static int store_handler_stream_resume(void) {
         goto done;
     store.processes[0].used = 1;
     store.processes[0].pid = 1;
-    store.processes[0].capsule.state = NATIVE_PROCESS_RUNNABLE;
+    store.processes[0].capsule.initial_thread.state = NATIVE_PROCESS_RUNNABLE;
     store.process_count = 1;
     store.active_pid = 1;
     capsule = native_store_active_capsule(&store);
@@ -375,7 +375,7 @@ static int store_handler_stream_completion(void) {
     if (native_store_fork_process(&store, &child_pid) != 0 ||
         native_store_set_active_process(&store, child_pid) != 0)
         goto done;
-    store.processes[0].capsule.state = NATIVE_PROCESS_BROWSER_BLOCKED;
+    store.processes[0].capsule.initial_thread.state = NATIVE_PROCESS_BROWSER_BLOCKED;
     child_capsule = native_store_active_capsule(&store);
     wast_stream_init(&driver.stream, source, sizeof(source) - 1);
     if (wast_stream_position(&driver.stream, &offset, &line) != 0 ||
@@ -399,7 +399,7 @@ static int store_handler_stream_completion(void) {
             &store, handler_stream_step) != EXEC_OK ||
         native_store_complete_process_handler_result_and_wake(&store) != 0)
         goto done;
-    if (!store.processes[1].zombie || !store.processes[0].capsule.pending_result_valid ||
+    if (!store.processes[1].zombie || !store.processes[0].capsule.initial_thread.pending_result_valid ||
         native_store_set_active_process(&store, 1) != 0 ||
         native_store_take_process_wake(&store, &wait_status) != 0 ||
         wait_status != child_pid ||
@@ -482,7 +482,7 @@ static int store_handler_stream_failure(void) {
     if (native_store_fork_process(&store, &child_pid) != 0 ||
         native_store_set_active_process(&store, child_pid) != 0)
         goto done;
-    store.processes[0].capsule.state = NATIVE_PROCESS_BROWSER_BLOCKED;
+    store.processes[0].capsule.initial_thread.state = NATIVE_PROCESS_BROWSER_BLOCKED;
     capsule = native_store_active_capsule(&store);
     wast_stream_init(&driver.stream, source, sizeof(source) - 1);
     if (!capsule || native_process_capsule_install_handler(

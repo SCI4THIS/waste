@@ -1,0 +1,20 @@
+--- a/make/common/modules/LauncherCommon.gmk
++++ b/make/common/modules/LauncherCommon.gmk
+@@ -73,6 +73,9 @@
+           $$(WASTE_CXX_LIB_DIR)/libc++.a \
+           $$(WASTE_CXX_LIB_DIR)/libc++abi.a
+     endif
++    ifeq ($1, java)
++      $1_LDFLAGS += $$(WASTE_JAVA_EXPORTS)
++    endif
+   endif
+ 
+   ifeq ($(USE_EXTERNAL_LIBZ), true)
+@@ -185,6 +188,7 @@
+       LDFLAGS := $$(LDFLAGS_JDKEXE) \
+           $$(call SET_EXECUTABLE_ORIGIN) \
+           $$($1_LDFLAGS), \
++      LDFLAGS_waste := $$(LDFLAGS_JDKEXE) $$($1_LDFLAGS), \
+       LDFLAGS_linux := $$(call SET_EXECUTABLE_ORIGIN,/../lib) \
+           -L$(call FindLibDirForModule, java.base), \
+       LDFLAGS_macosx := $$(call SET_EXECUTABLE_ORIGIN,/../lib) \

@@ -1,6 +1,7 @@
 ;; Shared account data, caller-owned reentrant results; run in Bash.
 (module $accounts
   (import "waste-runtime" "memory" (memory 4))
+  (import "libc" "waste_allocator_init" (func $init (param i32) (result i32)))
   (import "libc" "waste_passwd_set" (func $set (param i32 i32 i32 i32 i32 i32 i32)))
   (import "libc" "getpwnam_r" (func $name (param i32 i32 i32 i32 i32) (result i32)))
   (import "libc" "getpwuid_r" (func $uid (param i32 i32 i32 i32 i32) (result i32)))
@@ -14,6 +15,7 @@
   (data (i32.const 180000) "alice\00x\00Alice\00/home/alice\00/bin/bash\00")
   (data (i32.const 180064) "root\00x\00root\00/root\00/usr/bin/bash\00missing\00")
   (func (export "configure")
+    (drop (call $init (i32.const 250000)))
     (call $set (i32.const 180000) (i32.const 180006) (i32.const 1000) (i32.const 100)
       (i32.const 180008) (i32.const 180014) (i32.const 180026)))
   (func (export "empty-fields")

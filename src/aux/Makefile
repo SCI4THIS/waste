@@ -18,6 +18,8 @@ VFS_TOOL := $(REPO_ROOT)/src/html-rt/tools/vfs.py
 LIBC_REVIEW := $(REPO_ROOT)/src/aux/libc/tools/shared_libc.py
 CRT_SOURCE := $(REPO_ROOT)/src/aux/libc/waste-crt.c
 CRT_OBJECT := $(BUILD_DIR)/waste-crt.o
+DSO_CRT_SOURCE := $(AUX_DIR)/libc/waste-dso-crt.c
+DSO_CRT_OBJECT := $(BUILD_DIR)/waste-dso-crt.o
 SDK_HEADERS := $(shell find "$(SDK_ROOT)/usr/include" "$(SDK_ROOT)/usr/lib/waste/cc/include" -type f -name '*.h')
 WASM_CFLAGS := --target=wasm32 -std=c11 -ffreestanding -fno-builtin \
 	-DWASTE_WASM -DNDEBUG -fPIC -fno-stack-protector \
@@ -80,6 +82,10 @@ $(CRT_OBJECT): $(CRT_SOURCE) $(AUX_DIR)/Makefile
 	mkdir -p "$(@D)"
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WASM_CFLAGS) -DWASTE_SHARED_LIBC_IMPORTS \
 		-c "$<" -o "$@"
+
+$(DSO_CRT_OBJECT): $(DSO_CRT_SOURCE) $(AUX_DIR)/Makefile
+	mkdir -p "$(@D)"
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WASM_CFLAGS) -c "$<" -o "$@"
 
 $(BUILD_DIR)/upload/upload.o: $(AUX_DIR)/upload/upload.c $(AUX_DIR)/libc-imports.h $(AUX_DIR)/Makefile $(SDK_HEADERS)
 	mkdir -p "$(@D)"
@@ -153,5 +159,7 @@ include $(AUX_DIR)/awk/awk.mk
 include $(AUX_DIR)/m4/m4.mk
 
 include $(AUX_DIR)/dot/dot.mk
+include $(AUX_DIR)/java/java.mk
+include $(AUX_DIR)/plantuml/plantuml.mk
 
 include $(AUX_DIR)/notices/notices.mk

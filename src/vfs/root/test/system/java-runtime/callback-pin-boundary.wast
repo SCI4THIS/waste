@@ -1,0 +1,15 @@
+;; Strict scalar ABI; raw WAST contexts have no shared-v1 application identity.
+(module
+  (import "waste_kernel" "callback_retain_v1" (func $retain (param i32) (result i32)))
+  (import "waste_kernel" "callback_release_v1" (func $release (param i32) (result i32)))
+  (memory 1 1 shared)
+  (func (export "retain") (param i32) (result i32) local.get 0 call $retain)
+  (func (export "release") (param i32) (result i32) local.get 0 call $release))
+(assert_return (invoke "retain" (i32.const 0)) (i32.const -38))
+(assert_return (invoke "retain" (i32.const -1)) (i32.const -38))
+(assert_return (invoke "release" (i32.const 0)) (i32.const -38))
+(assert_return (invoke "release" (i32.const 1)) (i32.const -38))
+(assert_unlinkable (module (import "waste_kernel" "callback_retain_v1" (func (param i64) (result i32)))) "function import type mismatch")
+(assert_unlinkable (module (import "waste_kernel" "callback_retain_v1" (func (param i32) (result i64)))) "function import type mismatch")
+(assert_unlinkable (module (import "waste_kernel" "callback_release_v1" (func (param i32 i32) (result i32)))) "function import type mismatch")
+(assert_unlinkable (module (import "waste_kernel" "callback_release_v1" (func (param i32)))) "function import type mismatch")

@@ -31,6 +31,7 @@ int main(int argc, char **argv) {
     const char *guest_args[NATIVE_EXEC_ARG_MAX];
     unsigned guest_arg_count = 0;
     unsigned timeout = 30000, cancel_after = 0, columns = NATIVE_TERMINAL_COLUMNS, rows = NATIVE_TERMINAL_ROWS;
+    unsigned max_memory_pages = 0;
     int trace_waits = 0, trace_process = 0, control_fd = -1;
     int clock_realtime_fixed = 0, clock_monotonic_fixed = 0;
     uint64_t clock_realtime_ns = 0, clock_monotonic_ns = 0;
@@ -45,6 +46,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--help")) {
             puts("usage: private/guest-session --vfs-root DIRECTORY [--script HOST.wast] [--result-file JSON]\n"
                  "       [--timeout-ms N] [--columns N] [--rows N] [--trace-waits]\n"
+                 "       [--max-memory-pages N]\n"
                  "       [--cancel-after-ms N] [--control-fd N] [--trace-process]\n"
                  "       [--clock-realtime-ns N] [--clock-monotonic-ns N]\n"
                  "       [--host-upload-reply HOST_FILE | --host-upload-cancel]...\n"
@@ -131,6 +133,8 @@ int main(int argc, char **argv) {
         } else if (!strcmp(option, "--clock-monotonic-ns")) {
             if (!session_number64(value, UINT64_MAX, &clock_monotonic_ns)) goto invalid;
             clock_monotonic_fixed = 1;
+        } else if (!strcmp(option, "--max-memory-pages")) {
+            if (!session_number(value, 32768, &max_memory_pages)) goto invalid;
         } else if (!strcmp(option, "--host-upload-reply")) {
             if (pending_io_count == NATIVE_HOST_IO_REPLY_MAX) goto invalid;
             pending_io[pending_io_count].kind = NATIVE_HOST_IO_UPLOAD;
@@ -141,6 +145,7 @@ int main(int argc, char **argv) {
     if (!root_path || (exec_path && script_path) || (result_path &&
         (!strcmp(result_path, root_path) || (script_path && !strcmp(result_path, script_path))))) goto invalid;
     native_runtime_options options = {.timeout_ms = timeout, .cancel_after_ms = cancel_after,
+        .max_memory_pages = max_memory_pages,
         .columns = columns, .rows = rows, .control_fd = control_fd,
         .trace_waits = trace_waits, .trace_process = trace_process,
         .merge_output = 1, .report_default = 1,

@@ -11,7 +11,7 @@ WASM_LD ?= $(shell command -v wasm-ld 2>/dev/null || printf '%s' $(abspath $(ENG
 WASM_LD_LIB ?= $(abspath $(ENGINE_BUILD_DIR)/toolchain/usr/lib)
 
 # Engine core sources (platform-independent)
-ENGINE_SOURCES := $(ENGINE_DIR)/process_driver.c $(ENGINE_DIR)/guest_posix.c $(ENGINE_DIR)/wasm/load.c \
+ENGINE_SOURCES := $(ENGINE_DIR)/process_driver.c $(ENGINE_DIR)/thread_storage.c $(ENGINE_DIR)/thread_tls.c $(ENGINE_DIR)/guest_posix.c $(ENGINE_DIR)/wasm/load.c \
 	$(ENGINE_DIR)/session/session.c \
 	$(ENGINE_DIR)/vfs.c \
 	$(ENGINE_DIR)/source.c \
@@ -49,13 +49,16 @@ ENGINE_HEADERS := $(ENGINE_DIR)/wat/types.h $(ENGINE_DIR)/store.h \
 
 ENGINE_HEADERS += native_vfs.h $(ENGINE_DIR)/lib/json.h $(ENGINE_DIR)/process_driver.h $(ENGINE_DIR)/vfs.h $(ENGINE_DIR)/guest_posix.h $(ENGINE_DIR)/include/waste.h \
 	$(ENGINE_DIR)/lib/include/resource.h \
-	$(ENGINE_DIR)/../config.h $(ENGINE_DIR)/lib/include/kernel.h \
+	$(ENGINE_DIR)/../config.h $(ENGINE_DIR)/lib/include/kernel.h ../vfs/usr/include/waste/abi/message.h \
 	$(ENGINE_DIR)/lib/include/path.h
 ENGINE_HEADERS += $(ENGINE_DIR)/wast/setup.h $(ENGINE_DIR)/session/adapter.h
 ENGINE_HEADERS += ../vfs/usr/include/waste/abi/mman.h
 ENGINE_HEADERS += ../vfs/usr/include/waste/abi/fcntl.h
 ENGINE_HEADERS += ../vfs/usr/include/waste/abi/resource.h
 ENGINE_HEADERS += ../vfs/usr/include/waste/abi/posix.h
+ENGINE_HEADERS += ../vfs/usr/include/waste/abi/wait.h
+ENGINE_HEADERS += ../vfs/usr/include/waste/abi/credentials.h
+ENGINE_HEADERS += ../vfs/usr/include/waste/abi/message.h ../vfs/usr/include/waste/abi/io.h
 
 # System-libc runtime profile: one engine object set per optimization/sanitizer
 # ABI, shared by application frontends, session harness and batch companion.
@@ -309,6 +312,22 @@ $(SAN_OBJECT_DIR)/checks/embedding.o: test/embedding.c $(ENGINE_HEADERS)
 	mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(SAN_CFLAGS) -I$(ENGINE_DIR) -I$(WAST_GEN_DIR) -c $< -o $@
 $(BUILD_DIR)/embedding-sanitize: $(SAN_OBJECT_DIR)/checks/embedding.o $(SAN_ENGINE_OBJECTS) $(WAST_TAB_SAN_O) $(WAST_LEX_SAN_O)
+	$(CC) $(SAN_CFLAGS) $^ -lm -o $@
+
+$(SAN_OBJECT_DIR)/checks/java-containment.o: test/java-containment.c $(ENGINE_HEADERS)
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(SAN_CFLAGS) -I$(ENGINE_DIR) -I$(WAST_GEN_DIR) -c $< -o $@
+$(BUILD_DIR)/java-containment-sanitize: $(SAN_OBJECT_DIR)/checks/java-containment.o $(SAN_ENGINE_OBJECTS) $(WAST_TAB_SAN_O) $(WAST_LEX_SAN_O)
+	$(CC) $(SAN_CFLAGS) $^ -lm -o $@
+
+.PHONY: java-entropy-probe
+JAVA_GUEST ?= $(abspath ../../build/aux/java/libc-state-probes/pthread-libc-state.wasm)
+java-entropy-probe: gen $(BUILD_DIR)/entropy-capability-sanitize
+	ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(abspath $(BUILD_DIR))/entropy-capability-sanitize "$(JAVA_GUEST)" "$(abspath ../vfs/lib/waste/shared-v1/libc.so.wasm)"
+$(SAN_OBJECT_DIR)/checks/entropy-capability.o: test/entropy-capability.c $(ENGINE_HEADERS)
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(SAN_CFLAGS) -I$(ENGINE_DIR)/include -c $< -o $@
+$(BUILD_DIR)/entropy-capability-sanitize: $(SAN_OBJECT_DIR)/checks/entropy-capability.o $(SAN_ENGINE_OBJECTS) $(WAST_TAB_SAN_O) $(WAST_LEX_SAN_O)
 	$(CC) $(SAN_CFLAGS) $^ -lm -o $@
 
 embedding-resource-check: gen $(BUILD_DIR)/embedding-resources-sanitize
@@ -668,10 +687,11 @@ posix-kernel: gen $(POSIX_KERNEL_TEST_TARGET) $(WAST_TARGET) $(SUITE_SAN_TARGET)
 
 $(POSIX_KERNEL_TEST_TARGET): ../vfs/root/test/diy-posix-test/posix-kernel.c \
 		$(ENGINE_DIR)/lib/kernel.c $(ENGINE_DIR)/lib/select.c \
-		$(ENGINE_DIR)/lib/path.c $(ENGINE_DIR)/lib/include/kernel.h \
+		$(ENGINE_DIR)/lib/path.c $(ENGINE_DIR)/lib/include/kernel.h ../vfs/usr/include/waste/abi/message.h \
 		$(ENGINE_DIR)/lib/include/select.h $(ENGINE_DIR)/lib/include/path.h \
 		../config.h ../vfs/usr/include/waste/abi/fcntl.h \
-		../vfs/usr/include/waste/abi/posix.h
+		../vfs/usr/include/waste/abi/posix.h ../vfs/usr/include/waste/abi/credentials.h \
+		../vfs/usr/include/waste/abi/resource.h
 	mkdir -p $(BUILD_DIR)
 	$(CC) -O1 -g -std=c11 -Wall -Wextra -Wpedantic -Werror \
 		-fsanitize=address,undefined -fno-omit-frame-pointer -I$(ENGINE_DIR) \
@@ -690,7 +710,7 @@ posix-select: gen $(POSIX_SELECT_TEST_TARGET) $(WAST_TARGET) $(SUITE_SAN_TARGET)
 
 $(POSIX_SELECT_TEST_TARGET): ../vfs/root/test/diy-posix-test/posix-select.c \
 		$(ENGINE_DIR)/lib/kernel.c $(ENGINE_DIR)/lib/select.c \
-		$(ENGINE_DIR)/lib/path.c $(ENGINE_DIR)/lib/include/kernel.h \
+		$(ENGINE_DIR)/lib/path.c $(ENGINE_DIR)/lib/include/kernel.h ../vfs/usr/include/waste/abi/message.h \
 		$(ENGINE_DIR)/lib/include/select.h $(ENGINE_DIR)/lib/include/path.h \
 		../config.h ../vfs/usr/include/waste/abi/fcntl.h
 	mkdir -p $(BUILD_DIR)
@@ -742,7 +762,7 @@ posix-wait: gen $(POSIX_WAIT_TEST_TARGET) $(SESSION_SAN_TARGET)
 
 $(POSIX_WAIT_TEST_TARGET): ../vfs/root/test/diy-posix-test/posix-wait.c \
 		$(ENGINE_DIR)/lib/kernel.c $(ENGINE_DIR)/lib/select.c \
-		$(ENGINE_DIR)/lib/path.c $(ENGINE_DIR)/lib/include/kernel.h \
+		$(ENGINE_DIR)/lib/path.c $(ENGINE_DIR)/lib/include/kernel.h ../vfs/usr/include/waste/abi/message.h \
 		$(ENGINE_DIR)/lib/include/select.h $(ENGINE_DIR)/lib/include/path.h \
 		../config.h ../vfs/usr/include/waste/abi/fcntl.h
 	mkdir -p $(BUILD_DIR)
@@ -763,7 +783,7 @@ posix-signal: gen $(POSIX_SIGNAL_TEST_TARGET) $(WAST_TARGET) $(SUITE_SAN_TARGET)
 
 $(POSIX_SIGNAL_TEST_TARGET): ../vfs/root/test/diy-posix-test/posix-signal.c \
 		$(ENGINE_DIR)/lib/kernel.c $(ENGINE_DIR)/lib/select.c \
-		$(ENGINE_DIR)/lib/path.c $(ENGINE_DIR)/lib/include/kernel.h \
+		$(ENGINE_DIR)/lib/path.c $(ENGINE_DIR)/lib/include/kernel.h ../vfs/usr/include/waste/abi/message.h \
 		$(ENGINE_DIR)/lib/include/select.h $(ENGINE_DIR)/lib/include/path.h \
 		../config.h ../vfs/usr/include/waste/abi/fcntl.h
 	mkdir -p $(BUILD_DIR)
@@ -903,6 +923,7 @@ $(TWO_WAIT_TEST_TARGET): ../../src/engine/test/two-wait.c \
 
 $(EXEC_MATRIX_TEST_TARGET): ../../src/engine/test/exec-matrix.c \
 		$(ENGINE_DIR)/store.c $(ENGINE_DIR)/source.c $(ENGINE_DIR)/process.c \
+		$(ENGINE_DIR)/thread_storage.c $(ENGINE_DIR)/thread_tls.c \
 		$(ENGINE_DIR)/lib/kernel.c $(ENGINE_DIR)/lib/path.c $(ENGINE_DIR)/lib/select.c \
 		$(ENGINE_DIR)/checkpoint.c $(ENGINE_DIR)/wasm/load.c \
 		$(ENGINE_DIR)/wasm/opcode.c $(ENGINE_DIR)/wasm/leb.c \
@@ -913,15 +934,16 @@ $(EXEC_MATRIX_TEST_TARGET): ../../src/engine/test/exec-matrix.c \
 		$(ENGINE_DIR)/op/execute_simd.c $(ENGINE_DIR)/op/execute_gc.c \
 		$(ENGINE_DIR)/op/execute_exception.c $(ENGINE_DIR)/op/execute_table.c \
 		$(WAST_GEN_DIR)/dispatch_gen.c $(WAST_GEN_DIR)/wast.tab.c \
-		$(WAST_GEN_DIR)/wast.lex.c $(ENGINE_DIR)/instance.c $(ENGINE_DIR)/api.c
+		$(WAST_GEN_DIR)/wast.lex.c $(ENGINE_DIR)/instance.c $(ENGINE_DIR)/api.c \
+		$(ENGINE_HEADERS) Makefile
 	mkdir -p $(BUILD_DIR)
 	$(CC) -O0 -g -std=c11 -Wall -Wextra -Wpedantic -Werror \
 		-Wno-nonnull-compare \
 		-fsanitize=address,undefined -fno-omit-frame-pointer \
-		-I$(ENGINE_DIR) -I$(ENGINE_DIR)/lib/include -I$(WAST_GEN_DIR) \
+		-I$(ENGINE_DIR) -I$(WAST_GEN_DIR) \
 		../../src/engine/test/exec-matrix.c $(ENGINE_DIR)/store.c \
 		$(ENGINE_DIR)/source.c \
-		$(ENGINE_DIR)/process.c $(ENGINE_DIR)/lib/kernel.c \
+		$(ENGINE_DIR)/process.c $(ENGINE_DIR)/thread_storage.c $(ENGINE_DIR)/thread_tls.c $(ENGINE_DIR)/lib/kernel.c \
 		$(ENGINE_DIR)/lib/path.c $(ENGINE_DIR)/lib/select.c \
 		$(ENGINE_DIR)/checkpoint.c $(ENGINE_DIR)/wasm/load.c \
 		$(ENGINE_DIR)/wasm/opcode.c $(ENGINE_DIR)/wasm/leb.c \
@@ -932,10 +954,7 @@ $(EXEC_MATRIX_TEST_TARGET): ../../src/engine/test/exec-matrix.c \
 		$(ENGINE_DIR)/op/execute_simd.c $(ENGINE_DIR)/op/execute_gc.c \
 		$(ENGINE_DIR)/op/execute_exception.c $(ENGINE_DIR)/op/execute_table.c \
 		$(WAST_GEN_DIR)/dispatch_gen.c $(ENGINE_DIR)/instance.c \
-		$(ENGINE_DIR)/api.c \
-		../aux/libc/runtime/string.c ../aux/libc/runtime/stdlib.c \
-		../aux/libc/runtime/math.c ../aux/libc/runtime/errno.c \
-		lib/stdio.c -lm -o $@
+		$(ENGINE_DIR)/api.c -lm -o $@
 
 $(EXEC_LIFECYCLE_TEST_TARGET): ../../src/engine/test/exec-lifecycle.c \
 		$(ENGINE_DIR)/wasm/load.c $(ENGINE_DIR)/wasm/opcode.c \
@@ -978,6 +997,62 @@ store-checkpoint: $(STORE_CHECKPOINT_TEST_TARGET)
 
 process-lifecycle: $(PROCESS_LIFECYCLE_TEST_TARGET)
 	ASAN_OPTIONS=detect_leaks=0 $(PROCESS_LIFECYCLE_TEST_TARGET)
+
+.PHONY: thread-lifecycle
+include $(ENGINE_DIR)/test/java-runtime/tls-context-fixtures.mk
+thread-lifecycle: $(BUILD_DIR)/thread-lifecycle-sanitize $(BUILD_DIR)/thread-failures-sanitize
+	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/thread-lifecycle-sanitize
+	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/thread-failures-sanitize
+
+.PHONY: atomic-reference
+atomic-reference: gen $(BUILD_DIR)/atomic-encode-sanitize
+	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 node test/atomic-reference.cjs \
+		$(BUILD_DIR)/atomic-encode-sanitize ../vfs/root/test/engine-regressions/atomic-memory.wast \
+		$(BUILD_DIR)/atomic-reference.wasm
+
+$(BUILD_DIR)/atomic-encode-sanitize: test/atomic-encode.c $(SAN_ENGINE_OBJECTS) \
+		$(ENGINE_HEADERS) Makefile $(WAST_TAB_SAN_O) $(WAST_LEX_SAN_O)
+	mkdir -p $(BUILD_DIR)
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Wpedantic -Werror \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		-I$(ENGINE_DIR) -I$(ENGINE_DIR)/include -I$(WAST_GEN_DIR) \
+		test/atomic-encode.c $(SAN_ENGINE_OBJECTS) \
+		$(WAST_TAB_SAN_O) $(WAST_LEX_SAN_O) -lm -o $@
+
+$(BUILD_DIR)/thread-lifecycle-sanitize: $(ENGINE_DIR)/test/thread-lifecycle.c \
+		$(ENGINE_DIR)/test/message-queue-fixture.h \
+		$(ENGINE_DIR)/test/io-result-fixture.h \
+		$(ENGINE_DIR)/test/late-tls-fixture.h \
+		$(ENGINE_DIR)/test/memory-probe-fixture.h \
+		$(ENGINE_DIR)/test/thread-info-fixture.h \
+		$(ENGINE_DIR)/test/thread-fixture.h $(ENGINE_DIR)/test/java-runtime/scalar-fixture.h \
+		$(ENGINE_DIR)/test/java-runtime/spawn-fixture.h \
+		$(JAVA_TLS_FIXTURE_HEADER) \
+		$(SAN_ENGINE_OBJECTS) $(ENGINE_HEADERS) Makefile $(WAST_TAB_SAN_O) $(WAST_LEX_SAN_O)
+	mkdir -p $(BUILD_DIR)
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Wpedantic -Werror \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		-I$(ENGINE_DIR) -I$(ENGINE_DIR)/include -I$(WAST_GEN_DIR) \
+		-I$(JAVA_TLS_FIXTURE_DIR) \
+		$(ENGINE_DIR)/test/thread-lifecycle.c $(SAN_ENGINE_OBJECTS) \
+		$(WAST_TAB_SAN_O) $(WAST_LEX_SAN_O) -lm -o $@
+
+$(BUILD_DIR)/thread-failures-sanitize: test/thread-failures.c test/allocation-faults.h \
+		$(ENGINE_DIR)/test/message-queue-fixture.h \
+		$(ENGINE_DIR)/test/io-result-fixture.h \
+		$(ENGINE_DIR)/test/late-tls-fixture.h \
+		$(ENGINE_DIR)/test/memory-probe-fixture.h \
+		$(ENGINE_DIR)/test/thread-info-fixture.h \
+		$(ENGINE_DIR)/test/java-runtime/spawn-fixture.h \
+		$(ENGINE_DIR)/test/thread-fixture.h $(SAN_ENGINE_OBJECTS) $(ENGINE_HEADERS) \
+		Makefile $(WAST_TAB_SAN_O) $(WAST_LEX_SAN_O)
+	mkdir -p $(BUILD_DIR)
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Wpedantic -Werror \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free \
+		-I$(ENGINE_DIR) -I$(ENGINE_DIR)/include -I$(WAST_GEN_DIR) \
+		test/thread-failures.c $(SAN_ENGINE_OBJECTS) \
+		$(WAST_TAB_SAN_O) $(WAST_LEX_SAN_O) -lm -o $@
 
 $(PROCESS_LIFECYCLE_TEST_TARGET): ../../src/engine/test/process-lifecycle.c \
 		$(SAN_ENGINE_OBJECTS) $(ENGINE_HEADERS) Makefile $(WAST_TAB_SAN_O) $(WAST_LEX_SAN_O)

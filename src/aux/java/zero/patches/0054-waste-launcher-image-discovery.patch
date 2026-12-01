@@ -1,0 +1,27 @@
+--- a/src/java.base/unix/native/libjli/java_md.c
++++ b/src/java.base/unix/native/libjli/java_md.c
+@@ -495,6 +495,16 @@
+     char libjava[MAXPATHLEN];
+     struct stat s;
+ 
++#ifdef WASTE
++    JLI_TraceLauncher("Attempt to get JDK home from launcher executable path\n");
++    if (GetApplicationHome(path, pathsize)) {
++        JLI_Snprintf(libjava, sizeof(libjava), "%s/lib/modules", path);
++        if (stat(libjava, &s) == 0 && S_ISREG(s.st_mode)) {
++            JLI_TraceLauncher("JDK home is %s\n", path);
++            return JNI_TRUE;
++        }
++    }
++#else
+     JLI_TraceLauncher("Attempt to get JRE path from launcher executable path\n");
+ 
+     if (GetApplicationHome(path, pathsize)) {
+@@ -515,6 +525,7 @@
+             return JNI_TRUE;
+         }
+     }
++#endif
+ 
+     if (!speculative)
+       JLI_ReportErrorMessage(JRE_ERROR8 JAVA_DLL);

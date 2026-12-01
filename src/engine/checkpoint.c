@@ -19,6 +19,7 @@ typedef struct {
     uint8_t has_max;
     uint8_t is_64;
     uint8_t process_virtual_memory;
+    uint8_t is_shared;
 } memory_snapshot;
 
 typedef struct {
@@ -116,11 +117,54 @@ static exec_status reject_live_process_handlers(const native_store *store,
     if (!store) return checkpoint_error(error, "null store argument");
     for (int i = 0; i < NATIVE_PROCESS_MAX; i++) {
         const native_process *process = &store->processes[i];
+        if (process->used && process->capsule.loader_error.status != EXEC_OK)
+            return checkpoint_unsupported(error, "checkpointing failed loader initialization is unsupported");
+        if (process->used)
+            for (uint32_t j = 0; j < process->capsule.loaded_library_count; j++) {
+                const native_loaded_library *lib = &process->capsule.loaded_libraries[j];
+                if (lib->initializing || lib->staged)
+                    return checkpoint_unsupported(error, "checkpointing loader initialization is unsupported");
+                if (lib->unloading || lib->unload_abandoned)
+                    return checkpoint_unsupported(error, "checkpointing loader teardown is unsupported");
+            }
+        if (process->used && process->capsule.thread_finalizer_owner)
+            return checkpoint_unsupported(error,
+                "checkpointing a registered thread finalizer is unsupported");
+        if (process->used)
+            for (uint32_t j = 0; j < process->capsule.callback_pin_count; j++)
+                if (process->capsule.callback_pins[j].id)
+                    return checkpoint_unsupported(error,
+                        "checkpointing retained callbacks is unsupported");
         if (process->used &&
             process->capsule.handler.kind != NATIVE_PROCESS_HANDLER_NONE)
             return checkpoint_unsupported(
                 error,
                 "checkpointing a live process handler is unsupported");
+        if (process->used)
+            for (const native_thread_execution *thread = &process->capsule.initial_thread;
+                 thread; thread = thread->next) {
+                if (thread->finalizing)
+                    return checkpoint_unsupported(error, "checkpointing thread finalization is unsupported");
+                if (thread->scalar_calls)
+                    return checkpoint_unsupported(error, "checkpointing scalar calls is unsupported");
+                if (thread->spawn)
+                    return checkpoint_unsupported(error, "checkpointing pending spawn is unsupported");
+                if (thread->mutation_depth)
+                    return checkpoint_unsupported(error, "checkpointing libc mutation is unsupported");
+                if (process->capsule.once_active || thread->once_depth || thread->once_wait_kind)
+                    return checkpoint_unsupported(error, "checkpointing once initialization is unsupported");
+                if (thread->atomic_state != NATIVE_ATOMIC_IDLE)
+                    return checkpoint_unsupported(error,
+                        "checkpointing an active atomic wait is unsupported");
+            }
+        /* Process snapshots retain the selected evaluator and mapping state,
+         * not dormant evaluators, per-thread TLS or join/lifecycle records. */
+        if (process->used && process->capsule.thread_count > 1)
+            return checkpoint_unsupported(error,
+                "checkpointing multiple thread contexts is unsupported");
+        if (process->used && process->capsule.thread_storage)
+            return checkpoint_unsupported(error,
+                "checkpointing thread storage is unsupported");
     }
     return EXEC_OK;
 }
@@ -364,6 +408,7 @@ static int copy_memory(checkpoint_impl *impl, memory_snapshot *snapshot) {
     snapshot->virtual_max_pages = memory->virtual_max_pages;
     snapshot->has_max = memory->has_max;
     snapshot->is_64 = memory->is_64;
+    snapshot->is_shared = memory->is_shared;
     snapshot->process_virtual_memory = memory->process_virtual_memory;
     if (memory->pages > SIZE_MAX / sizeof(*snapshot->page_data) ||
         memory->pages > SIZE_MAX / sizeof(*snapshot->page_protection))
@@ -513,10 +558,21 @@ exec_status native_store_checkpoint_capture(native_store *store,
         !add_global(impl, &store->spectest_f64)) {
         free_impl(impl); return checkpoint_error(error, "checkpoint allocation failed");
     }
-    for (int i = 0; i < store->module_count; i++)
-        if (!add_engine(impl, store->modules[i].engine)) goto alloc_fail;
-    for (int i = 0; i < store->orphan_count; i++)
-        if (!add_engine(impl, store->orphan_engines[i])) goto alloc_fail;
+    for (int p = -1; p < NATIVE_PROCESS_MAX; p++) {
+        native_process_capsule *capsule = p < 0 ? NULL : &store->processes[p].capsule;
+        if (p >= 0 && !store->processes[p].used) continue;
+        native_module_registry *registry = capsule && capsule->namespace ?
+            &capsule->namespace->registry : &store->registry;
+        for (int i = 0; i < registry->module_count; i++)
+            if (!add_engine(impl, registry->modules[i].engine)) goto alloc_fail;
+        for (int i = 0; i < registry->orphan_count; i++)
+            if (!add_engine(impl, registry->orphan_engines[i])) goto alloc_fail;
+        if (!capsule) continue;
+        if (capsule->engine && !add_engine(impl, capsule->engine)) goto alloc_fail;
+        for (uint32_t i = 0; i < capsule->linked_engine_count; i++)
+            if (capsule->linked_engines[i] && !add_engine(impl, capsule->linked_engines[i]))
+                goto alloc_fail;
+    }
     for (size_t i = 0; i < impl->engine_count; i++)
         if (!collect_engine(impl, impl->engines[i].engine)) goto alloc_fail;
     for (size_t i = 0; i < impl->memory_count; i++)
@@ -538,6 +594,7 @@ static exec_status restore_memory(memory_snapshot *snapshot, exec_error *error) 
     exec_memory *memory = snapshot->object;
     exec_memory replacement = {0};
     replacement.resources = memory->resources;
+    replacement.atomic_control = memory->atomic_control;
     if (snapshot->pages > SIZE_MAX / sizeof(*replacement.page_data) ||
         snapshot->pages > SIZE_MAX / sizeof(*replacement.page_protection))
         return checkpoint_error(error, "memory checkpoint is too large");
@@ -584,6 +641,7 @@ static exec_status restore_memory(memory_snapshot *snapshot, exec_error *error) 
     replacement.virtual_max_pages = snapshot->virtual_max_pages;
     replacement.has_max = snapshot->has_max;
     replacement.is_64 = snapshot->is_64;
+    replacement.is_shared = snapshot->is_shared;
     replacement.process_virtual_memory = snapshot->process_virtual_memory;
     *memory = replacement;
     return EXEC_OK;
@@ -613,6 +671,10 @@ exec_status native_store_checkpoint_restore(native_store_checkpoint *checkpoint,
     if (!checkpoint || !checkpoint->impl)
         return checkpoint_error(error, "empty checkpoint");
     checkpoint_impl *impl = checkpoint->impl;
+    if (impl->store) {
+        exec_status status = reject_live_process_handlers(impl->store, error);
+        if (status != EXEC_OK) return status;
+    }
     if (impl->store && impl->shm_namespace) {
         posix_shm_namespace *old = impl->store->shm_namespace;
         posix_shm_namespace_retain(impl->shm_namespace);

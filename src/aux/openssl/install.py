@@ -9,6 +9,20 @@ sys.path.insert(0, str(REPO / "src/html-rt/tools"))
 from vfs import publish, wasm_contract
 
 
+LIBSSL_ONLY_HEADERS = {
+    "dtls1.h",
+    "ebcdic.h",
+    "quic.h",
+    "srtp.h",
+    "ssl.h",
+    "ssl2.h",
+    "ssl3.h",
+    "sslerr.h",
+    "sslerr_legacy.h",
+    "tls1.h",
+}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, required=True)
@@ -22,7 +36,14 @@ def main():
     headers = {}
     for directory in (args.source / "include/openssl", args.build / "include/openssl"):
         for header in sorted(directory.glob("*.h")):
+            if header.name in LIBSSL_ONLY_HEADERS:
+                continue
             headers[header.name] = header.read_bytes()
+    header_dir = args.root / "usr/include/openssl"
+    for removed in sorted(LIBSSL_ONLY_HEADERS):
+        stale = header_dir / removed
+        if stale.is_file():
+            stale.unlink()
     changes.extend(("/usr/include/openssl/" + name, content, 0o644)
                    for name, content in sorted(headers.items()))
     changes.append(("/etc/ssl/openssl.cnf", Path(__file__).with_name("openssl.cnf").read_bytes(), 0o644))

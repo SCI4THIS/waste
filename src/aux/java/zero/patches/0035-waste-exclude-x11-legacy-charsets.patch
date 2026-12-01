@@ -1,0 +1,16 @@
+--- a/make/modules/java.desktop/Java.gmk
++++ b/make/modules/java.desktop/Java.gmk
+@@ -132,6 +132,13 @@
+   EXCLUDES += com/sun/java/swing/plaf/gtk
+ endif
+ 
++ifeq ($(OPENJDK_TARGET_OS), waste)
++  # These compatibility charsets depend on jdk.charsets and only serve X11
++  # font configurations, which WASTE does not provide.
++  EXCLUDE_FILES += sun/font/X11GB2312.java sun/font/X11GBK.java \
++      sun/font/X11KSC5601.java
++endif
++
+ ifeq ($(call isTargetOs, windows macosx), false)
+   EXCLUDE_FILES += sun/awt/AWTCharset.java
+ endif

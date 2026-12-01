@@ -10,9 +10,17 @@ CLANG_VCS_FLAGS := -DLLVM_FORCE_VC_REVISION="$(CLANG_REVISION)" \
 	-DLLVM_FORCE_VC_REPOSITORY="https://github.com/llvm/llvm-project"
 CLANG_STAGE := $(CLANG_SOURCE)/.prepared-$(CLANG_REVISION)
 CLANG_CXX_BUILD := $(CLANG_BUILD)/cxx
+CLANG_CXX_THREADED_BUILD := $(CLANG_BUILD)/cxx-threaded
 CLANG_HOST_BUILD := $(CLANG_BUILD)/native
 CLANG_GUEST_BUILD := $(CLANG_BUILD)/guest
-CLANG_CMAKE ?= $(shell command -v cmake 2>/dev/null || printf '%s' "$(CLANG_BUILD)/cmake-4.1.3-linux-x86_64/bin/cmake")
+CLANG_CMAKE ?= $(shell command -v cmake 2>/dev/null || \
+	if test -x "$(REPO_ROOT)/build/engine/toolchain/cmake/usr/bin/cmake"; then \
+		printf '%s' "$(REPO_ROOT)/build/engine/toolchain/cmake/usr/bin/cmake"; \
+	else printf '%s' "$(CLANG_BUILD)/cmake-4.1.3-linux-x86_64/bin/cmake"; fi)
+CLANG_CMAKE_LIBDIR := $(realpath $(dir $(CLANG_CMAKE))../lib)
+ifneq ($(strip $(CLANG_CMAKE_LIBDIR)),)
+export LD_LIBRARY_PATH := $(CLANG_CMAKE_LIBDIR)$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH))
+endif
 CLANG_CXX ?= clang++
 CLANG_HOST_CC ?= $(CC)
 CLANG_AR ?= llvm-ar
@@ -25,13 +33,27 @@ CLANG_JOBS ?= 1
 CLANG_NO_WASM_OPT := $(findstring --no-wasm-opt,$(shell "$(CLANG_CXX)" --help 2>/dev/null))
 CLANG_ENV = WASTE_SDK_ROOT="$(SDK_ROOT)" WASTE_CLANG_SOURCE="$(CLANG_SOURCE)" WASTE_CLANG_CC="$(CC)" \
 	WASTE_CLANG_CXX="$(CLANG_CXX)" WASTE_CLANG_AR="$(CLANG_AR)" WASTE_CLANG_RANLIB="$(CLANG_RANLIB)"
-CLANG_PROFILES := $(CLANG_DIR)/toolchain.cmake $(CLANG_DIR)/runtime.cmake $(CLANG_DIR)/llvm.cmake $(CLANG_DIR)/clang.mk
+CLANG_THREADED_ENV = $(CLANG_ENV) WASTE_CLANG_THREADED=1
+CLANG_PROFILES := $(CLANG_DIR)/toolchain.cmake $(CLANG_DIR)/runtime.cmake $(CLANG_DIR)/runtime-threaded.cmake $(CLANG_DIR)/llvm.cmake $(CLANG_DIR)/clang.mk
 
-.PHONY: clang clang-source clang-cxx clang-sdk-check clang-native-tools clang-support clang-core clang-dwarf clang-gsym install-clang test-clang
+.PHONY: clang clang-source clang-cxx clang-cxx-threaded test-clang-cxx-threaded test-clang-cxx-threaded-browser clang-sdk-check clang-native-tools clang-support clang-core clang-dwarf clang-gsym install-clang test-clang
 all: clang
 clang: $(CLANG_BUILD)/clang.wasm $(CLANG_BUILD)/wasm-ld.wasm
 clang-source: $(CLANG_STAGE)
 clang-cxx: $(CLANG_CXX_BUILD)/.compiled
+clang-cxx-threaded: $(CLANG_CXX_THREADED_BUILD)/.compiled
+
+test-clang-cxx-threaded: clang-cxx-threaded
+	$(MAKE) LIBC_PROFILE=shared-v1 install-libc
+	$(PYTHON) "$(CLANG_DIR)/test/cxx-threaded.py" \
+		--build-dir "$(CLANG_BUILD)/cxx-threaded-probe" --cc "$(CC)" \
+		--cxx "$(CLANG_CXX)" --ld "$(WASM_LD)" --runner "$(WASM_RUNNER)" --run
+
+test-clang-cxx-threaded-browser: test-clang-cxx-threaded
+	$(MAKE) -C "$(REPO_ROOT)/src/html-rt" BUILD_DIR="$(REPO_ROOT)/build/html-rt" bash-html
+	node "$(REPO_ROOT)/src/html-rt/test/offline-browser.cjs" \
+		"$(REPO_ROOT)/build/html-rt/bash.html" \
+		--clang-cxx-threaded="$(CLANG_BUILD)/cxx-threaded-probe"
 clang-native-tools: $(CLANG_HOST_BUILD)/.compiled
 clang-support: $(CLANG_GUEST_BUILD)/.configured
 	$(CLANG_ENV) "$(CLANG_CMAKE)" --build "$(CLANG_GUEST_BUILD)" --parallel "$(CLANG_JOBS)" --target LLVMSupport
@@ -69,6 +91,24 @@ $(CLANG_BUILD)/probes/cxx-sdk.o: $(CLANG_DIR)/test/cxx-sdk.cpp $(CLANG_CXX_BUILD
 		-c "$<" -o "$@"
 
 $(CLANG_CXX_BUILD)/.compiled: $(CLANG_CXX_BUILD)/.headers
+	$(CLANG_ENV) "$(CLANG_CMAKE)" --build "$(@D)" --parallel "$(CLANG_JOBS)" --target cxx cxxabi
+	touch "$@"
+
+$(CLANG_CXX_THREADED_BUILD)/.configured: $(CLANG_STAGE) $(CLANG_PROFILES) $(SDK_HEADERS)
+	mkdir -p "$(@D)"
+	rm -f "$(@D)/CMakeCache.txt"
+	$(CLANG_THREADED_ENV) "$(CLANG_CMAKE)" -S "$(CLANG_SOURCE)/runtimes" -B "$(@D)" \
+		-G "Unix Makefiles" -C "$(CLANG_DIR)/runtime-threaded.cmake" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CLANG_DIR)/toolchain.cmake" \
+		-DCMAKE_BUILD_TYPE=Release
+	touch "$@"
+
+$(CLANG_CXX_THREADED_BUILD)/.headers: $(CLANG_CXX_THREADED_BUILD)/.configured
+	$(CLANG_ENV) WASTE_CLANG_CXX_HEADERS="$(CLANG_CXX_THREADED_BUILD)/include/c++/v1" \
+		"$(CLANG_CMAKE)" --build "$(@D)" --parallel "$(CLANG_JOBS)" --target generate-cxx-headers generate-cxxabi-headers
+	touch "$@"
+
+$(CLANG_CXX_THREADED_BUILD)/.compiled: $(CLANG_CXX_THREADED_BUILD)/.headers
 	$(CLANG_ENV) "$(CLANG_CMAKE)" --build "$(@D)" --parallel "$(CLANG_JOBS)" --target cxx cxxabi
 	touch "$@"
 

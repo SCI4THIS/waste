@@ -30,23 +30,23 @@
     (i32.eq (i32.load (i32.const 181400)) (i32.const 0x74736177)) i32.and)
   (func $configure
     i32.const 220000 call $init drop
-    i32.const 1000 i32.const 1000 i32.const 100 i32.const 100 i32.const 180036 call $identity_set
+    i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 180036 call $identity_set
     i32.const 180000 i32.const 180006 i32.const 1000 i32.const 100
     i32.const 180008 i32.const 180014 i32.const 180026 call $passwd_set
-    i32.const 180042 i32.const 180006 i32.const 100 i32.const 181100 call $group_set
     i32.const 181100 i32.const 180000 i32.store
     i32.const 181104 i32.const 0 i32.store
+    i32.const 180042 i32.const 180006 i32.const 100 i32.const 181100 call $group_set
     i32.const 181200 i32.const 100 i32.store
     i32.const 181204 i32.const 27 i32.store
     i32.const 2 i32.const 181200 call $groups_set drop)
   (func (export "identity-and-passwd") (result i32)
     (local $record i32)
     call $configure
-    call $getuid i32.const 1000 i32.eq
-    call $geteuid i32.const 1000 i32.eq i32.and
-    call $getgid i32.const 100 i32.eq i32.and
+    call $getuid i32.eqz
+    call $geteuid i32.eqz i32.and
+    call $getgid i32.eqz i32.and
     i32.const 1000 call $getpwuid local.tee $record i32.eqz i32.eqz i32.and
-    local.get $record i32.load i32.const 180000 i32.eq i32.and
+    local.get $record i32.load i32.const 180000 call $strcmp i32.eqz i32.and
     local.get $record i32.load offset=8 i32.const 1000 i32.eq i32.and
     i32.const 180000 call $getpwnam local.get $record i32.eq i32.and
     call $setpwent call $getpwent local.get $record i32.eq i32.and)

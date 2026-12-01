@@ -1,0 +1,22 @@
+--- a/src/java.base/unix/native/libnio/ch/UnixFileDispatcherImpl.c
++++ b/src/java.base/unix/native/libnio/ch/UnixFileDispatcherImpl.c
+@@ -26,7 +26,9 @@
+ #include <sys/mman.h>
+ #include <sys/uio.h>
+ #include <sys/stat.h>
++#if !defined(WASTE_WASM)
+ #include <sys/statvfs.h>
++#endif
+ 
+ #if defined(_ALLBSD_SOURCE)
+ #define lseek64 lseek
+@@ -359,7 +361,9 @@
+ {
+     jint fd = fdval(env, fdo);
+     jint result;
++#if !defined(WASTE_WASM)
+     struct statvfs64 file_stat;
++#endif
+ 
+ #if defined(O_DIRECT) || defined(F_NOCACHE) || defined(DIRECTIO_ON)
+ #ifdef O_DIRECT

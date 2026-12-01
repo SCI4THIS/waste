@@ -1,0 +1,17 @@
+--- a/make/common/modules/LauncherCommon.gmk
++++ b/make/common/modules/LauncherCommon.gmk
+@@ -205,6 +205,14 @@
+ 
+   $$(BUILD_LAUNCHER_$1): $$(BUILD_PLIST_$1)
+ 
++  ifeq ($(call isTargetOs, waste), true)
++    ifeq ($(STATIC_BUILD), true)
++      $$(BUILD_LAUNCHER_$1): $$(shell $(FIND) $(SUPPORT_OUTPUTDIR)/modules_libs/java.base $(SUPPORT_OUTPUTDIR)/modules_libs/java.desktop -name "*.a") \
++          $(SUPPORT_OUTPUTDIR)/modules_libs/jdk.jdwp.agent/libdt_socket.a \
++          $(SUPPORT_OUTPUTDIR)/modules_libs/jdk.jdwp.agent/libjdwp.a
++    endif
++  endif
++
+   ifeq ($(call isTargetOs, aix), true)
+     $$(BUILD_LAUNCHER_$1): $(call FindStaticLib, java.base, jli_static)
+   endif

@@ -1,0 +1,18 @@
+--- a/make/modules/jdk.crypto.cryptoki/Lib.gmk
++++ b/make/modules/jdk.crypto.cryptoki/Lib.gmk
+@@ -27,6 +27,8 @@
+ 
+ ################################################################################
+ 
++ifneq ($(OPENJDK_TARGET_OS), waste)
++
+ $(eval $(call SetupJdkLibrary, BUILD_LIBJ2PKCS11, \
+     NAME := j2pkcs11, \
+     OPTIMIZATION := LOW, \
+@@ -39,4 +41,6 @@
+ 
+ TARGETS += $(BUILD_LIBJ2PKCS11)
+ 
++endif
++
+ ################################################################################

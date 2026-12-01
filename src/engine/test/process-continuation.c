@@ -146,11 +146,11 @@ int main(int argc, char **argv) {
     process_probe probe = {0};
     exec_host_import imports[] = {
         {"env", "fork", probe_fork, &probe, NULL, 0, 0,
-         EXEC_HOST_CONTROL_NONE},
+         EXEC_HOST_CONTROL_NONE, NULL},
         {"env", "exit", unexpected_exit, &probe, NULL, 0, 0,
-         EXEC_HOST_CONTROL_EXIT},
+         EXEC_HOST_CONTROL_EXIT, NULL},
         {"env", "waitpid", probe_waitpid, &probe, NULL, 0, 0,
-         EXEC_HOST_CONTROL_NONE},
+         EXEC_HOST_CONTROL_NONE, NULL},
     };
     exec_imports binding = {.functions = imports, .function_count = 3};
     waste_exec_engine *engine = NULL;

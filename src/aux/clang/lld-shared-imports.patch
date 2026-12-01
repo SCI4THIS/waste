@@ -18,7 +18,21 @@
      }
 --- a/InputFiles.cpp
 +++ b/InputFiles.cpp
-@@ -448,6 +448,16 @@
+@@ -438,6 +438,13 @@
+       // don't want to add them to the symbol table.
+       // TODO(sbc): Instead of hardcoding these here perhaps we could add
+       // this as extra metadata in the `dylink` section.
++#if defined(LLD_WASTE_NAMED_IMPORTS)
++      // A compiler-generated destructor registration addresses its own DSO.
++      // Let LLD synthesize that identity even when libc exports a handle.
++      if (ctx.arg.shared && name == "__dso_handle")
++        continue;
++#endif
++
+       if (name == "__wasm_apply_data_relocs" || name == "__wasm_call_ctors" ||
+           name.starts_with("__start_") || name.starts_with("__stop_"))
+         continue;
+@@ -448,6 +455,16 @@
        switch (wasmSym.Info.Kind) {
        case WASM_SYMBOL_TYPE_FUNCTION:
          s = symtab->addSharedFunction(name, flags, this, wasmSym.Signature);

@@ -1,0 +1,12 @@
+--- a/make/common/modules/LauncherCommon.gmk
++++ b/make/common/modules/LauncherCommon.gmk
+@@ -146,6 +146,8 @@
+           $$(SUPPORT_OUTPUTDIR)/modules_libs/jdk.jdwp.agent/libdt_socket.a \
+           $$(SUPPORT_OUTPUTDIR)/modules_libs/jdk.jdwp.agent/libjdwp.a \
+-          $$(LIBFFI_LIBS)
++          $$(LIBFFI_LIBS) \
++          $$(WASTE_CXX_LIB_DIR)/libc++.a \
++          $$(WASTE_CXX_LIB_DIR)/libc++abi.a
+     endif
+   endif
+ 

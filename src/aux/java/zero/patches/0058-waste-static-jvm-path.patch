@@ -1,0 +1,23 @@
+--- a/src/java.base/unix/native/libjli/java_md.c
++++ b/src/java.base/unix/native/libjli/java_md.c
+@@ -467,6 +467,12 @@
+ GetJVMPath(const char *jrepath, const char *jvmtype,
+            char *jvmpath, jint jvmpathsize)
+ {
++#ifdef WASTE
++    (void) jrepath;
++    (void) jvmtype;
++    JLI_Snprintf(jvmpath, jvmpathsize, "%s", "static");
++    return JNI_TRUE;
++#else
+     struct stat s;
+ 
+     if (JLI_StrChr(jvmtype, '/')) {
+@@ -484,6 +490,7 @@
+         JLI_TraceLauncher("no.\n");
+         return JNI_FALSE;
+     }
++#endif
+ }
+ 
+ /*

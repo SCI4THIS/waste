@@ -1,0 +1,24 @@
+{
+  "fixture": "src/vfs/usr/share/waste/launch.wast",
+  "files": [
+    {
+      "path": "/tmp/coreutils-setup.sh",
+      "source": "src/vfs/root/test/aux/coreutils/setup.sh",
+      "mode": 420
+    },
+    {
+      "path": "/tmp/coreutils-installed.wast",
+      "source": "src/vfs/root/test/aux/coreutils/installed.wast",
+      "mode": 420
+    }
+  ],
+  "events": [
+    {
+      "after": "# ",
+      "text": ". /tmp/coreutils-setup.sh; /bin/wast --verbose /tmp/coreutils-installed.wast; exit \"$?\"\n"
+    }
+  ],
+  "assertions": 29,
+  "exitStatus": 0,
+  "hostTimeoutMs": 120000
+}

@@ -33,7 +33,8 @@ guest libc return -1/EOPNOTSUPP without touching output buffers. Network TLS
 commands require a later socket/broker implementation. Crypto operations use
 native OS entropy or browser Web Crypto through the versioned guest ABI;
 unavailable entropy fails, with no deterministic fallback. The unrelated
-compatibility rand/arc4random functions are not cryptographic RNGs.
+compatibility `rand` function remains deterministic. `arc4random` now also uses
+the secure runtime source and aborts the guest on entropy failure.
 
 In guest Bash:
 

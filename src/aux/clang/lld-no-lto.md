@@ -38,7 +38,9 @@ that import process memory to link against `.so.wasm` providers. Shared function
 imports use the provider's basename without `.so.wasm`, matching the existing
 engine loader registration. Upstream symbol resolution and signature checks
 still apply, local definitions stay local, and unresolved kernel calls keep
-their original namespaces. The original upstream profile remains unchanged.
+their original namespaces. During a shared link, LLD synthesizes the local
+`__dso_handle` used for compiler destructor registration even when a linked
+provider exports its own handle.
 `make -C src/aux test-lld-sdk` checks public-header calls, the shared
 CRT, emitted import namespaces, output/exit status and signature rejection,
 without a host-side rewrite of the guest link result.

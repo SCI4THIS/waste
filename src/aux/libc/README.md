@@ -7,6 +7,78 @@ imported process memory/table and versioned engine-kernel adapters.
 at `src/vfs/lib/libc.so.wasm` and `src/vfs/usr/lib/libc.so.wasm`, using the common
 VFS installation lock. The aux wizard installs libc before commands.
 
+The [large-file ABI](../../../docs/guest-file-offsets.md) supports 64-bit
+`off_t` through `_FILE_OFFSET_BITS=64`, explicit wide interfaces in either
+memory profile, positional I/O, stream positions, record locks and real file
+allocation. Default offset symbols remain compatible with installed binaries.
+Check headers/provider types with `test-libc-largefile-abi`; compiled runtime
+acceptance uses `test-java-zero-file` and its canonical WAST companions.
+
+Both profiles provide `waste_probe_read32` from `<waste/memory.h>`. It inspects
+one word in the caller's guest address space and prepares the entire output
+before copying. Faults return EFAULT instead of delivering a signal; allocation
+failure returns ENOMEM without changing output bytes. Zero SafeFetch uses this
+API while preserving errno on fallback. See [checked memory and error support](../../../docs/guest-memory-probes.md).
+
+`LIBC_PROFILE=shared-v1` builds the same sources into
+`build/aux/libc/shared-v1/libc.so.wasm` with atomics/bulk-memory target features
+and a shared memory import. `install-libc` with that profile publishes separate
+`/lib/waste/shared-v1/` and `/usr/lib/waste/shared-v1/` copies. The default stays
+legacy. Shared libc provides the [pthread lifecycle subset](../../../docs/guest-threads.md)
+and compiler TLS errno. [Pthread keys](../../../docs/guest-pthread-keys.md)
+provide 128 live definitions, generation-safe values and four destructor
+passes through driver-owned finalization. Deleted definitions retain their
+module lease until captured calls return; child repair drops vanished peer
+borrows before key admission or close. Normal/error-checking/recursive mutexes,
+try/timed
+locking and attributes use engine word waits. The shared allocator uses a
+static mutex and engine mutation scopes that defer peers/caught handlers while
+preserving host pump checks. Stream operations use recursive locks across
+blocking I/O and pinned registry snapshots for global flush/close. Exit
+registration uses a short registry lock and a recursive dispatch owner across
+resumable callbacks. Normal exit seals admission before flushing, and return
+from main enters that path without a preliminary CRT flush. Environment APIs
+copy and publish real values, with shared-v1 synchronization, stable interned
+strings and private `execv` vector snapshots; see
+[guest environment](../../../docs/guest-environment.md). Further
+scratch and process-state ownership is described in
+[libc state](../../../docs/guest-libc-state.md): shared TLS scratch, immutable
+fixed locale data, copied domains, bounded UTC conversion, a serialized rand
+stream and runtime-backed arc4random are implemented. Process
+credentials use the process kernel rather than libc shadows, with privileged
+setters and supplementary-group checks; hostname fixtures publish copied names.
+See [guest credentials](../../../docs/guest-credentials.md).
+`uname` reports the WASTE/wasm32 guest identity and a protected hostname copy;
+it preserves caller storage when the hostname is unavailable or too long.
+See the same credential notes for its explicit image-local fixture scope.
+Account fixtures
+publish owned immutable records, use TLS result structs and synchronize shared
+cursors; see [guest accounts](../../../docs/guest-accounts.md). Remaining
+global-state locking, broad cancellation-point delivery and complete atfork
+consistency are still open; this is
+not a full thread-safe-libc conformance claim. See
+[guest memory profiles](../../../docs/guest-memory-profiles.md).
+Shared-v1 [condition variables](../../../docs/guest-conditions.md) provide
+process-private wait/notify, clock attributes, absolute timeouts and correct
+mutex reacquisition/destruction lifetime. Deferred cancellation is delivered
+from condition/semaphore waits, select/pselect/poll waits, sleep/nanosleep/usleep,
+descriptor reads and writes, blocking `F_SETLKW` record-lock waits (also exposed as
+`lockf(F_LOCK)`), `sigwait`/`sigwaitinfo`/`sigtimedwait`, blocking
+`wait`/`waitpid`/`waitid`, `open`, `openat`, `creat`, `close`, positional `pread`/`pwrite`,
+`readv`/`writev`, and `fsync`/`fdatasync`; canceled blocking stdio reads and writes release the
+per-stream lock during cleanup. `msync` checks pending cancellation before
+dispatching its synchronous flush. `pause()` waits through `select()`, while
+`sigsuspend()` waits through `pselect()` with the requested temporary mask;
+both participate in deferred cancellation and caught-signal interruption.
+Blocking shared-v1 rwlock acquisition and timed acquisition also cancel parked
+waiters and undo grants that race cancellation; dedicated runtime acceptance
+is part of `test-java-rwlock` and its browser companion. Other cancellation
+points remain open. Legacy
+condition declarations remain unavailable.
+`make -C src/aux test-java-memory-profile` installs and tests both provider
+graphs through actual compiled C/C++ guests and canonical WAST; `test-libc`
+with `LIBC_PROFILE=shared-v1` delegates to that boundary gate.
+
 `make -C src/aux test-libc` runs the authored `tests/*.wast` through
 `/bin/wast --verbose` in native Bash. Assertions live entirely in those WAST
 files, and call the installed shared library through Bash's process memory,
@@ -63,9 +135,17 @@ the existing binary128 formatting cases.
 `clocks.wast` checks `clock_gettime` for realtime and monotonic, including
 progression across a yielding sleep, the 16-byte guest timespec, errno,
 canaries and complete-range rejection without a partial timestamp write.
-Only CLOCK_REALTIME and CLOCK_MONOTONIC are exposed; CPU clocks, setters and
-POSIX timer creation are not provided. Missing runtime clock callbacks return
-ENOSYS rather than a synthetic epoch value.
+`clock_nanosleep` supports relative and absolute deadlines on those two clocks,
+returns errors directly and preserves errno. The Java cleanup probe interrupts
+`nanosleep` with a process alarm and checks its `EINTR` remaining time. CPU
+clocks, setters and POSIX timer creation are not provided. Missing runtime clock
+callbacks return ENOSYS rather than a synthetic epoch value.
+`calendar-text.wast` checks bounded date strings, UTC narrow/wide formatting,
+UTF-8 conversion boundaries and explicit unavailable CPU accounting. `ctime`
+and `asctime` use shared-v1 TLS scratch; their `_r` variants retain caller
+ownership. `wcsrtombs` length queries preserve the source pointer. Both UTF-8
+maximum-width macros report four through authored headers. See
+[calendar/text contracts](../../../docs/guest-libc-state.md#calendar-conversion).
 `vsnprintf.wast` checks the existing public shared `vsnprintf`/`vsprintf`
 providers: return counts, truncation, exact fit, one-byte/zero-size buffers,
 empty formatting, mixed wide/promoted arguments, repeated argument areas and
@@ -83,7 +163,9 @@ as a guest extension; other invalid pointers remain ordinary invalid C inputs.
 Null optional strings in a configured record are copied as empty strings.
 Reentrant calls do not consume the enumeration cursor or allocate storage.
 This provides the existing guest account database, without host NSS lookup,
-`/etc/passwd` parsing, or new account enumeration semantics.
+`/etc/passwd` parsing, or a full account database. `test-java-accounts` adds
+concurrent C/C++ publication, lookup and shared-cursor checks across both libc
+profiles, with copied member/alias vectors and allocation-failure rollback.
 The public `sysconf` queries the engine's actual combined argv/environment
 string budget for `_SC_ARG_MAX` through `waste_get_exec_limits`; the same
 public query also returns argument and environment entry limits. These come
@@ -221,9 +303,28 @@ checks exact deadlines, interruption and actual LLVM retries in both runtimes.
 Public `rusage` uses time64 `timeval` timestamps and wasm32 `long` counters.
 CPU accounting is unavailable: `getrusage` returns -1/ENOSYS for SELF/CHILDREN
 and -1/EINVAL for invalid selectors without accessing the output. The legacy
-env adapter follows the same contract. Resource-limit storage remains a
-compatibility facade, without kernel enforcement. `resource-usage.wast`
-checks the unsupported/error boundary and untouched output.
+env adapter follows the same contract. `resource-usage.wast` checks the
+unsupported/error boundary and untouched output. `RLIMIT_NOFILE` uses the
+process kernel's enforced soft/hard descriptor limits; getdtablesize and
+sysconf(_SC_OPEN_MAX) observe the live bound. Fork/exec preserve it, hard-limit
+raises require effective UID zero and the physical 256-slot ceiling always
+applies. `RLIMIT_NPROC` independently counts live same-real-UID tasks within
+the session at fork/pthread admission; completed joinable tasks and zombies
+release live slots. Threads share the tuple, fork copies it privately and exec
+retains it. `RLIMIT_STACK` starts unlimited and constrains future guest thread
+stack requests after its soft limit is lowered. `RLIMIT_FSIZE` limits regular
+file growth: crossing writes emit the allowed prefix and queue SIGXFSZ, while
+further growth returns EFBIG. Threads share these limits, and fork/exec inherit
+them. CPU, DATA, CORE, RSS and AS still return ENOSYS. See
+[guest resource limits](../../../docs/guest-resource-limits.md).
+
+Guest mappings use unsigned wasm32 addresses/lengths and a separate i64 offset.
+`MAP_NORESERVE` retains demand-backed anonymous storage. Private anonymous
+`MAP_FIXED` replacement prepares metadata before retiring old backing and
+stale wait/result interests; incoming file/shared fixed mappings remain
+unavailable. Engine-owned layout regions stay protected. See
+[guest virtual memory](../../../docs/guest-virtual-memory.md) for the contract
+and the compiled Zero backend gate.
 
 Shared `_Exit` calls the existing engine `_exit` provider. The
 [LLVM process system fixture](../../system-tests/clang/process/README.md)
@@ -233,8 +334,30 @@ allocation-backed list in exit.c; see the
 [shutdown fixture](../../system-tests/clang/shutdown/README.md).
 Normal exit invokes callbacks before the kernel boundary. The allocator
 bootstrap clears abandoned registrations after successful exec, while fork
-inherits private state. Automatic C++ dlclose cleanup, concurrent registration
-and buffered flush conformance remain separate acceptance work.
+inherits private state. Shared-v1 serializes registrations and finalizers,
+retains original plain/C++ exit callback code and declared module homes until
+return, and repairs vanished-peer running registrations in the fork child.
+The DSO CRT registers the original typed plain callback directly. Published
+pending CRT-scoped work drains at close; provisional/running interests block
+close, and an unfinished drain fails without freeing its code/data.
+The common v2 thread dispatcher also retires claimed static callbacks and all
+recursive dispatch ownership after an exited routine's evaluators are
+abandoned, before cleanup/TLS/keys. Nonempty static drains bind this dispatcher
+when possible; empty drains and private custom bindings keep their existing
+contract. This repair allocates no additional callback leases or termination
+records. `test-java-exit-browser` covers
+pending/running unload refusal, explicit draining and fork ownership in native,
+standalone, worker and offline Chromium execution. See
+[process exit registrations](../../../docs/guest-threads.md#process-exit-registrations)
+and [DSO finalization admission](../../../docs/guest-dynamic-lookup.md#finalization-admission-contract)
+for supported CRT teardown and remaining ownership/recovery limits.
+
+The private shared callback-admission boundary also covers key creation and
+TLS/cleanup registration, including paired once cleanup interests. An active
+once initializer uses its existing engine fork protection so nested cleanup
+cannot deadlock a fork waiting for it. `test-java-callback-fork-schedules-browser`
+exercises seven publication windows, full child lease-pool recovery and
+staged negative controls without changing installed providers.
 
 `execv` supplies the current public `environ` to the existing execve provider
 and uses its exact path without PATH lookup. `wait` selects any child through
@@ -343,3 +466,75 @@ The guest `fmin`/`fmax` use explicit C numeric/NaN and signed-zero handling,
 avoiding a Wasm compiler builtin lowering back into the same library function.
 Shared process startup applies PIC data relocations before constructors; the runtime
 system regression is documented in `src/cli-rt/test/relocated-callbacks`.
+## Semaphore synchronization
+
+Shared-v1 provides seven unnamed process-private semaphore APIs with atomic
+token publication, blocking/try/absolute realtime waits, per-thread errno and
+signal-handler-safe posting. Named operations and legacy calls remain
+unavailable; process sharing and deferred cancellation are not implemented.
+See [guest semaphores](../../../docs/guest-semaphores.md) for object lifetime,
+limits and the compiled/forced-schedule verification commands.
+
+## Compiler C++ TLS termination
+
+Shared-v1 exports `__cxa_thread_atexit` and `__cxa_thread_atexit_impl` for
+actual compiler TLS destructors. A common dispatcher drains them before key
+callbacks; normal process exit drains the caller's TLS before static exit
+handlers. Registrations retain callback code and the home DSO through waits,
+fork and private child repair. Legacy libc does not export this ABI. See
+[C++ TLS destruction](../../../docs/guest-cxx-tls.md) and run
+`make -C src/aux test-java-tls-dtors`. Late-loaded TLS initialization,
+cleanup/cancellation and the complete C++ runtime remain open.
+
+## Pthread cleanup records
+
+Shared-v1 paired cleanup macros use a private four-byte frame and share the
+termination registry with compiler C++ TLS. V2 finalization preserves suspended
+C-stack arguments and dispatches cleanup before TLS/key destruction. Code leases
+survive blocked calls and fork, and retire after the captured invocation ends.
+The old v1 finalizer ABI and application CRT remain supported. See
+[cleanup handlers](../../../docs/guest-pthread-cleanup.md) and
+`make -C src/aux test-java-cleanup`. This covers deferred cancellation at
+condition, pselect, pipe-read, full-pipe-write and both fcntl/lockf record-lock waits, with wider
+cancellation-point coverage still open.
+
+Shared-v1 `pthread_once` provides acquire/release publication, initializer
+exit/retry cleanup and engine-owned fork admission. See
+[guest once initialization](../../../docs/guest-once.md) for storage,
+recursive-entry, code-lifetime and bounded-pool requirements. Remaining
+cancellation points and complete atfork-state repair remain open.
+
+Fork snapshots the selected caller's cancellation enabled state, pending
+request and logical cancellation-point scope after prepare handlers. Committed
+termination retains its origin and saved result. Requests remain independent
+between parent and child, vanished-peer requests are excluded and kernel wait
+records start empty. The `test-java-dso-profile` companion adds 158 canonical
+assertions for these cases, including fork inside cancellation cleanup followed
+by TLS/key destruction, with native/sanitizer and offline-browser parity.
+See [cancellation](../../../docs/guest-pthread-cancellation.md) for the
+native-libc reference and limits of this child-repair contract.
+
+Shared-v1 now implements process-private [read/write locks](../../../docs/guest-rwlocks.md),
+including recursive reads, FIFO writer admission, reader batching, try/timed
+operations and fork repair of process-resident wait records. Legacy declarations,
+process-shared operation and nonstandard kind selection stay unavailable.
+
+`waste_call_scalar` exposes the versioned engine call bridge through
+`<waste/scalar-call.h>`. It checks the real guest function type, copies scalar
+arguments once and retains caller/target code through blocking callbacks.
+Its negative error returns preserve errno; captured result mappings cannot be
+redirected by address reuse. See [scalar calls](../../../docs/guest-scalar-calls.md)
+and `make -C src/aux test-java-scalar` for the private Zero libffi adapter gate.
+
+Shared-v1 `pthread_sigmask`, `pthread_kill` and `sigwait` use full-width TIDs,
+per-thread pending queues and the existing kernel wait path. They return
+positive errors without setting errno. Process dispositions and alarms stay
+shared; fork clears pending state while exec preserves the caller/process
+queues, mask and alarm. See [thread signals](../../../docs/guest-thread-signals.md)
+and `make -C src/aux test-java-signals`. Queued real-time payloads, blocking
+handlers and deferred pthread cancellation remain unavailable.
+
+Shared-v1 `<waste/thread.h>` provides `waste_get_thread_info`: full-width live
+thread identity, actual guest C-stack/guard bounds and live/saved compiler stack
+pointers. The 40-byte output is unchanged on errors; legacy public use is
+unavailable. See [thread metadata](../../../docs/guest-thread-metadata.md) for lifetime, wire ABI and acceptance.

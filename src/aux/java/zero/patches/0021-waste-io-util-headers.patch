@@ -1,0 +1,14 @@
+--- a/src/java.base/unix/native/libjava/io_util_md.c
++++ b/src/java.base/unix/native/libjava/io_util_md.c
+@@ -33,8 +33,10 @@
+-#if defined(__linux__) || defined(_ALLBSD_SOURCE) || defined(_AIX)
++#if defined(__linux__) || defined(_ALLBSD_SOURCE) || defined(_AIX) || defined(WASTE)
+ #include <sys/ioctl.h>
+ #endif
+ 
+ #if defined(__linux__)
+ #include <linux/fs.h>
+ #include <sys/stat.h>
++#elif defined(WASTE)
++#include <sys/stat.h>
+ #endif

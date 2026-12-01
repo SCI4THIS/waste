@@ -1,0 +1,32 @@
+--- a/src/hotspot/os/posix/signals_posix.hpp
++++ b/src/hotspot/os/posix/signals_posix.hpp
+@@ -27,6 +27,10 @@
+ 
+ #include "memory/allStatic.hpp"
+ #include "utilities/globalDefinitions.hpp"
++
++#ifdef WASTE
++#include "signals_waste.hpp"
++#else
+ 
+ class outputStream;
+ class Thread;
+@@ -76,4 +80,6 @@
+   static void* user_handler(); // Needed for signal handler comparisons
+ };
+ 
++#endif // WASTE
++
+ #endif // OS_POSIX_SIGNALS_POSIX_HPP
+--- a/make/hotspot/lib/JvmOverrideFiles.gmk
++++ b/make/hotspot/lib/JvmOverrideFiles.gmk
+@@ -30,6 +30,9 @@
+ # status for individual files on specific platforms.
+ 
+ ifeq ($(call isTargetOs, waste), true)
++  # The Zero guest uses ordinary signal dispatch and explicit Java safepoints.
++  JVM_EXCLUDE_FILES += signals_posix.cpp suspendedThreadTask.cpp \
++      threadCrashProtection_posix.cpp
+   # Guest function-table handles are not ELF addresses.
+   JVM_EXCLUDE_FILES += decoder_elf.cpp elfFile.cpp elfFuncDescTable.cpp \
+       elfStringTable.cpp elfSymbolTable.cpp

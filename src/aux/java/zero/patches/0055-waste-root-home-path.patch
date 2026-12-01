@@ -1,0 +1,27 @@
+--- a/src/java.base/unix/native/libjli/java_md_common.c
++++ b/src/java.base/unix/native/libjli/java_md_common.c
+@@ -62,12 +62,22 @@
+ 
+     char *p = findLastPathComponent(buf, pathisdll ? "/lib/" : "/bin/");
+     if (p != NULL) {
+-        *p = '\0';
++        if (p == buf) {
++            buf[0] = '/';
++            buf[1] = '\0';
++        } else {
++            *p = '\0';
++        }
+         return JNI_TRUE;
+     }
+     p = findLastPathComponent(buf, pathisdll ? "/bin/" : "/lib/");
+     if (p != NULL) {
+-        *p = '\0';
++        if (p == buf) {
++            buf[0] = '/';
++            buf[1] = '\0';
++        } else {
++            *p = '\0';
++        }
+         return JNI_TRUE;
+     }
+     return JNI_FALSE;

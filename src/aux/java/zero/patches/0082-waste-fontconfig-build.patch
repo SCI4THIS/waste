@@ -1,0 +1,12 @@
+--- a/make/modules/java.desktop/gendata/GendataFontConfig.gmk
++++ b/make/modules/java.desktop/gendata/GendataFontConfig.gmk
+@@ -26,1 +26,5 @@
+-FONTCONFIG_DATA_DIR := $(MODULE_SRC)/$(OPENJDK_TARGET_OS)/data/fontconfig
++ifeq ($(OPENJDK_TARGET_OS), waste)
++  FONTCONFIG_DATA_DIR := $(MODULE_SRC)/waste/data/fontconfig
++else
++  FONTCONFIG_DATA_DIR := $(MODULE_SRC)/$(OPENJDK_TARGET_OS)/data/fontconfig
++endif
+ FONTCONFIG_SRC_FILE := $(FONTCONFIG_DATA_DIR)/fontconfig.properties
+ 
+ FONTCONFIG_DEST_DIR := $(SUPPORT_OUTPUTDIR)/modules_libs/$(MODULE)

@@ -7,7 +7,7 @@
 
 typedef struct cli_guest_session native_runtime;
 typedef struct {
-    unsigned timeout_ms, cancel_after_ms, columns, rows;
+    unsigned timeout_ms, cancel_after_ms, columns, rows, max_memory_pages;
     int control_fd, trace_waits, trace_process;
     int merge_output, report_default, raw_output, diagnostic_output, empty_descriptors, disable_test_suite;
     int clock_realtime_fixed, clock_monotonic_fixed;

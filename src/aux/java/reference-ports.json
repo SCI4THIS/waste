@@ -1,0 +1,37 @@
+{
+  "format": 1,
+  "scope": "Reviewed porting references, not production dependencies or executable acceptance",
+  "reviewed": "2026-10-31",
+  "openjdk": {
+    "repository": "https://github.com/bmarti44/openjdk",
+    "revision": "e339656cdd1c9e09aaf1c4ca9a87c399e3df56a7",
+    "parent": "97a3d2372d457c5a72413df14bf08cf99545c695",
+    "author": "Brian Martin",
+    "changed_files": 51,
+    "additions": 3008,
+    "deletions": 27,
+    "reviewed_blobs": {
+      "make/autoconf/platform.m4": "b85ed6504b98151660cf659e00bec991baa81f0e",
+      "src/hotspot/os/emscripten/os_emscripten.cpp": "b904251ea81cf33cc3d822218aeba683bc148237",
+      "src/hotspot/os_cpu/emscripten_zero/atomic_emscripten_zero.hpp": "639d07ac08c80ef4e0cd3e1a9930857ebfd40f83",
+      "src/hotspot/os_cpu/emscripten_zero/os_emscripten_zero.cpp": "a224a56dfde2eed7f31474556dfae567254ba51d",
+      "src/java.base/share/native/libjimage/imageDecompressor.cpp": "3ee6d2b96fcf6eebd6c3412f4b61770e6a9f3b32"
+    }
+  },
+  "javabox": {
+    "repository": "https://github.com/bmarti44/javabox",
+    "revision": "b8747164c2bd09c6889829bf747d4b7f82784627",
+    "files_sha256": {
+      "build/build-jvm-wasm.sh": "8087259e6403a584bbd2e0a65f6bdf9a5169ad883afeffe60ed2fa8235a8718c",
+      "build/link-direct-wasm.sh": "55ab3f35e80afca52b02802b717f6809a41311672eb9730a62ac4f10431d05eb",
+      "build/build-jdk-modules.sh": "8593e46e81e4d65c0a47c5f23b86221e582e348aff21d5f0a9afd9ee6027c2f1",
+      "build/build-jdk-native.sh": "eb13e7e01b5b77df80e6116f8e8381821516084b568e2556edd39764ca41f0dc"
+    }
+  },
+  "libffi": {
+    "repository": "https://github.com/bmarti44/libffi-emscripten",
+    "revision": "0b72a27b7cd647eb31f15144dcfeacde864de9f1",
+    "parent": "3d0ce1e6fcf19f853894862abcbac0ae78a7be60",
+    "changed_path": "src/wasm32/ffi.c"
+  }
+}

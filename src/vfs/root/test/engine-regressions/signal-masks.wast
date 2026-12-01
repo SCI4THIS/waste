@@ -169,6 +169,8 @@
 (assert_return (invoke "word" (i32.const 96)) (i32.const 2))
 (assert_return (invoke "pending" (i32.const 128)) (i32.const 0))
 (assert_return (invoke "word" (i32.const 128)) (i32.const 0))
+
+
 (assert_return (invoke "poll" (i32.const 144)) (i32.const 0))
 (assert_return (invoke "calls") (i32.const 1))
 
@@ -214,3 +216,41 @@
 (assert_return (invoke "mask" (i32.const 2) (i32.const 64) (i32.const 0)) (i32.const 0))
 (assert_return (invoke "pending" (i32.const 128)) (i32.const 0))
 (assert_return (invoke "word" (i32.const 128)) (i32.const 0))
+
+;; Handler entry uses pselect's temporary mask, including all four words.
+;; The original mask is restored only for the interrupted caller. The old
+;; implementation restored it before handler entry and hid that mistake when
+;; the only original blocked bit was the handler's own signal.
+(module
+  (import "env" "sigprocmask" (func $mask (param i32 i32 i32) (result i32)))
+  (import "env" "sigaction" (func $action (param i32 i32 i32) (result i32)))
+  (import "env" "raise" (func $raise (param i32) (result i32)))
+  (import "env" "pselect" (func $poll (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory 1)
+  (func $handler (param i32)
+    (if (call $mask (i32.const 99) (i32.const 0) (i32.const 128)) (then unreachable)))
+  (func (export "run") (result i32) (local $result i32)
+    (i32.store (i32.const 32) (i32.const 2050))
+    (i32.store (i32.const 36) (i32.const 1))
+    (i32.store (i32.const 48) (i32.const 512))
+    (i32.store (i32.const 56) (i32.const 1))
+    (i32.store (i32.const 64) (i32.const 4))
+    (i32.store (i32.const 68) (i32.const 16384))
+    (i32.store (i32.const 80) (i32.const 0x80000000))
+    (if (call $mask (i32.const 2) (i32.const 32) (i32.const 0)) (then unreachable))
+    (if (call $action (i32.const 2) (i32.const 64) (i32.const 0)) (then unreachable))
+    (if (call $raise (i32.const 2)) (then unreachable))
+    (local.set $result (call $poll (i32.const 0) (i32.const 0) (i32.const 0)
+      (i32.const 0) (i32.const 96) (i32.const 48)))
+    (if (call $mask (i32.const 99) (i32.const 0) (i32.const 144)) (then unreachable))
+    (local.get $result))
+  (func (export "word") (param i32) (result i32) (i32.load (local.get 0))))
+(assert_return (invoke "run") (i32.const -4))
+(assert_return (invoke "word" (i32.const 128)) (i32.const 16898))
+(assert_return (invoke "word" (i32.const 132)) (i32.const 0))
+(assert_return (invoke "word" (i32.const 136)) (i32.const 1))
+(assert_return (invoke "word" (i32.const 140)) (i32.const 0x80000000))
+(assert_return (invoke "word" (i32.const 144)) (i32.const 2050))
+(assert_return (invoke "word" (i32.const 148)) (i32.const 1))
+(assert_return (invoke "word" (i32.const 152)) (i32.const 0))
+(assert_return (invoke "word" (i32.const 156)) (i32.const 0))

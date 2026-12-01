@@ -1,0 +1,8 @@
+--- a/make/autoconf/flags-cflags.m4
++++ b/make/autoconf/flags-cflags.m4
+@@ -974 +974 @@
+-      $JDK_PICFLAG ${$1_CFLAGS_CPU_JDK_LIBONLY}"
++      $JDK_PICFLAG ${$1_CFLAGS_CPU_JDK_LIBONLY} $CFLAGS_JDKLIB_EXTRA"
+@@ -976 +976 @@
+-      $JDK_PICFLAG ${$1_CFLAGS_CPU_JDK_LIBONLY}"
++      $JDK_PICFLAG ${$1_CFLAGS_CPU_JDK_LIBONLY} $CXXFLAGS_JDKLIB_EXTRA"

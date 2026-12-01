@@ -10,14 +10,20 @@ import tempfile
 REPO = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(REPO / "src/html-rt/tools"))
 import guest_sdk
-from guest_providers import inspect_sdk
+from guest_providers import ProviderError, inspect_sdk, wasm_linker
 import wasm_signatures
 
 
 def main():
     root = REPO / "src/vfs"
     manifest = guest_sdk.audit(root)
-    manifest["api"] = inspect_sdk(REPO, root, manifest)
+    try:
+        manifest["api"] = inspect_sdk(REPO, root, manifest)
+    except ProviderError as error:
+        report = REPO / "build/engine/guest-sdk/header-provider-errors.json"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps(error.report, indent=2, sort_keys=True) + "\n")
+        raise ValueError(f"{error}; full report: {report}") from None
     command = ["clang", "--target=wasm32", "-std=c11", "-Werror", "-x", "c",
                *guest_sdk.include_flags(root)]
     names = sorted(e["path"].removeprefix("/usr/include/") for e in manifest["headers"]
@@ -54,10 +60,13 @@ def main():
                         raise AssertionError(f"guest preprocessing escaped mounted SDK: {path}")
         probe = REPO / "src/aux/libc/test/sdk/abi.c"
         subprocess.run(command + ["-fsyntax-only", str(probe)], check=True)
+        subprocess.run([sys.executable, str(probe.with_name("large-file.py"))], check=True)
         binary = Path(temporary) / "abi.wasm"
-        subprocess.run(command + ["-O2", "-nostdlib", "-Wl,--no-entry", "-Wl,--export=sdk_check",
-                                  "-Wl,--export=sdk_assert_fail",
-                                  str(probe), "-o", str(binary)], check=True)
+        object_file = Path(temporary) / "abi.o"
+        subprocess.run(command + ["-O2", "-c", str(probe), "-o", str(object_file)], check=True)
+        linker, env = wasm_linker(REPO)
+        subprocess.run([linker, "--no-entry", "--export=sdk_check", "--export=sdk_assert_fail",
+                        str(object_file), "-o", str(binary)], check=True, env=env)
         subprocess.run(["node", "-e", 'const fs=require("fs"),assert=require("assert");'
                         'const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));'
                         'const i=new WebAssembly.Instance(m);assert.equal(i.exports.sdk_check(),1);'

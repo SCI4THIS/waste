@@ -1,7 +1,7 @@
 # Retained native kernel coverage
 
-Current CHECK inventory of `src/vfs/root/test/diy-posix-test/posix-kernel.c`: **27 helpers, 200 retained
-CHECK sites and 340 successful runtime checks**. See
+Current CHECK inventory of `src/vfs/root/test/diy-posix-test/posix-kernel.c`: **30 helpers, 285 retained
+CHECK sites and 425 successful runtime checks**. See
 [test boundary selection](techniques.md#test-boundary-selection) for the
 distinction between guest outcomes and private C invariants.
 
@@ -16,7 +16,12 @@ full-width deadline arithmetic, bringing current totals to 184/324.
 Status/wait ownership adds sixteen sites/checks for shared OFD identity, stable
 wait tokens, nonblocking cancellation, copied terminal minimums independent of
 SELECT readiness, restored blocking registration, retained regular status across
-namespace rebasing, teardown and saturated-ref rejection, bringing totals to 200/340.
+namespace rebasing, teardown and saturated-ref rejection, bringing that reviewed
+baseline to 200/340. Credential and descriptor-limit ownership add two helpers
+and 53 sites/checks (253/393). Wide file-position ownership adds one helper and
+24 sites/checks, bringing that milestone's totals to 277/417. Task-limit tuple,
+privilege, output and clone guards add eight sites/checks, for current totals
+of 285/425.
 
 Each retained ordinal is classified below. Guest complements exercise public
 behavior but do not replace the named C boundary. Supporting open/read/write
@@ -126,6 +131,17 @@ pending would make the next read return EINTR instead of testing VMIN.
 | `test_foreground_process_group_routing` 1 | Direct host background VINTR enqueue | Shared process-group session delivers real terminal bytes |
 | `test_foreground_process_group_routing` 2/4 | Private signal is absent while background and consumed after foreground routing | Guest sigpending exposes blocked signals, not the whole private queue |
 | `test_foreground_process_group_routing` 3 | Raw kernel pselect EINTR | Guest session observes interruption and handler delivery |
+
+## Credentials, descriptor/task limits and wide file positions
+
+| Helper / ordinals | Retained boundary | Guest complement |
+| --- | --- | --- |
+| `test_credentials` 1–20 | Direct kernel identity/group injection, bounded copied state and failed-mutation snapshots | Compiled `pthread-credentials` observations check public APIs and thread/process transitions |
+| `test_descriptor_limits` 1–41 | Kernel-owned descriptor/task tuples, privilege/NULL/overflow guards, physical-table bounds, clone ownership, descriptor/reference identity and failed-allocation snapshots | Compiled `pthread-rlimit` and `zero-tasks` observations check public limit behavior |
+| `test_wide_file_positions` 1–8 | Fixture setup, actual OFD identity across dup and offset-independent access to the same backing object | `zero-file.wast` checks compiled wide and narrow interfaces |
+| `test_wide_file_positions` 9–19 | Full-width private cursor/output parameters, checked overflow/NULL guards, exact backing capacity and nonpublication on failed resize | `positional-io.wast` checks guest buffer and arithmetic errors; compiled probes check actual headers/streams/allocation |
+| `test_wide_file_positions` 20–23 | Explicit clone lock identity, shared inode conflict and unrepresentable narrow C output without mutation | Compiled wide-lock calls complement the private cross-owner conflict query |
+| `test_wide_file_positions` 24 | Direct resident-file hint API descriptor/range validation | Compiled probes check direct error-number and errno conventions |
 
 ## Verification and remaining work
 

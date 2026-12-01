@@ -95,9 +95,9 @@ int main(void) {
     memset(modules, 0, sizeof(modules));
     modules[0].engine = provider;
     modules[1].engine = consumer;
-    store.modules = modules;
-    store.module_count = 2;
-    store.module_capacity = 2;
+    native_store_registry(&store)->modules = modules;
+    native_store_registry(&store)->module_count = 2;
+    native_store_registry(&store)->module_capacity = 2;
 
     native_store_checkpoint checkpoint;
     native_store_checkpoint_init(&checkpoint);
@@ -191,14 +191,14 @@ int main(void) {
     table->elements[1].func_idx = 99;
     table->size = 2;
     global->value.i32 = 99;
-    provider->active_call_depth = 1;
-    provider->yield_frames[0].valid = 1;
-    provider->yield_frames[0].func_idx = 17;
-    provider->yield_frames[0].pc = 23;
-    provider->local_frame_capacities[0] = 1;
-    provider->local_frames[0] = calloc(1, sizeof(*provider->local_frames[0]));
-    provider->local_frames[0][0].type = WASM_VALTYPE_I32;
-    provider->local_frames[0][0].i32 = -1;
+    provider->evaluator.active_call_depth = 1;
+    provider->evaluator.yield_frames[0].valid = 1;
+    provider->evaluator.yield_frames[0].func_idx = 17;
+    provider->evaluator.yield_frames[0].pc = 23;
+    provider->evaluator.local_frame_capacities[0] = 1;
+    provider->evaluator.local_frames[0] = calloc(1, sizeof(*provider->evaluator.local_frames[0]));
+    provider->evaluator.local_frames[0][0].type = WASM_VALTYPE_I32;
+    provider->evaluator.local_frames[0][0].i32 = -1;
     uint8_t restored_value = 0;
     check(native_store_checkpoint_restore(&nested, &error) == EXEC_OK &&
           memory->pages == 2 &&
@@ -235,9 +235,9 @@ int main(void) {
           wide->elements[0].owner == NULL && wide->elements[9].owner == NULL,
           "restore resets unimported spectest table64 contents and growth");
     check(global->value.i32 == 7, "global value is restored");
-    check(provider->active_call_depth == 0 &&
-          !provider->yield_frames[0].valid &&
-          provider->local_frames[0] == NULL,
+    check(provider->evaluator.active_call_depth == 0 &&
+          !provider->evaluator.yield_frames[0].valid &&
+          provider->evaluator.local_frames[0] == NULL,
           "linked evaluator yield state is restored");
 
     waste_exec_engine *provider_clone = NULL;

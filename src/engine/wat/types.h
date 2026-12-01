@@ -41,7 +41,7 @@ typedef enum {
 } wast_action_kind;
 
 /* Size limits */
-#define WAST_MAX_PARAMS        128
+#define WAST_MAX_PARAMS        257
 #define WAST_MAX_LOCALS        2048
 #define WAST_MAX_CODE_BYTES    65536
 /* Bounded decoded WAsm names, including their trailing C NUL. */
@@ -132,6 +132,7 @@ typedef struct {
 typedef struct {
     uint64_t offset;
     uint32_t alignment;
+    uint8_t has_alignment;
 } wast_memarg;
 
 /* Global definition */

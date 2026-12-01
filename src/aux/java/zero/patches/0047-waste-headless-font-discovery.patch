@@ -1,0 +1,63 @@
+--- a/src/java.desktop/unix/native/common/awt/fontpath.c
++++ b/src/java.desktop/unix/native/common/awt/fontpath.c
+@@ -23,9 +23,9 @@
+  * questions.
+  */
+ 
+-#if defined(__linux__)
++#if defined(__linux__) || defined(WASTE)
+ #include <string.h>
+-#endif /* __linux__ */
++#endif /* __linux__ || WASTE */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <strings.h>
+@@ -76,6 +76,11 @@
+     "/usr/X11R6/lib/X11/fonts/Type1",
+     "/usr/share/fonts/default/Type1",     /* RH 9.0 */
+     NULL, /* terminates the list */
++};
++#elif defined(WASTE)
++static char *fullWasteFontPath[] = {
++    "/usr/share/fonts/waste",
++    NULL,
+ };
+ #elif defined(_AIX)
+ static char *fullAixFontPath[] = {
+@@ -322,6 +327,8 @@
+ 
+ #if defined(__linux__)
+     knowndirs = fullLinuxFontPath;
++#elif defined(WASTE)
++    knowndirs = fullWasteFontPath;
+ #elif defined(_AIX)
+     knowndirs = fullAixFontPath;
+ #endif
+@@ -381,6 +388,22 @@
+     return ret;
+ }
+ 
++#if defined(WASTE)
++static char **getFontConfigLocations(void) { return NULL; }
++JNIEXPORT jint JNICALL Java_sun_font_FontConfigManager_getFontConfigAASettings
++(JNIEnv *env, jclass obj, jstring localeStr, jstring fcNameStr) {
++    (void) env; (void) obj; (void) localeStr; (void) fcNameStr;
++    return -1;
++}
++JNIEXPORT jint JNICALL Java_sun_font_FontConfigManager_getFontConfigVersion
++(JNIEnv *env, jclass obj) { (void) env; (void) obj; return 0; }
++JNIEXPORT void JNICALL Java_sun_font_FontConfigManager_getFontConfig
++(JNIEnv *env, jclass obj, jstring localeStr, jobject fcInfoObj,
++ jobjectArray fcCompFontArray, jboolean includeFallbacks) {
++    (void) env; (void) obj; (void) localeStr; (void) fcInfoObj;
++    (void) fcCompFontArray; (void) includeFallbacks;
++}
++#else
+ #include <dlfcn.h>
+ 
+ #include <fontconfig/fontconfig.h>
+@@ -1220,3 +1243,4 @@
+     }
+     closeFontConfig(libfontconfig, JNI_TRUE);
+ }
++#endif /* WASTE */

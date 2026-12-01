@@ -58,6 +58,7 @@ exec_status wasm_instance_allocate_memory(exec_memory *memory,
     }
     memory->pages = initial;
     memory->linear_pages = initial;
+    memory->is_shared = (flags & 2u) != 0;
     memory->max_pages = maximum;
     memory->has_max = (uint8_t)(flags & 1u);
     memory->is_64 = (uint8_t)((flags & 4u) != 0);
@@ -146,6 +147,7 @@ void wasm_instance_initialize_tag(exec_tag *tag,
                                   uint32_t type_index) {
     tag->type_owner = owner;
     tag->type_index = type_index;
+    tag->identity = 0;
 }
 
 void *wasm_instance_resize_objects(void *objects, size_t old_count,

@@ -1,6 +1,7 @@
 /* termios.c — Terminal control for the WASTE guest libc. */
 
 #include "include/helper.h"
+#include "include/cancellation.h"
 #include <termios.h>
 
 __attribute__((import_module("waste_kernel"), import_name("tcgetattr_v1")))
@@ -21,7 +22,12 @@ int tcflow(int descriptor, int action) {
   (void)descriptor; (void)action; return 0;
 }
 
-int tcdrain(int descriptor) { (void)descriptor; return 0; }
+int tcdrain(int descriptor) {
+  (void)descriptor;
+  WASTE_CANCEL_POINT_BEGIN();
+  WASTE_CANCEL_POINT_END();
+  return 0;
+}
 
 int tcflush(int descriptor, int queue_selector) {
   (void)descriptor; (void)queue_selector; return 0;

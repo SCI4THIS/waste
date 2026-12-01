@@ -32,10 +32,12 @@ class Reader:
         return self.take(self.integer()).decode("utf-8")
 
     def limits(self):
-        flags = self.integer()
-        self.integer()
-        if flags & 1:
-            self.integer()
+        flags = self.byte()
+        if flags & ~7:
+            raise ValueError("invalid Wasm limits flags")
+        minimum = self.integer()
+        maximum = self.integer() if flags & 1 else None
+        return dict(flags=flags, minimum=minimum, maximum=maximum)
 
 
 def inspect(path):
@@ -46,7 +48,7 @@ def inspect(path):
     if data[:8] != b"\0asm\x01\0\0\0":
         raise ValueError("unsupported Wasm signature input")
     reader = Reader(data[8:])
-    types, indices, imports, exports, globals_ = [], [], [], [], []
+    types, indices, imports, exports, globals_, memories = [], [], [], [], [], []
     while reader.at < len(reader.data):
         kind = reader.byte()
         section = Reader(reader.take(reader.integer()))
@@ -71,7 +73,7 @@ def inspect(path):
                     section.byte()
                     section.limits()
                 elif import_kind == 2:
-                    section.limits()
+                    memories.append(dict(module=module, name=name, **section.limits()))
                 elif import_kind == 3:
                     section.take(2)
                 elif import_kind == 4:
@@ -92,6 +94,6 @@ def inspect(path):
     try:
         return dict(imports={module + ":" + name: types[indices[index]] for module, name, index in imports},
                     exports={name: types[indices[index]] for name, index in exports},
-                    globals=globals_)
+                    globals=globals_, memories=memories)
     except IndexError as error:
         raise ValueError("invalid Wasm function/type index") from error

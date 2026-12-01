@@ -1,0 +1,7 @@
+--- a/src/java.base/share/native/libjli/jli_util.h
++++ b/src/java.base/share/native/libjli/jli_util.h
+@@ -107,1 +107,4 @@
++#ifdef WASTE
++#define JLI_Lseek                       lseek64
++#endif
+ #ifdef MACOSX

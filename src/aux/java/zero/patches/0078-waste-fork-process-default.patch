@@ -1,0 +1,11 @@
+--- a/src/java.base/unix/classes/java/lang/ProcessImpl.java
++++ b/src/java.base/unix/classes/java/lang/ProcessImpl.java
+@@ -97,7 +97,7 @@
+     private static LaunchMechanism launchMechanism() {
+         String s = GetPropertyAction.privilegedGetProperty("jdk.lang.Process.launchMechanism");
+         if (s == null) {
+-            return LaunchMechanism.POSIX_SPAWN;
++            return LaunchMechanism.POSIX_SPAWN;
+         }
+ 
+         try {

@@ -15,9 +15,17 @@ function member(name, content = Buffer.from("data"), prefix = "", type = "0") {
   header.write(header.reduce((sum,b)=>sum+b,0).toString(8).padStart(6,"0")+"\0 ",148);
   return Buffer.concat([header, content, Buffer.alloc((512-content.length%512)%512)]);
 }
-function context(archive) {
+function context(archive, blobLimit = Infinity) {
   const zlibaux = fs.readFileSync("submodules/zlib-wasm/zlibaux.wasm");
-  const ctx = vm.createContext({Uint8Array, TextDecoder, TextEncoder, Blob,
+  let allocated = 0;
+  class QuotaBlob extends Blob {
+    constructor(parts, options) {
+      super(parts, options);
+      allocated += this.size;
+      if (allocated > blobLimit) throw new Error("Blob quota exceeded");
+    }
+  }
+  const ctx = vm.createContext({Uint8Array, TextDecoder, TextEncoder, Blob: QuotaBlob,
     DecompressionStream, Response,
     MANIFEST_URLS:["package"], ZLIBAUX_URL:"zlib",
     fetch:async url=>({ok:true,arrayBuffer:async ()=>url === "zlib" ? zlibaux : zlib.gzipSync(archive)}),
@@ -36,10 +44,20 @@ const archive = (...members) => Buffer.concat([...members, Buffer.alloc(1024)]);
   assert.equal(Buffer.from(await ctx.loadBinary(prefix+"/"+leaf)).toString(),"long");
   assert.equal(Buffer.from(await ctx.loadBinary("__proto__")).toString(),"data");
   assert.equal(Object.getPrototypeOf(ctx.g.tar_hash),null);
+  const large = archive(member("first", Buffer.alloc(150000, 65)), member("second", Buffer.alloc(150000, 66)));
+  const limited = context(large, large.length + zlib.gzipSync(large).length);
+  await limited.boot(()=>{});
+  const copy = await limited.loadBinary("first");
+  new Uint8Array(copy)[0] = 99;
+  const again = await limited.loadBinary("first");
+  assert.notEqual(copy, again);
+  assert.equal(new Uint8Array(again)[0], 65, "a mutable/transferable read cannot alter the archive");
+  assert.equal((await limited.loadText("second")).length, 150000);
+  assert.equal(await limited.loadText("first"), "A".repeat(150000));
   const corrupt = member("sample"); corrupt[0] ^= 1;
   for (const bytes of [archive(corrupt), archive(member("../escape")),
     archive(member("/absolute")), archive(member("sample"),member("./sample")),
     archive(member("sample",Buffer.alloc(0),"","2")), member("sample").subarray(0,513)])
     await assert.rejects(context(bytes).boot(()=>{}));
-  console.log("PASS tarballjs loader: full-width names, ustar prefixes, bytes, prototype-safe map, checksums, truncation, unsafe/duplicate paths and unsupported types");
+  console.log("PASS tarballjs loader: bounded Blob use, owned read buffers, full-width names, ustar prefixes, bytes, prototype-safe map, checksums, truncation, unsafe/duplicate paths and unsupported types");
 })().catch(error=>{console.error(error);process.exitCode=1;});

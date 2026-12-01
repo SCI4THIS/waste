@@ -1,0 +1,23 @@
+--- a/src/hotspot/cpu/zero/stack_zero.inline.hpp
++++ b/src/hotspot/cpu/zero/stack_zero.inline.hpp
+@@ -27,7 +27,20 @@
+ #include "runtime/javaThread.hpp"
+ #include "stack_zero.hpp"
+ 
++#ifdef WASTE
++extern "C" int waste_kernel_call_depth_remaining_v1(void)
++    __attribute__((import_module("waste_kernel"), import_name("call_depth_remaining_v1")));
++#endif
++
+ inline void ZeroStack::overflow_check(int required_words, TRAPS) {
++#ifdef WASTE
++  // Java interpreter calls share the fixed-depth WASTE evaluator. Start
++  // normal exception construction while enough evaluator frames remain.
++  if (waste_kernel_call_depth_remaining_v1() <= 160) {
++    handle_overflow(THREAD);
++    return;
++  }
++#endif
+   // Check the Zero stack
+   if (available_words() < required_words) {
+     handle_overflow(THREAD);

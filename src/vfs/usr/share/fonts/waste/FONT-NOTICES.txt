@@ -1,0 +1,7 @@
+Noto fonts are available from https://fonts.google.com/noto.
+They are distributed under the SIL Open Font License 1.1 in OFL.txt.
+
+NotoSansSymbols2-Regular.ttf is the Noto Sans Symbols 2 regular face,
+version 2.008 (fontTools version 131596). It is included to provide Java AWT
+fallback glyphs beyond the bundled Noto Sans Latin/Greek/Cyrillic coverage.
+SHA-256: c4a0a80f0041ce4be81e2478faad22776d23edb98ae3f0d19bd37044820ecf9d

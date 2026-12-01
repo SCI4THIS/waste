@@ -26,8 +26,8 @@ void wast_process_handler_reset(void *opaque) {
     handler->stopped = handler->exit_code = 0;
     handler->assertion_engine = NULL;
     handler->wait_reason = EXEC_YIELD_NONE;
-    handler->module_start = handler->store ? handler->store->module_count : 0;
-    handler->orphan_start = handler->store ? handler->store->orphan_count : 0;
+    handler->module_start = handler->store ? native_store_registry(handler->store)->module_count : 0;
+    handler->orphan_start = handler->store ? native_store_registry(handler->store)->orphan_count : 0;
     handler->retained_start = handler->retained_count;
     handler->total = handler->passed = 0;
     handler->verbose = 0;
@@ -39,20 +39,21 @@ void wast_process_handler_reset(void *opaque) {
 static void handler_release_modules(wast_process_handler *handler) {
     native_store *store = handler->store;
     if (!store) return;
-    for (int i = store->module_count; i > 0; i--) {
-        if (store->modules[i - 1].owner_pid != handler->pid) continue;
-        exec_free(store->modules[i - 1].engine);
-        memmove(&store->modules[i - 1], &store->modules[i],
-                (size_t)(store->module_count - i) * sizeof(*store->modules));
-        store->module_count--;
+    native_module_registry *registry = native_store_process_registry(store, handler->pid);
+    for (int i = registry->module_count; i > 0; i--) {
+        if (registry->modules[i - 1].owner_pid != handler->pid) continue;
+        exec_free(registry->modules[i - 1].engine);
+        memmove(&registry->modules[i - 1], &registry->modules[i],
+                (size_t)(registry->module_count - i) * sizeof(*registry->modules));
+        registry->module_count--;
     }
     for (unsigned j = 0; j < handler->owned_orphan_count; j++) {
-        for (int i = 0; i < store->orphan_count; i++) {
-            if (store->orphan_engines[i] != handler->owned_orphans[j]) continue;
-            exec_free(store->orphan_engines[i]);
-            memmove(&store->orphan_engines[i], &store->orphan_engines[i + 1],
-                    (size_t)(store->orphan_count - i - 1) * sizeof(*store->orphan_engines));
-            store->orphan_count--;
+        for (int i = 0; i < registry->orphan_count; i++) {
+            if (registry->orphan_engines[i] != handler->owned_orphans[j]) continue;
+            exec_free(registry->orphan_engines[i]);
+            memmove(&registry->orphan_engines[i], &registry->orphan_engines[i + 1],
+                    (size_t)(registry->orphan_count - i - 1) * sizeof(*registry->orphan_engines));
+            registry->orphan_count--;
             break;
         }
     }
@@ -174,11 +175,12 @@ static exec_status handler_invoke(void *opaque, waste_exec_engine *engine,
     if (status == EXEC_YIELD && error->yield_reason != EXEC_YIELD_READ &&
         error->yield_reason != EXEC_YIELD_SELECT &&
         error->yield_reason != EXEC_YIELD_PUMP &&
+        error->yield_reason != EXEC_YIELD_ATOMIC_WAIT &&
         error->yield_reason != EXEC_YIELD_HOST_IO) {
         handler->stopped = 1;
         handler->exit_code = 126;
         return exec_fail(error, EXEC_ERROR_UNSUPPORTED,
-                         "WAST handler supports READ/SELECT/HOST_IO/PUMP, not nested process transitions");
+                         "WAST handler cannot enter nested process transitions");
     }
     return status;
 }

@@ -1,0 +1,21 @@
+--- a/make/modules/jdk.sctp/Lib.gmk
++++ b/make/modules/jdk.sctp/Lib.gmk
+@@ -29,6 +29,10 @@
+ 
+ ifeq ($(call isTargetOsType, unix), true)
+ 
++  ifeq ($(OPENJDK_TARGET_OS), waste)
++    # WASTE provides no kernel SCTP socket capability.
++  else
++
+   ifeq ($(call isTargetOs, macosx aix), false)
+     $(eval $(call SetupJdkLibrary, BUILD_LIBSCTP, \
+         NAME := sctp, \
+@@ -48,6 +52,7 @@
+ 
+     $(BUILD_LIBSCTP): $(call FindLib, java.base, nio)
+   endif
++  endif
+ endif
+ 
+ ################################################################################

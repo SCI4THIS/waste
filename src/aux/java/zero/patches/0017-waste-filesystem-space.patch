@@ -1,0 +1,20 @@
+--- a/src/java.base/unix/native/libjava/UnixFileSystem_md.c
++++ b/src/java.base/unix/native/libjava/UnixFileSystem_md.c
+@@ -34,1 +34,1 @@
+-#else
++#elif !defined(WASTE)
+@@ -466,5 +466,8 @@
+ 
+     WITH_FIELD_PLATFORM_STRING(env, file, ids.path, path) {
++#ifdef WASTE
++        (void) path; (void) t; /* Virtual filesystem space accounting is unavailable. */
++#else
+ #ifdef MACOSX
+         struct statfs fsstat;
+ #else
+@@ -502,4 +505,5 @@
+ #endif
++#endif /* !WASTE */
+     } END_PLATFORM_STRING(env, path);
+     return rv;
+ }

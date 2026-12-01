@@ -1,0 +1,10 @@
+--- a/src/java.base/unix/native/libjava/UnixFileSystem_md.c
++++ b/src/java.base/unix/native/libjava/UnixFileSystem_md.c
+@@ -66,1 +66,5 @@
++#ifdef WASTE
++  #define stat64 stat
++#endif
++
+ #if defined(_ALLBSD_SOURCE)
+   #ifndef MACOSX
+     #define statvfs64 statvfs

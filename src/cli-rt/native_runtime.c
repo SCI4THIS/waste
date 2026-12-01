@@ -60,6 +60,7 @@ struct cli_guest_session {
     uint64_t deadline, cancel_deadline;
     int stopped, timed_out, cancelled, exited, exit_code, input_eof, trace_waits;
     char error[256];
+    char execution_diagnostic[256];
     unsigned handler_failures;
     char handler_error[256];
     /* Scripted deterministic clocks for host-independent guest tests.  The
@@ -243,16 +244,17 @@ invalid:
 static int session_input(cli_guest_session *session, exec_error *error) {
     int selecting = error->yield_reason == EXEC_YIELD_SELECT;
     int pumping = error->yield_reason == EXEC_YIELD_PUMP;
-    posix_wait_record *initial_wait = &session->store->kernel->wait;
+    int parking = error->yield_reason == EXEC_YIELD_PARK;
+    posix_wait_record *initial_wait = &posix_kernel_thread(session->store->kernel)->wait;
     uint64_t initial_timeout;
     int timed = native_process_driver_wait_timeout(session->store, &initial_timeout);
     if (!session->store->kernel_terminal &&
-        !pumping && !timed && (!selecting || !initial_wait->active || !initial_wait->has_deadline)) {
+        !pumping && !parking && !timed && (!selecting || !initial_wait->active || !initial_wait->has_deadline)) {
         (void)exec_fail(error, EXEC_ERROR_UNSUPPORTED,
                        "external input waits require a runtime terminal context");
         return 0;
     }
-    if (session->input_eof && !selecting && !pumping && !session->host_stdio) {
+    if (session->input_eof && !selecting && !pumping && !parking && !session->host_stdio) {
         snprintf(error->message, sizeof(error->message), "guest yielded after terminal EOF");
         return 0;
     }
@@ -260,7 +262,11 @@ static int session_input(cli_guest_session *session, exec_error *error) {
         uint64_t host = host_now();
         exec_status checked = exec_execution_check(&session->store->execution_control, error);
         if (checked != EXEC_OK) return checked == EXEC_ERROR_EXIT;
-        posix_wait_record *wait = &session->store->kernel->wait;
+        /* A host-policy poll can expire a process alarm and queue its caught
+         * signal. Word/join waits have no POSIX descriptor wait record, so
+         * check the shared scheduler before sleeping on host descriptors. */
+        if (native_process_driver_internal_wait_ready(session->store)) return 1;
+        posix_wait_record *wait = &posix_kernel_thread(session->store->kernel)->wait;
         if (wait->active) {
             int state = posix_kernel_wait_poll(session->store->kernel);
             if (state == POSIX_WAIT_SIGNAL ||
@@ -291,7 +297,7 @@ static int session_input(cli_guest_session *session, exec_error *error) {
         int timeout = deadline == UINT64_MAX ? -1 : remaining > INT_MAX ? INT_MAX : (int)remaining;
         if (pumping) timeout = 0;
         struct pollfd descriptors[4] = {
-            {session->input_eof || !session->store->kernel_terminal ? -1 : STDIN_FILENO, POLLIN, 0},
+            {parking || session->input_eof || !session->store->kernel_terminal ? -1 : STDIN_FILENO, POLLIN, 0},
             {session->control_fd, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0}
         };
         int guest_fds[3] = {-1, -1, -1};
@@ -309,7 +315,7 @@ static int session_input(cli_guest_session *session, exec_error *error) {
             }
             if (terminal_fd < 0) descriptors[0].fd = -1;
         }
-        if (session->host_stdio) {
+        if (session->host_stdio && !parking) {
             descriptors[0].fd = -1;
             for (int fd = 0; fd < POSIX_KERNEL_FD_MAX; fd++) {
                 posix_ofd *ofd = session->store->kernel->fds[fd].ofd;
@@ -473,11 +479,16 @@ static exec_status session_invoke(void *opaque, waste_exec_engine *engine,
             session->exit_code = error->exit_code;
             session->host_signal = error->signal;
             session->stopped = 1;
+            if (session->driver->completion_status != EXEC_OK &&
+                session->driver->completion_status != EXEC_ERROR_EXIT)
+                snprintf(session->execution_diagnostic, sizeof(session->execution_diagnostic),
+                    "%s", error->message);
         }
         if (status != EXEC_YIELD) return status;
         if (error->yield_reason != EXEC_YIELD_READ &&
             error->yield_reason != EXEC_YIELD_SELECT &&
             error->yield_reason != EXEC_YIELD_PUMP &&
+            error->yield_reason != EXEC_YIELD_PARK &&
             error->yield_reason != EXEC_YIELD_HOST_IO) {
             snprintf(error->message, sizeof(error->message),
                      "native session transition %d not implemented", (int)error->yield_reason);
@@ -487,6 +498,7 @@ static exec_status session_invoke(void *opaque, waste_exec_engine *engine,
         int host_io_yield = error->yield_reason == EXEC_YIELD_HOST_IO;
         if (error->yield_reason == EXEC_YIELD_READ) session->waits++;
         else if (error->yield_reason == EXEC_YIELD_SELECT) session->select_waits++;
+        else if (error->yield_reason == EXEC_YIELD_PARK) session->select_waits++;
         if (session->trace_waits && !host_io_yield && error->yield_reason != EXEC_YIELD_PUMP) {
             fprintf(stderr, "{\"wait\":%u,\"pid\":%d,\"kind\":%d}\n",
                     session->waits + session->select_waits,
@@ -699,6 +711,19 @@ int native_runtime_finish(native_runtime *session, const char *result_path) {
                         session->cancelled ? "true" : "false",
                         session->exited ? "true" : "false", session->exit_code, session->host_signal);
         session_json_string(result, session->error);
+        /* Retain the shell-compatible status/exited fields. The outcome and
+         * diagnostic distinguish an evaluator fault from an explicit exit
+         * with the same numeric status, matching the public session API. */
+        const char *outcome = session->timed_out ? "timed_out" :
+            session->cancelled ? "cancelled" : session->error[0] ? "failed" :
+            session->driver->completion_status == EXEC_ERROR_RESOURCE ? "failed" :
+            session->driver->completion_status != EXEC_OK &&
+                session->driver->completion_status != EXEC_ERROR_EXIT ? "trapped" :
+            session->host_signal ? "signaled" : session->exited ? "exited" : "completed";
+        fputs(",\"outcome\":", result);
+        session_json_string(result, outcome);
+        fputs(",\"diagnostic\":", result);
+        session_json_string(result, session->execution_diagnostic);
         fprintf(result, ",\"handlerFailures\":%u,\"handlerError\":", session->handler_failures);
         session_json_string(result, session->handler_error);
         fputs("}\n", result);
@@ -742,6 +767,13 @@ native_runtime *native_runtime_create_vfs(const char *root, const waste_vfs *mou
     session->clock_monotonic_ns = options->clock_monotonic_ns;
     exec_error initialization = {0};
     if (waste_session_adapter_create(&session->execution, &initialization) != EXEC_OK) {
+        free(session);
+        return NULL;
+    }
+    if (waste_session_adapter_set_memory_budget(session->execution,
+            options->max_memory_pages ? options->max_memory_pages : WASTE_ADAPTER_DEFAULT_MEMORY_PAGES,
+            &initialization) != EXEC_OK) {
+        waste_session_delete(&session->execution);
         free(session);
         return NULL;
     }

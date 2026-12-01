@@ -161,6 +161,9 @@ int reference_matches_heap(waste_exec_engine *eng,
                    (WASM_VALTYPE_IS_TYPE_REF(dynamic) &&
                     eng->types[WASM_VALTYPE_TYPE_REF_INDEX(dynamic)].kind ==
                         WAST_TYPE_ARRAY);
+        case -23: /* exn */
+            return dynamic == WASM_VALTYPE_EXNREF ||
+                   dynamic == WASM_VALTYPE_EXNREF_NONNULL;
         default: /* none/nofunc/noextern/noexn have no non-null values */
             return 0;
     }
@@ -358,9 +361,6 @@ int exec_gc_instruction(waste_exec_engine *eng,
             return -1;
         }
         uint32_t source = (uint32_t)a.i32, length = (uint32_t)b.i32;
-        if (!gc_allocate(eng, WAST_TYPE_ARRAY, type_index, length, &out, err))
-            return -1;
-        object = gc_object(eng, &out);
         if (op == 0x09) {
             uint32_t width = type->field_packed[0] == 1 ? 1u :
                              type->field_packed[0] == 2 ? 2u :
@@ -372,6 +372,9 @@ int exec_gc_instruction(waste_exec_engine *eng,
                 length > (segment_bytes - source) / width) {
                 exec_fail(err, EXEC_ERROR_TRAP, "out of bounds array data access"); return -1;
             }
+            if (!gc_allocate(eng, WAST_TYPE_ARRAY, type_index, length, &out, err))
+                return -1;
+            object = gc_object(eng, &out);
             for (uint32_t i = 0; i < length; i++) {
                 uint64_t bits = load_le(eng->data_segs[segment],
                                         source + (size_t)i * width, width);
@@ -388,6 +391,9 @@ int exec_gc_instruction(waste_exec_engine *eng,
                 length > segment_length - source) {
                 exec_fail(err, EXEC_ERROR_TRAP, "out of bounds array element access"); return -1;
             }
+            if (!gc_allocate(eng, WAST_TYPE_ARRAY, type_index, length, &out, err))
+                return -1;
+            object = gc_object(eng, &out);
             for (uint32_t i = 0; i < length; i++) {
                 exec_table_element e = eng->elem_values[segment][source + i];
                 object->values[i] = default_value(type->fields[0]);

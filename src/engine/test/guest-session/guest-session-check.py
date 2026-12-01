@@ -82,7 +82,7 @@ def native_session(executable, vfs_root, script, events, result, timeout=10, exp
                                     raise AssertionError(
                                         f"unexpected native diagnostic: {record!r}; "
                                         f"remaining stderr: {diagnostics!r}; output: {output!r}") from error
-                                assert wait["kind"] in (1, 2), wait
+                                assert wait["kind"] in (1, 2, 12), wait
                                 waits.append(wait)
                 if event_index and events[event_index - 1].get("stillWaiting"):
                     assert len(output) == consumed, "guest advanced before its wait was satisfied"
@@ -145,7 +145,7 @@ def native_session(executable, vfs_root, script, events, result, timeout=10, exp
                 if expected_error and record.decode() == expected_error:
                     continue
                 assert record.startswith(b"{"), diagnostics.decode(errors="replace")
-                assert json.loads(record)["kind"] in (1, 2), record
+                assert json.loads(record)["kind"] in (1, 2, 12), record
             return process.returncode, bytes(output), json.loads(result.read_text())
         finally:
             if process.poll() is None:
@@ -160,11 +160,11 @@ def main():
     parser.add_argument("--native", default="build/cli-rt/private/guest-session")
     parser.add_argument("--vfs-root", default="src/vfs")
     parser.add_argument("--wasm", default="build/html-rt/waste-wast.wasm")
-    parser.add_argument("--scenario", action="append", choices=("clang-checkpoint", "clang-crash-recovery", "clang-finite-wait", "clang-finite-saturation", "clang-child-deadline", "clang-clocks", "clang-watchdog", "clang-backoff", "clang-usleep", "vim", "vim-scroll", "scheduling-timers", "scheduling-cpu", "pipe-modes", "pipe-descriptors", "pipe-bash", "pipe-root", "pipe-root-fail", "shared-dependencies", "shared-libc", "diy-control", "terminal-control", "terminal-readiness", "terminal-timing", "process-groups", "terminal-descriptors", "clock", "waits", "transfer", "signal-pid", "signal-pid-backgrounded", "signal-pgid", "signal-pgid-fork", "signal-pgid-backgrounded", "bash", "bash-invalid", "aux-bash", "matrix", "chmod", "pipeline", "heredoc", "heredoc-long", "exec-fail", "rogue-fresh", "rogue", "rogue-wizard", "handlers", "handler-start"))
+    parser.add_argument("--scenario", action="append", choices=("clang-checkpoint", "clang-crash-recovery", "clang-finite-wait", "clang-finite-saturation", "clang-child-deadline", "clang-clocks", "clang-watchdog", "clang-backoff", "clang-usleep", "vim", "vim-scroll", "scheduling-timers", "scheduling-cpu", "pipe-modes", "pipe-descriptors", "pipe-bash", "pipe-root", "pipe-root-fail", "shared-dependencies", "shared-libc", "diy-control", "terminal-control", "terminal-readiness", "terminal-timing", "process-groups", "terminal-descriptors", "clock", "waits", "parking", "transfer", "signal-pid", "signal-pid-backgrounded", "signal-pgid", "signal-pgid-fork", "signal-pgid-backgrounded", "bash", "bash-invalid", "aux-bash", "matrix", "chmod", "pipeline", "heredoc", "heredoc-long", "exec-fail", "rogue-fresh", "rogue", "rogue-wizard", "handlers", "handler-start"))
     parser.add_argument("--page", help="Also check identical scenarios through the packaged production worker")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="guest-session-", dir="build/engine") as temporary:
-        for name in args.scenario or ("vim", "vim-scroll", "scheduling-timers", "scheduling-cpu", "pipe-modes", "pipe-descriptors", "pipe-bash", "pipe-root", "pipe-root-fail", "shared-dependencies", "shared-libc", "diy-control", "terminal-control", "terminal-readiness", "terminal-timing", "process-groups", "terminal-descriptors", "clock", "waits", "transfer", "signal-pid", "signal-pid-backgrounded", "signal-pgid", "signal-pgid-fork", "signal-pgid-backgrounded", "bash", "bash-invalid", "aux-bash", "matrix", "chmod", "pipeline", "heredoc", "heredoc-long", "exec-fail", "rogue-fresh", "rogue", "rogue-wizard", "handlers", "handler-start"):
+        for name in args.scenario or ("vim", "vim-scroll", "scheduling-timers", "scheduling-cpu", "pipe-modes", "pipe-descriptors", "pipe-bash", "pipe-root", "pipe-root-fail", "shared-dependencies", "shared-libc", "diy-control", "terminal-control", "terminal-readiness", "terminal-timing", "process-groups", "terminal-descriptors", "clock", "waits", "parking", "transfer", "signal-pid", "signal-pid-backgrounded", "signal-pgid", "signal-pgid-fork", "signal-pgid-backgrounded", "bash", "bash-invalid", "aux-bash", "matrix", "chmod", "pipeline", "heredoc", "heredoc-long", "exec-fail", "rogue-fresh", "rogue", "rogue-wizard", "handlers", "handler-start"):
             contract = ("src/aux/clang/test/checkpoint/browser.json" if name == "clang-checkpoint" else
                         "src/aux/clang/test/crash-recovery/browser.json" if name == "clang-crash-recovery" else
                         "src/aux/clang/test/finite-wait/controlled.json" if name == "clang-finite-wait" else
@@ -180,7 +180,7 @@ def main():
                         f"src/vfs/root/test/guest-session/{name}.json")
             scenario = json.loads(Path(contract).read_text())
             # Bash exercises the default mounted bootstrap, not a host copy.
-            script = scenario["fixture"] if name in ("pipe-modes", "pipe-descriptors", "scheduling-timers", "scheduling-cpu", "shared-libc", "io", "diy-control", "terminal-control", "terminal-readiness", "terminal-timing", "process-groups", "terminal-descriptors", "clock", "waits", "transfer", "signal-pid", "signal-pid-backgrounded", "signal-pgid", "signal-pgid-fork", "signal-pgid-backgrounded") else None
+            script = scenario["fixture"] if name in ("pipe-modes", "pipe-descriptors", "scheduling-timers", "scheduling-cpu", "shared-libc", "io", "diy-control", "terminal-control", "terminal-readiness", "terminal-timing", "process-groups", "terminal-descriptors", "clock", "waits", "parking", "transfer", "signal-pid", "signal-pid-backgrounded", "signal-pgid", "signal-pgid-fork", "signal-pgid-backgrounded") else None
             extra_args = []
             if "clockRealtimeNs" in scenario:
                 extra_args += ["--clock-realtime-ns", str(scenario["clockRealtimeNs"])]

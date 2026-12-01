@@ -3802,3 +3802,78 @@
  }
  
  CC1Command::CC1Command(const Action &Source, const Tool &Creator,
+--- a/clang/lib/Driver/ToolChains/WebAssembly.cpp
++++ b/clang/lib/Driver/ToolChains/WebAssembly.cpp
+@@ -13,6 +13,7 @@
+ #include "clang/Driver/Compilation.h"
+ #include "clang/Driver/Driver.h"
+ #include "clang/Options/Options.h"
++#include "llvm/ADT/STLExtras.h"
+ #include "llvm/Config/llvm-config.h" // for LLVM_VERSION_STRING
+ #include "llvm/Option/ArgList.h"
+ #include "llvm/Support/FileSystem.h"
+@@ -101,6 +102,43 @@
+          !WantsCooperativeMultithreading(Triple, Args);
+ }
+ 
++#if defined(LLVM_WASTE_GUEST)
++static void selectWasteSharedCRT(const llvm::Triple &Triple,
++                                 ArgStringList &CmdArgs, size_t EntryIndex,
++                                 bool HasDriverEntry) {
++  if (Triple.str() != "wasm32-unknown-unknown" ||
++      !llvm::any_of(CmdArgs, [](StringRef Arg) {
++        return Arg == "-shared" || Arg == "--shared";
++      }))
++    return;
++
++  // Match the executable defaults supplied together by clang.cfg. Linker
++  // flags supplied by the caller and invocations that bypass the installed
++  // profile keep their normal behavior.
++  static constexpr llvm::StringLiteral ExecutableDefaults[] = {
++      "--export=_start", "--export=main", "--export=__heap_base",
++      "--export=__data_end", "--export=__stack_pointer",
++      "/usr/lib/waste/cc/crt1.o"};
++  auto Defaults = std::find_end(CmdArgs.begin(), CmdArgs.end(),
++                                std::begin(ExecutableDefaults),
++                                std::end(ExecutableDefaults),
++                                [](StringRef Arg, StringRef Default) {
++                                  return Arg == Default;
++                                });
++  if (Defaults == CmdArgs.end())
++    return;
++
++  auto CRT = Defaults + std::size(ExecutableDefaults) - 1;
++  *CRT = "/usr/lib/waste/cc/dso-crt.o";
++  CmdArgs.erase(Defaults, CRT);
++  if (HasDriverEntry)
++    CmdArgs.erase(CmdArgs.begin() + EntryIndex, CmdArgs.begin() + EntryIndex + 2);
++  CmdArgs.push_back("--export=__wasm_call_ctors");
++  CmdArgs.push_back("--export=__wasm_call_dtors");
++  CmdArgs.push_back("--export-if-defined=__wasm_apply_data_relocs");
++}
++#endif
++
+ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
+                                 const InputInfo &Output,
+                                 const InputInfoList &Inputs,
+@@ -175,6 +213,9 @@
+ 
+   if (!Args.hasArg(options::OPT_nostdlib, options::OPT_nostartfiles))
+     CmdArgs.push_back(Args.MakeArgString(ToolChain.GetFilePath(Crt1)));
++#if defined(LLVM_WASTE_GUEST)
++  size_t EntryIndex = CmdArgs.size();
++#endif
+   if (Entry) {
+     CmdArgs.push_back(Args.MakeArgString("--entry"));
+     CmdArgs.push_back(Args.MakeArgString(Entry));
+@@ -184,6 +225,10 @@
+     CmdArgs.push_back(Args.MakeArgString("-shared"));
+ 
+   AddLinkerInputs(ToolChain, Inputs, Args, CmdArgs, JA);
++#if defined(LLVM_WASTE_GUEST)
++  selectWasteSharedCRT(ToolChain.getTriple(), CmdArgs, EntryIndex,
++                       Entry != nullptr);
++#endif
+ 
+   if (WantsCooperativeMultithreading(ToolChain.getTriple(), Args))
+     CmdArgs.push_back("--cooperative-threading");

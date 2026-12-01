@@ -3,10 +3,11 @@
 
 #include "store.h"
 
-/* Shared round-robin process scheduler. Capsules own evaluator state and
- * kernel waits; runtimes service external waits only when no process can run. */
+/* Shared process/thread scheduler. Rotate processes before their thread
+ * cursors; service external waits only when no thread can run. */
 typedef struct {
     int pid;
+    uint64_t tid;
     waste_exec_engine *engine;
     uint32_t func_idx;
     wasm_value args[WAST_MAX_ARGS];
@@ -66,8 +67,12 @@ exec_status native_process_driver_invoke(native_process_driver *driver,
     native_store *store, waste_exec_engine *engine, uint32_t function,
     const wasm_value *args, int arg_count, wasm_value *results,
     int *result_count, exec_error *error);
-/* Earliest deadline across all blocked processes, relative to their guest
+/* Earliest deadline across all thread waits and process alarms, relative to guest
  * monotonic clocks. Returns zero when there is no timer. */
 int native_process_driver_wait_timeout(native_store *store, uint64_t *nanoseconds);
+/* Poll internal word/atomic, join and child-wait readiness without exchanging
+ * evaluator ownership. Restore kernel thread selection; never claim signals
+ * or consume descriptor waits. Adapters service descriptor readiness separately. */
+int native_process_driver_internal_wait_ready(native_store *store);
 
 #endif

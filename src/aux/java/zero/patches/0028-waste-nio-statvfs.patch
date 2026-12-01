@@ -1,0 +1,47 @@
+--- a/src/java.base/unix/native/libnio/fs/UnixNativeDispatcher.c
++++ b/src/java.base/unix/native/libnio/fs/UnixNativeDispatcher.c
+@@ -33,12 +33,14 @@
+ #include <dlfcn.h>
+ #include <sys/types.h>
+ #include <sys/stat.h>
++#if !defined(WASTE_WASM)
+ #ifdef MACOSX
+ #include <sys/param.h>
+ #include <sys/mount.h>
+ #else
+ #include <sys/statvfs.h>
+ #endif
++#endif
+ #include <sys/time.h>
+ 
+ #if defined(__linux__) || defined(_ALLBSD_SOURCE)
+@@ -1226,6 +1228,19 @@
+ Java_sun_nio_fs_UnixNativeDispatcher_statvfs0(JNIEnv* env, jclass this,
+     jlong pathAddress, jobject attrs)
+ {
++#ifdef WASTE_WASM
++    (void)this;
++    const char* path = (const char*)jlong_to_ptr(pathAddress);
++    struct stat path_stat;
++    if (stat(path, &path_stat) < 0) {
++        throwUnixException(env, errno);
++        return;
++    }
++    (*env)->SetLongField(env, attrs, attrs_f_frsize, 0);
++    (*env)->SetLongField(env, attrs, attrs_f_blocks, 0);
++    (*env)->SetLongField(env, attrs, attrs_f_bfree, 0);
++    (*env)->SetLongField(env, attrs, attrs_f_bavail, 0);
++#else
+     int err;
+ #ifdef MACOSX
+     struct statfs buf;
+@@ -1263,8 +1278,8 @@
+         (*env)->SetLongField(env, attrs, attrs_f_bfree,  long_to_jlong(buf.f_bfree));
+         (*env)->SetLongField(env, attrs, attrs_f_bavail, long_to_jlong(buf.f_bavail));
+     }
++#endif
+ }
+-
+ JNIEXPORT void JNICALL
+ Java_sun_nio_fs_UnixNativeDispatcher_mknod0(JNIEnv* env, jclass this,
+     jlong pathAddress, jint mode, jlong dev)

@@ -37,6 +37,20 @@ ac_cv_func_pause=no
 ac_cv_func_clock_getres=no
 # The SDK has no clock_settime entry point; keep the settimeofday fallback.
 ac_cv_func_clock_settime=no
+# Unresolved-import configure links also misdetect fpathconf. The guest SDK
+# has no declaration/provider; select Gnulib's indeterminate-name-limit path.
+ac_cv_func_fpathconf=no
+# memrchr belongs to the package's Gnulib archive, not the guest provider.
+ac_cv_func_memrchr=no
+# This wide-string extension is package-owned too. An unresolved Wasm link
+# must not suppress its Gnulib definition used by ls's formatting paths.
+ac_cv_func_wmempcpy=no
+# The engine implements close-on-exec duplication, including directory FDs;
+# cross probes cannot execute the descriptor/exec regressions on the host.
+gl_cv_func_fcntl_f_dupfd_cloexec=yes
+# Guest fflush reconciles prefetched input with the real descriptor offset.
+# Keep the opaque-FILE implementation rather than Gnulib's host-layout shim.
+gl_cv_func_fflush_stdin=yes
 # Cross-configuration cannot execute the guest nanosleep probe. Trust the
 # runtime implementation so Coreutils does not bundle Gnulib's fallback.
 gl_cv_func_nanosleep=yes

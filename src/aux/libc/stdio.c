@@ -5,363 +5,23 @@
 #include "include/format.h"
 #include <errno.h>
 #include <limits.h>
-
-#ifdef WASTE_POSIX_IO
-extern i32 open(const char *path, i32 flags, ...);
-extern i32 close(i32 descriptor);
-extern i32 read(i32 descriptor, void *buffer, u32 count);
-extern i32 write(i32 descriptor, const void *buffer, u32 count);
-extern i32 lseek(i32 descriptor, i32 offset, i32 whence);
+#ifdef WASTE_SHARED_MEMORY_V1
+#include <pthread.h>
 #endif
 
-enum {
-  FILE_MAGIC = 0x5746494c,
-  FILE_READ = 1,
-  FILE_WRITE = 2,
-  FILE_APPEND = 4,
-  FILE_OWN_BUFFER = 8,
-  FILE_CLOSED = 16,
-  EOF_VALUE = -1
-};
-
-typedef struct WasteFile {
-  u32 magic;
-  i32 descriptor;
-  u32 flags;
-  i32 error;
-  i32 end_of_file;
-  unsigned char *data;
-  u32 capacity;
-  u32 length;
-  u32 position;
-  i32 pushback;
-} FILE;
-
-#ifdef WASTE_SHARED_LIBC
-/* PIC clients resolve these addresses through GOT.mem. Static test/app
- * profiles use the CRT to initialize stream pointers through accessors. */
-FILE *stdin;
-FILE *stdout;
-FILE *stderr;
-#define standard_input stdin
-#define standard_output stdout
-#define standard_error stderr
-#else
-static FILE *standard_input;
-static FILE *standard_output;
-static FILE *standard_error;
-#endif
-
-static FILE *file_create(unsigned char *buffer, u32 capacity, u32 length,
-                         u32 flags, i32 descriptor) {
-  FILE *file = malloc((u32)sizeof(FILE));
-  if (!file) return 0;
-  file->magic = FILE_MAGIC;
-  file->descriptor = descriptor;
-  file->flags = flags;
-  file->error = 0;
-  file->end_of_file = 0;
-  file->data = buffer;
-  file->capacity = capacity;
-  file->length = length <= capacity ? length : capacity;
-  file->position = (flags & FILE_APPEND) ? file->length : 0;
-  file->pushback = EOF_VALUE;
-  return file;
-}
-
-i32 waste_stdio_init(u32 capacity) {
-  if (capacity < 64) capacity = 64;
-  unsigned char *in = malloc(capacity);
-  unsigned char *out = malloc(capacity);
-  unsigned char *err = malloc(capacity);
-  if (!in || !out || !err) return 0;
-  standard_input = file_create(in, capacity, 0, FILE_READ | FILE_OWN_BUFFER, 0);
-  standard_output = file_create(out, capacity, 0,
-      FILE_WRITE | FILE_APPEND | FILE_OWN_BUFFER, 1);
-  standard_error = file_create(err, capacity, 0,
-      FILE_WRITE | FILE_APPEND | FILE_OWN_BUFFER, 2);
-  return standard_input && standard_output && standard_error;
-}
-
-FILE *waste_stdin(void) { return standard_input; }
-FILE *waste_stdout(void) { return standard_output; }
-FILE *waste_stderr(void) { return standard_error; }
-unsigned char *waste_file_data(FILE *file) { return file ? file->data : 0; }
-u32 waste_file_length(FILE *file) { return file ? file->length : 0; }
-
-FILE *waste_fmemopen(void *buffer, u32 capacity, u32 length, u32 flags) {
-  return file_create(buffer, capacity, length, flags, -1);
-}
-
-FILE *fdopen(i32 descriptor, const char *mode) {
-  if (descriptor == 0 && standard_input) return standard_input;
-  if (descriptor == 1 && standard_output) return standard_output;
-  if (descriptor == 2 && standard_error) return standard_error;
-  u32 flags = mode && mode[0] == 'r' ? FILE_READ : FILE_WRITE;
-  if (mode && mode[0] == 'a') flags |= FILE_APPEND;
-  unsigned char *buffer = malloc(4096);
-  if (!buffer) return 0;
-  return file_create(buffer, 4096, 0, flags | FILE_OWN_BUFFER, descriptor);
-}
-
-FILE *fopen(const char *path, const char *mode) {
-#ifdef WASTE_POSIX_IO
-  i32 flags = mode && mode[0] == 'r' ? 0 : 65;
-  if (mode && mode[0] == 'a') flags |= 1024;
-  if (mode && mode[0] == 'w') flags |= 512;
-  i32 descriptor = open(path, flags, 0666);
-  return descriptor < 0 ? 0 : fdopen(descriptor, mode);
-#else
-  (void)path; (void)mode;
-  *__errno_location() = 38; /* ENOSYS until the VFS syscall ABI is linked. */
-  return 0;
-#endif
-}
-
-u32 fwrite(const void *pointer, u32 size, u32 members, FILE *file) {
-  if (!file || !size) {
-    return 0;
-  }
-  u64 wanted64 = (u64)size * members;
-  if (wanted64 > 0xffffffffULL) return 0;
-  u32 wanted = (u32)wanted64;
-  if (file->magic != FILE_MAGIC || !(file->flags & FILE_WRITE)) {
-    if (file->magic == FILE_MAGIC) file->error = 1;
-    return 0;
-  }
-#ifdef WASTE_POSIX_IO
-  if (file->descriptor >= 0) {
-    i32 written = write(file->descriptor, pointer, wanted);
-    if (written < 0) { file->error = 1; return 0; }
-    return (u32)written / size;
-  }
-#endif
-  u32 position = (file->flags & FILE_APPEND) ? file->length : file->position;
-  u32 available = position < file->capacity ? file->capacity - position : 0;
-  u32 copied = wanted < available ? wanted : available;
-  bytes_copy(file->data + position, pointer, copied);
-  file->position = position + copied;
-  if (file->position > file->length) file->length = file->position;
-  if (copied != wanted) file->error = 1;
-  return copied / size;
-}
-
-i32 fread(void *pointer, u32 size, u32 members, FILE *file) {
-  if (!file || !pointer || !size) return 0;
-  u64 wanted64 = (u64)size * members;
-  if (wanted64 > 0xffffffffULL) return 0;
-  u32 wanted = (u32)wanted64;
-  if (file->magic != FILE_MAGIC || !(file->flags & FILE_READ)) return 0;
-  u32 copied = 0;
-  if (file->pushback != EOF_VALUE && wanted) {
-    ((unsigned char *)pointer)[copied++] = (unsigned char)file->pushback;
-    file->pushback = EOF_VALUE;
-  }
-  while (copied < wanted) {
-#ifdef WASTE_POSIX_IO
-    if (file->position >= file->length && file->descriptor >= 0) {
-      i32 received = read(file->descriptor, file->data, file->capacity);
-      if (received < 0) { file->error = 1; break; }
-      file->position = 0; file->length = (u32)received;
-    }
-#endif
-    if (file->position >= file->length) {
-      file->end_of_file = 1; break;
-    }
-    ((unsigned char *)pointer)[copied++] = file->data[file->position++];
-  }
-  return copied / size;
-}
-
-i32 fgetc(FILE *file) {
-  unsigned char value;
-  return fread(&value, 1, 1, file) == 1 ? value : EOF_VALUE;
-}
-i32 getc(FILE *file) { return fgetc(file); }
-i32 ungetc(i32 character, FILE *file) {
-  if (character == EOF_VALUE || !file || file->magic != FILE_MAGIC ||
-      !(file->flags & FILE_READ) || (file->flags & FILE_CLOSED) ||
-      file->pushback != EOF_VALUE) return EOF_VALUE;
-  file->pushback = (unsigned char)character;
-  file->end_of_file = 0;
-  return file->pushback;
-}
-i32 feof(FILE *file) { return file ? file->end_of_file : 0; }
-
-i32 getdelim(char **line, u32 *capacity, i32 delimiter, FILE *file) {
-  if (!line || !capacity || !file) { *__errno_location() = 22; return -1; }
-  if (!*line || *capacity < 2) {
-    u32 next = *capacity < 2 ? 128 : *capacity;
-    char *replacement = *line ? realloc(*line, next) : malloc(next);
-    if (!replacement) { *__errno_location() = 12; return -1; }
-    *line = replacement; *capacity = next;
-  }
-  u32 length = 0;
-  for (;;) {
-    i32 value = fgetc(file);
-    if (value == EOF_VALUE) {
-      if (!length) return -1;
-      break;
-    }
-    if (length + 1 >= *capacity) {
-      u32 next = *capacity > 0x7fffffffU / 2 ? 0xffffffffU : *capacity * 2;
-      char *replacement = realloc(*line, next);
-      if (!replacement) { *__errno_location() = 12; return -1; }
-      *line = replacement; *capacity = next;
-    }
-    (*line)[length++] = (char)value;
-    if (value == delimiter) break;
-  }
-  (*line)[length] = 0;
-  return length;
-}
-
-i32 getline(char **line, u32 *capacity, FILE *file) {
-  return getdelim(line, capacity, '\n', file);
-}
-
-i32 fputc(i32 character, FILE *file) {
-  unsigned char byte = (unsigned char)character;
-  return fwrite(&byte, 1, 1, file) == 1 ? byte : EOF_VALUE;
-}
-i32 putc(i32 character, FILE *file) { return fputc(character, file); }
-
-i32 fputs(const char *text, FILE *file) {
-  u32 length = c_length(text);
-  return fwrite(text, 1, length, file) == length ? (i32)length : EOF_VALUE;
-}
-
-i32 puts(const char *text) {
-  if (!standard_output || fputs(text, standard_output) < 0) return EOF_VALUE;
-  return fputc('\n', standard_output);
-}
-
-i32 putchar(i32 character) { return fputc(character, standard_output); }
-i32 fflush(FILE *file) { (void)file; return 0; }
-i32 fileno(FILE *file) {
-  return file && file->magic == FILE_MAGIC ? file->descriptor : -1;
-}
-i32 ferror(FILE *file) {
-  return file && file->magic == FILE_MAGIC ? file->error : 1;
-}
-void clearerr(FILE *file) {
-  if (file && file->magic != FILE_MAGIC) return;
-  if (file) { file->error = 0; file->end_of_file = 0; }
-}
-/* Gnulib can inspect the opaque stream through these public queries instead
- * of assuming a host FILE layout. Descriptor writes are already committed;
- * memory-stream writes update their backing storage immediately as well. */
-u32 __fpending(FILE *file) { (void)file; return 0; }
-i32 __freading(FILE *file) {
-  return file && file->magic == FILE_MAGIC && !(file->flags & FILE_CLOSED)
-      && (file->flags & FILE_READ) != 0;
-}
-i32 __fwriting(FILE *file) {
-  return file && file->magic == FILE_MAGIC && !(file->flags & FILE_CLOSED)
-      && (file->flags & FILE_WRITE) != 0;
-}
-u32 __freadahead(FILE *file) {
-  if (!__freading(file)) return 0;
-  return (file->position < file->length ? file->length - file->position : 0)
-      + (file->pushback != EOF_VALUE);
-}
-
-i32 fpurge(FILE *file) {
-  if (!file) return -1;
-  if (file->magic != FILE_MAGIC) return -1;
-  file->length = file->position = 0;
-  file->pushback = EOF_VALUE;
-  return 0;
-}
-void __fpurge(FILE *file) { (void)fpurge(file); }
-void __fseterr(FILE *file) { if (file) file->error = 1; }
-i32 setvbuf(FILE *file, char *buffer, i32 mode, u32 size) {
-  (void)mode;
-  if (!file || !buffer || !size) return -1;
-  if (file->magic != FILE_MAGIC) return -1;
-  file->data = (unsigned char *)buffer;
-  file->capacity = size;
-  file->length = file->position = 0;
-  file->pushback = EOF_VALUE;
-  file->flags &= ~FILE_OWN_BUFFER;
-  return 0;
-}
-
-void setbuf(FILE *file, char *buffer) {
-  if (buffer) (void)setvbuf(file, buffer, 0, 4096);
-}
-
-i32 fseek(FILE *file, long offset, i32 whence) {
-  if (!file || file->magic != FILE_MAGIC) return -1;
-#ifdef WASTE_POSIX_IO
-  if (file->descriptor >= 0) {
-    i32 position = lseek(file->descriptor, (i32)offset, whence);
-    /* A seekability probe on a pipe must not become a stream I/O error. */
-    if (position < 0) return -1;
-    file->position = (u32)position;
-    file->end_of_file = 0;
-    file->pushback = EOF_VALUE;
-    return 0;
-  }
-#endif
-  long base = whence == 1 ? (long)file->position :
-              whence == 2 ? (long)file->length : 0;
-  long position = base + offset;
-  if (position < 0 || (u32)position > file->length) return -1;
-  file->position = (u32)position;
-  file->end_of_file = 0;
-  file->pushback = EOF_VALUE;
-  return 0;
-}
-
-i32 fseeko(FILE *file, i32 offset, i32 whence) {
-  return fseek(file, (long)offset, whence);
-}
-
-long ftell(FILE *file) {
-  if (!file || file->magic != FILE_MAGIC) return -1;
-#ifdef WASTE_POSIX_IO
-  if (file->descriptor >= 0) {
-    i32 position = lseek(file->descriptor, 0, 1);
-    if (position < 0) { file->error = 1; return -1; }
-    file->position = (u32)position;
-  }
-#endif
-  return (long)file->position;
-}
-
-i32 ftello(FILE *file) { return (i32)ftell(file); }
-
-void rewind(FILE *file) {
-  if (fseek(file, 0, 0) == 0) clearerr(file);
-}
-
-char *fgets(char *destination, i32 count, FILE *file) {
-  if (!destination || count <= 0 || !file) return 0;
-  if (file->magic != FILE_MAGIC || !(file->flags & FILE_READ)) return 0;
-  i32 written = 0;
-  while (written + 1 < count) {
-    i32 value = fgetc(file);
-    if (value == EOF_VALUE) break;
-    destination[written++] = (char)value;
-    if (value == '\n') break;
-  }
-  if (!written && count > 1) return 0;
-  destination[written] = 0;
-  return destination;
-}
-
-i32 fclose(FILE *file) {
-  if (!file || file->magic != FILE_MAGIC || (file->flags & FILE_CLOSED)) return -1;
-  file->flags |= FILE_CLOSED;
-#ifdef WASTE_POSIX_IO
-  if (file->descriptor > 2 && close(file->descriptor) < 0) file->error = 1;
-#endif
-  if (file->flags & FILE_OWN_BUFFER) free(file->data);
-  file->magic = 0;
-  free(file);
-  return 0;
-}
+/* Stream state/locking lives in stdio-streams.c. Formatters own temporary
+ * buffers and acquire the same recursive stream lock for a complete call. */
+typedef struct WasteFile FILE;
+extern FILE *waste_stdout(void);
+extern FILE *waste_stderr(void);
+extern size_t fwrite(const void *, size_t, size_t, FILE *);
+extern i32 fputs(const char *, FILE *);
+extern i32 fputc(i32, FILE *);
+extern int __waste_file_enter(FILE *);
+extern void __waste_file_leave(FILE *);
+#define standard_output waste_stdout()
+#define standard_error waste_stderr()
+#define EOF_VALUE (-1)
 
 typedef struct FormatOutput { char *destination; u32 capacity; u32 count; i32 error; } FormatOutput;
 
@@ -628,23 +288,70 @@ i32 sscanf(const char *input, const char *format, ...) {
   va_end(arguments); return result;
 }
 
+#ifdef WASTE_SHARED_MEMORY_V1
+typedef struct { FILE *file; char *buffer; } format_cleanup;
+static void format_cancel_cleanup(void *argument) {
+  format_cleanup *context = argument;
+  free(context->buffer);
+  __waste_file_leave(context->file);
+}
+#endif
+
 void perror(const char *prefix) {
+#ifdef WASTE_SHARED_MEMORY_V1
+  pthread_testcancel();
+#endif
   extern char *strerror(i32);
-  if (prefix && *prefix) { fputs(prefix, standard_error); fputs(": ", standard_error); }
-  fputs(strerror(*__errno_location()), standard_error);
-  fputc('\n', standard_error);
+  int saved = *__errno_location();
+  FILE *file = standard_error;
+  if (!__waste_file_enter(file)) return;
+#ifdef WASTE_SHARED_MEMORY_V1
+  format_cleanup context = {file, NULL};
+  pthread_cleanup_push(format_cancel_cleanup, &context);
+#endif
+  if (prefix && *prefix) { fputs(prefix, file); fputs(": ", file); }
+  fputs(strerror(saved), file);
+  fputc('\n', file);
+#ifdef WASTE_SHARED_MEMORY_V1
+  pthread_cleanup_pop(0);
+#endif
+  __waste_file_leave(file);
+#ifdef WASTE_SHARED_MEMORY_V1
+  pthread_testcancel();
+#endif
 }
 
 i32 vfprintf(FILE *file, const char *format, va_list arguments) {
+#ifdef WASTE_SHARED_MEMORY_V1
+  pthread_testcancel();
+  if (!__waste_file_enter(file)) return -1;
+#endif
+  i32 result = -1;
+#ifdef WASTE_SHARED_MEMORY_V1
+  format_cleanup context = {file, NULL};
+  pthread_cleanup_push(format_cancel_cleanup, &context);
+#endif
   va_list copy; va_copy(copy, arguments);
   i32 length = format_variadic(0, 0, format, copy); va_end(copy);
-  if (length < 0) return -1;
-  char *buffer = malloc((u32)length + 1); if (!buffer) return -1;
-  va_copy(copy, arguments);
-  i32 written = format_variadic(buffer, (u32)length + 1, format, copy); va_end(copy);
-  if (written < 0) { free(buffer); return -1; }
-  i32 result = fwrite(buffer, 1, (u32)length, file) == (u32)length ? length : -1;
-  free(buffer); return result;
+  char *buffer = length < 0 ? 0 : malloc((u32)length + 1);
+#ifdef WASTE_SHARED_MEMORY_V1
+  context.buffer = buffer;
+#endif
+  if (buffer) {
+    va_copy(copy, arguments);
+    i32 written = format_variadic(buffer, (u32)length + 1, format, copy); va_end(copy);
+    if (written >= 0 && fwrite(buffer, 1, (u32)length, file) == (u32)length) result = length;
+    free(buffer);
+#ifdef WASTE_SHARED_MEMORY_V1
+    context.buffer = NULL;
+#endif
+  }
+#ifdef WASTE_SHARED_MEMORY_V1
+  pthread_cleanup_pop(0);
+  __waste_file_leave(file);
+  pthread_testcancel();
+#endif
+  return result;
 }
 
 i32 fprintf(FILE *file, const char *format, ...) {
@@ -684,14 +391,20 @@ i32 vasprintf(char **destination, const char *format, va_list arguments) {
 /* gnulib-compatible *zprintf family — these delegate to waste-libc's own
    format_variadic instead of gnulib's vasnprintf, avoiding crashes from
    unresolved gnulib internal data structures in the wasm environment. */
-typedef signed long off64_t;
+typedef signed long format_legacy_offset;
 
-off64_t vfzprintf(FILE *file, const char *format, va_list arguments) {
-  return (off64_t)vfprintf(file, format, arguments);
+format_legacy_offset vfzprintf(FILE *file, const char *format, va_list arguments) {
+  return (format_legacy_offset)vfprintf(file, format, arguments);
 }
 
-off64_t vzprintf(const char *format, va_list arguments) {
+format_legacy_offset vzprintf(const char *format, va_list arguments) {
   return vfzprintf(standard_output, format, arguments);
+}
+i64 vfzprintf64(FILE *file, const char *format, va_list arguments) {
+  return vfprintf(file, format, arguments);
+}
+i64 vzprintf64(const char *format, va_list arguments) {
+  return vfzprintf64(standard_output, format, arguments);
 }
 
 i32 vsnzprintf(char *destination, u32 capacity, const char *format, va_list arguments) {

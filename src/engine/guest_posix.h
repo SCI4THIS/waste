@@ -22,6 +22,9 @@ int guest_posix_host_resolver(const char *module, const char *name,
 int32_t guest_posix_write_bytes(native_store *, int32_t, const uint8_t *, uint32_t);
 int guest_posix_enqueue_input(native_store *, int, const uint8_t *, int);
 exec_status guest_posix_poll_signal(void *, const waste_exec_engine *, exec_error *);
+/* Service bounded engine-owned requests in this process's primary C memory.
+ * No callbacks, evaluator frames or borrowed guest pointers survive the call. */
+void guest_posix_aio_pump(posix_kernel *, exec_memory *);
 
 /* Bounded ABI helpers for platform-specific capabilities (e.g. file pickers). */
 exec_status guest_posix_memory(const waste_exec_engine *caller,

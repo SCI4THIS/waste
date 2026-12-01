@@ -14,6 +14,9 @@
 int inet_aton(const char *, void *) WASTE_UNAVAILABLE("No WASTE runtime provider; declaration only, not a supported guest capability");
 unsigned int inet_addr(const char *) WASTE_UNAVAILABLE("No WASTE runtime provider; declaration only, not a supported guest capability");
 const char *inet_ntop(int, const void *, char *, size_t) WASTE_UNAVAILABLE("No WASTE runtime provider; declaration only, not a supported guest capability");
-int inet_pton(int, const char *, void *) WASTE_UNAVAILABLE("No WASTE runtime provider; declaration only, not a supported guest capability");
+int inet_pton(int, const char *, void *);
+
+#define INET_ADDRSTRLEN 16
+#define INET6_ADDRSTRLEN 46
 
 #endif

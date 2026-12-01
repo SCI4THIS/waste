@@ -1,0 +1,30 @@
+--- a/src/java.desktop/unix/native/libawt/awt/awt_LoadLibrary.c
++++ b/src/java.desktop/unix/native/libawt/awt/awt_LoadLibrary.c
+@@ -101,7 +101,9 @@
+ jint
+ AWT_OnLoad(JavaVM *vm, void *reserved)
+ {
++#if !defined(STATIC_BUILD) && !defined(WASTE)
+     Dl_info dlinfo;
++#endif
+     char buf[MAXPATHLEN];
+     int32_t len;
+     char *p, *tk;
+--- a/src/java.desktop/unix/native/libawt/awt/awt_Mlib.c
++++ b/src/java.desktop/unix/native/libawt/awt/awt_Mlib.c
+@@ -176,6 +176,10 @@
+  *                          Static Functions                               *
+  ***************************************************************************/
+ 
++#ifdef WASTE
++static void start_timer(int numsec) { (void) numsec; }
++static void stop_timer(int numsec, int ntimes) { (void) numsec; (void) ntimes; }
++#else
+ static void start_timer(int numsec)
+ {
+     struct itimerval interval;
+@@ -204,3 +208,4 @@
+     interval.it_value.tv_usec = 0;
+     setitimer(ITIMER_PROF, &interval, 0);
+ }
++#endif /* WASTE */

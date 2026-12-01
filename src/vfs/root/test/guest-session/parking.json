@@ -1,0 +1,11 @@
+{
+  "fixture": "src/vfs/root/test/guest-session/parking.wast",
+  "events": [
+    {"waitKind": 12, "pid": 1, "signal": 10, "signalPid": 1},
+    {"waitKind": 12, "pid": 1, "signal": 10, "signalPid": 1}
+  ],
+  "output": "",
+  "assertions": 7,
+  "processes": 0,
+  "exitStatus": 0
+}

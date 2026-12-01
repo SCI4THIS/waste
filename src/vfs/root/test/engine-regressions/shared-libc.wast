@@ -50,7 +50,7 @@
   (func (export "kernel-errno") (result i32)
     (i32.store (call $errno) (i32.const 0))
     (i32.eq (call $dup2 (i32.const -1) (i32.const 1)) (i32.const -1))
-    (i32.eq (i32.load (call $errno)) (i32.const 22)) i32.and)
+    (i32.eq (i32.load (call $errno)) (i32.const 9)) i32.and)
   ;; A foreign stream token must not be silently routed to fd 0 or fd 1.
   (func (export "reject-foreign-stream") (result i32)
     (i32.eqz (call $fwrite (i32.const 2048) (i32.const 1) (i32.const 11) (i32.const 2480)))

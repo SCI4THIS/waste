@@ -1,0 +1,11 @@
+--- a/src/java.base/share/native/libjimage/imageDecompressor.cpp
++++ b/src/java.base/share/native/libjimage/imageDecompressor.cpp
+@@ -48,7 +48,7 @@
+     #define JNI_LIB_PREFIX "lib"
+     #ifdef __APPLE__
+         #define JNI_LIB_SUFFIX ".dylib"
+-    #else
++    #elif !defined(WASTE)
+         #define JNI_LIB_SUFFIX ".so"
+     #endif
+ #endif

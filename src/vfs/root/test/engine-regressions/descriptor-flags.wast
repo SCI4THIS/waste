@@ -126,7 +126,9 @@
 (assert_return (invoke "fcntl" (i32.const 1) (i32.const 0) (i32.const -1)) (i32.const -1))
 (assert_return (invoke "errno") (i32.const 22))
 (assert_return (invoke "fcntl" (i32.const 1) (i32.const 0) (i32.const 2147483647)) (i32.const -1))
-(assert_return (invoke "errno") (i32.const 24))
+;; A minimum at/above the process OPEN_MAX is an invalid argument, rather
+;; than exhaustion of the otherwise valid descriptor range.
+(assert_return (invoke "errno") (i32.const 22))
 (assert_return (invoke "fcntl" (i32.const 14) (i32.const 0) (i32.const 0)) (i32.const -1))
 (assert_return (invoke "errno") (i32.const 9))
 (assert_return (invoke "close" (i32.const 0)) (i32.const 0))

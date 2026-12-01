@@ -9,6 +9,8 @@
 #define F_GETLK WASTE_F_GETLK
 #define F_SETLK WASTE_F_SETLK
 #define F_SETLKW WASTE_F_SETLKW
+#define F_SETLK64 F_SETLK
+#define F_SETLKW64 F_SETLKW
 #define F_RDLCK WASTE_F_RDLCK
 #define F_WRLCK WASTE_F_WRLCK
 #define F_UNLCK WASTE_F_UNLCK
@@ -18,6 +20,13 @@ struct flock {
     short l_whence;
     off_t l_start;
     off_t l_len;
+    pid_t l_pid;
+};
+struct flock64 {
+    short l_type;
+    short l_whence;
+    off64_t l_start;
+    off64_t l_len;
     pid_t l_pid;
 };
 
@@ -31,6 +40,8 @@ struct flock {
 #define O_EXCL 0200
 #define O_TRUNC 01000
 #define O_APPEND 02000
+#define O_DSYNC 010000
+#define O_SYNC 04010000
 #define O_NONBLOCK 04000
 #define O_SEARCH 04000000
 #define O_EXEC O_SEARCH
@@ -62,13 +73,23 @@ extern "C" {
 #endif
 
 int open(const char *, int, ...);
-int creat(const char *, unsigned int) WASTE_UNAVAILABLE("No WASTE runtime provider; declaration only, not a supported guest capability");
+#define open64 open
+int creat(const char *, unsigned int);
 int openat(int, const char *, int, ...);
 int linkat(int, const char *, int, const char *, int);
+int fcntl64(int, int, ...);
+int posix_fadvise64(int, off64_t, off64_t, int);
+int posix_fallocate64(int, off64_t, off64_t);
+#if defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64
+#define fcntl fcntl64
+#define posix_fadvise posix_fadvise64
+#define posix_fallocate posix_fallocate64
+#endif
 int fcntl(int, int, ...);
 int fchmodat(int, const char *, unsigned int, int);
 int fchownat(int, const char *, unsigned int, unsigned int, int) WASTE_UNAVAILABLE("No WASTE runtime provider; declaration only, not a supported guest capability");
 int posix_fadvise(int, off_t, off_t, int);
+int posix_fallocate(int, off_t, off_t);
 
 #ifdef __cplusplus
 }

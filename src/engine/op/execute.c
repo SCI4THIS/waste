@@ -35,10 +35,41 @@ exec_status exec_execution_check(exec_execution_control *control,
                                                "execution cancelled");
 }
 
+void exec_evaluator_state_destroy(exec_evaluator_state *state) {
+    if (!state) return;
+    for (uint32_t i = 0; i < EXEC_MAX_CALL_DEPTH; i++) {
+        free(state->local_frames[i]);
+        free(state->operand_frames[i]);
+        free(state->control_frames[i]);
+        free(state->call_arg_frames[i]);
+    }
+    for (uint32_t i = 0; i < state->jump_snapshot_count; i++)
+        free(state->jump_snapshots[i].locals);
+    free(state->jump_snapshots);
+    memset(state, 0, sizeof(*state));
+}
+
+exec_status exec_evaluator_state_exchange(waste_exec_engine *engine,
+    exec_evaluator_state *inactive, exec_error *error) {
+    if (!engine || !inactive || inactive == &engine->evaluator)
+        return exec_fail(error, EXEC_ERROR_FORMAT, "invalid evaluator exchange");
+    if (engine->evaluator.active_call_depth || inactive->active_call_depth)
+        return exec_fail(error, EXEC_ERROR_TRAP, "evaluator exchange during a live call");
+    if ((inactive->owner && inactive->owner != engine) ||
+        (engine->evaluator.owner && engine->evaluator.owner != engine))
+        return exec_fail(error, EXEC_ERROR_TRAP, "evaluator belongs to another instance");
+    exec_evaluator_state previous = engine->evaluator;
+    engine->evaluator = *inactive;
+    *inactive = previous;
+    engine->evaluator.owner = engine;
+    inactive->owner = engine;
+    return EXEC_OK;
+}
+
 void runtime_free_jump_snapshots(waste_exec_engine *eng) {
-    for (uint32_t i = 0; i < eng->jump_snapshot_count; i++)
-        free(eng->jump_snapshots[i].locals);
-    free(eng->jump_snapshots);
+    for (uint32_t i = 0; i < eng->evaluator.jump_snapshot_count; i++)
+        free(eng->evaluator.jump_snapshots[i].locals);
+    free(eng->evaluator.jump_snapshots);
 }
 
 void exec_continuation_init(exec_continuation *continuation) {
@@ -64,53 +95,61 @@ static exec_status continuation_allocation_error(exec_error *error,
     return exec_fail(error, EXEC_ERROR_RESOURCE, message);
 }
 
+static exec_status continuation_state_error(exec_error *error,
+                                            const char *message) {
+    return exec_fail(error, EXEC_ERROR_TRAP, message);
+}
+
 exec_status exec_continuation_capture(waste_exec_engine *engine,
                                       exec_continuation *continuation,
                                       exec_error *error) {
     if (!engine || !continuation)
-        return continuation_allocation_error(error,
+        return continuation_state_error(error,
                                              "invalid continuation capture");
     exec_continuation_destroy(continuation);
     continuation->state = EXEC_CONTINUATION_CAPTURED;
     continuation->engine = engine;
     continuation->owner_engine = engine;
-    continuation->active_call_depth = engine->active_call_depth;
+    continuation->active_call_depth = engine->evaluator.active_call_depth;
+    continuation->next_host_call_token = engine->evaluator.next_host_call_token;
+    memcpy(continuation->host_call_tokens, engine->evaluator.host_call_tokens,
+           sizeof(continuation->host_call_tokens));
     for (uint32_t i = 0; i < EXEC_MAX_CALL_DEPTH; i++) {
         exec_continuation_frame *saved = &continuation->frames[i];
         continuation->local_frame_capacities[i] =
-            engine->local_frame_capacities[i];
-        continuation->frame_generations[i] = engine->frame_generations[i];
-        continuation->yield_frames[i] = engine->yield_frames[i];
-        saved->allocated = (engine->local_frames[i] != NULL ||
-                            engine->operand_frames[i] != NULL ||
-                            engine->control_frames[i] != NULL);
-        if (engine->operand_frames[i])
-            saved->operand = *engine->operand_frames[i];
-        if (engine->control_frames[i])
-            memcpy(saved->controls, engine->control_frames[i],
+            engine->evaluator.local_frame_capacities[i];
+        continuation->frame_generations[i] = engine->evaluator.frame_generations[i];
+        continuation->yield_frames[i] = engine->evaluator.yield_frames[i];
+        saved->allocated = (engine->evaluator.local_frames[i] != NULL ||
+                            engine->evaluator.operand_frames[i] != NULL ||
+                            engine->evaluator.control_frames[i] != NULL);
+        if (engine->evaluator.operand_frames[i])
+            saved->operand = *engine->evaluator.operand_frames[i];
+        if (engine->evaluator.control_frames[i])
+            memcpy(saved->controls, engine->evaluator.control_frames[i],
                    sizeof(saved->controls));
-        saved->local_capacity = engine->local_frame_capacities[i];
+        saved->local_capacity = engine->evaluator.local_frame_capacities[i];
         if (saved->local_capacity) {
             saved->locals = (wasm_value *)malloc(
                 (size_t)saved->local_capacity * sizeof(*saved->locals));
             if (!saved->locals)
                 goto allocation_failure;
-            if (engine->local_frames[i])
-                memcpy(saved->locals, engine->local_frames[i],
+            if (engine->evaluator.local_frames[i])
+                memcpy(saved->locals, engine->evaluator.local_frames[i],
                        (size_t)saved->local_capacity * sizeof(*saved->locals));
             else
                 memset(saved->locals, 0,
                        (size_t)saved->local_capacity * sizeof(*saved->locals));
         }
     }
-    continuation->jump_snapshot_count = engine->jump_snapshot_count;
+    continuation->jump_snapshot_count = engine->evaluator.jump_snapshot_count;
     if (continuation->jump_snapshot_count) {
         continuation->jump_snapshots = (exec_jump_snapshot *)calloc(
             continuation->jump_snapshot_count,
             sizeof(*continuation->jump_snapshots));
         if (!continuation->jump_snapshots) goto allocation_failure;
         for (uint32_t i = 0; i < continuation->jump_snapshot_count; i++) {
-            exec_jump_snapshot *source = &engine->jump_snapshots[i];
+            exec_jump_snapshot *source = &engine->evaluator.jump_snapshots[i];
             exec_jump_snapshot *saved = &continuation->jump_snapshots[i];
             *saved = *source;
             saved->locals = NULL;
@@ -137,35 +176,35 @@ static exec_status continuation_prepare_frames(
     for (uint32_t i = 0; i < EXEC_MAX_CALL_DEPTH; i++) {
         exec_continuation_frame *saved = &continuation->frames[i];
         if (!saved->allocated) continue;
-        if (!engine->operand_frames[i]) {
-            engine->operand_frames[i] = (exec_stack *)calloc(1,
-                sizeof(*engine->operand_frames[i]));
-            if (!engine->operand_frames[i])
+        if (!engine->evaluator.operand_frames[i]) {
+            engine->evaluator.operand_frames[i] = (exec_stack *)calloc(1,
+                sizeof(*engine->evaluator.operand_frames[i]));
+            if (!engine->evaluator.operand_frames[i])
                 return continuation_allocation_error(error,
                     "continuation operand frame allocation failed");
         }
-        if (!engine->control_frames[i]) {
-            engine->control_frames[i] = (exec_control *)calloc(
-                EXEC_MAX_CONTROL, sizeof(*engine->control_frames[i]));
-            if (!engine->control_frames[i])
+        if (!engine->evaluator.control_frames[i]) {
+            engine->evaluator.control_frames[i] = (exec_control *)calloc(
+                EXEC_MAX_CONTROL, sizeof(*engine->evaluator.control_frames[i]));
+            if (!engine->evaluator.control_frames[i])
                 return continuation_allocation_error(error,
                     "continuation control frame allocation failed");
         }
-        if (saved->local_capacity && !engine->local_frames[i]) {
-            engine->local_frames[i] = (wasm_value *)malloc(
-                (size_t)saved->local_capacity * sizeof(*engine->local_frames[i]));
-            if (!engine->local_frames[i])
+        if (saved->local_capacity && !engine->evaluator.local_frames[i]) {
+            engine->evaluator.local_frames[i] = (wasm_value *)malloc(
+                (size_t)saved->local_capacity * sizeof(*engine->evaluator.local_frames[i]));
+            if (!engine->evaluator.local_frames[i])
                 return continuation_allocation_error(error,
                     "continuation local frame allocation failed");
         } else if (saved->local_capacity &&
-                   engine->local_frame_capacities[i] < saved->local_capacity) {
+                   engine->evaluator.local_frame_capacities[i] < saved->local_capacity) {
             wasm_value *next = (wasm_value *)realloc(
-                engine->local_frames[i],
+                engine->evaluator.local_frames[i],
                 (size_t)saved->local_capacity * sizeof(*next));
             if (!next)
                 return continuation_allocation_error(error,
                     "continuation local frame growth failed");
-            engine->local_frames[i] = next;
+            engine->evaluator.local_frames[i] = next;
         }
     }
     return EXEC_OK;
@@ -174,10 +213,10 @@ static exec_status continuation_prepare_frames(
 exec_status exec_continuation_restore(exec_continuation *continuation,
                                       exec_error *error) {
     if (!continuation || !continuation->engine)
-        return continuation_allocation_error(error,
+        return continuation_state_error(error,
                                          "invalid continuation restore");
     if (continuation->state != EXEC_CONTINUATION_CAPTURED)
-        return continuation_allocation_error(error,
+        return continuation_state_error(error,
                                              "continuation is not resumable");
     waste_exec_engine *engine = continuation->engine;
     exec_status prepared = continuation_prepare_frames(continuation, error);
@@ -185,30 +224,33 @@ exec_status exec_continuation_restore(exec_continuation *continuation,
     for (uint32_t i = 0; i < EXEC_MAX_CALL_DEPTH; i++) {
         exec_continuation_frame *saved = &continuation->frames[i];
         if (!saved->allocated) {
-            free(engine->local_frames[i]);
-            free(engine->operand_frames[i]);
-            free(engine->control_frames[i]);
-            engine->local_frames[i] = NULL;
-            engine->operand_frames[i] = NULL;
-            engine->control_frames[i] = NULL;
-            engine->local_frame_capacities[i] = 0;
+            free(engine->evaluator.local_frames[i]);
+            free(engine->evaluator.operand_frames[i]);
+            free(engine->evaluator.control_frames[i]);
+            engine->evaluator.local_frames[i] = NULL;
+            engine->evaluator.operand_frames[i] = NULL;
+            engine->evaluator.control_frames[i] = NULL;
+            engine->evaluator.local_frame_capacities[i] = 0;
             continue;
         }
-        if (engine->operand_frames[i])
-            *engine->operand_frames[i] = saved->operand;
-        if (engine->control_frames[i])
-            memcpy(engine->control_frames[i], saved->controls,
+        if (engine->evaluator.operand_frames[i])
+            *engine->evaluator.operand_frames[i] = saved->operand;
+        if (engine->evaluator.control_frames[i])
+            memcpy(engine->evaluator.control_frames[i], saved->controls,
                    sizeof(saved->controls));
-        if (saved->local_capacity && engine->local_frames[i])
-            memcpy(engine->local_frames[i], saved->locals,
+        if (saved->local_capacity && engine->evaluator.local_frames[i])
+            memcpy(engine->evaluator.local_frames[i], saved->locals,
                    (size_t)saved->local_capacity * sizeof(*saved->locals));
-        engine->local_frame_capacities[i] = saved->local_capacity;
+        engine->evaluator.local_frame_capacities[i] = saved->local_capacity;
     }
-    engine->active_call_depth = continuation->active_call_depth;
-    memcpy(engine->frame_generations, continuation->frame_generations,
-           sizeof(engine->frame_generations));
-    memcpy(engine->yield_frames, continuation->yield_frames,
-           sizeof(engine->yield_frames));
+    engine->evaluator.active_call_depth = continuation->active_call_depth;
+    engine->evaluator.next_host_call_token = continuation->next_host_call_token;
+    memcpy(engine->evaluator.host_call_tokens, continuation->host_call_tokens,
+           sizeof(engine->evaluator.host_call_tokens));
+    memcpy(engine->evaluator.frame_generations, continuation->frame_generations,
+           sizeof(engine->evaluator.frame_generations));
+    memcpy(engine->evaluator.yield_frames, continuation->yield_frames,
+           sizeof(engine->evaluator.yield_frames));
 
     exec_jump_snapshot *restored = NULL;
     if (continuation->jump_snapshot_count) {
@@ -236,9 +278,9 @@ exec_status exec_continuation_restore(exec_continuation *continuation,
         }
     }
     runtime_free_jump_snapshots(engine);
-    engine->jump_snapshots = restored;
-    engine->jump_snapshot_count = continuation->jump_snapshot_count;
-    engine->jump_snapshot_capacity = continuation->jump_snapshot_count;
+    engine->evaluator.jump_snapshots = restored;
+    engine->evaluator.jump_snapshot_count = continuation->jump_snapshot_count;
+    engine->evaluator.jump_snapshot_capacity = continuation->jump_snapshot_count;
     return EXEC_OK;
 }
 
@@ -278,17 +320,17 @@ exec_status exec_continuation_resume(exec_continuation *continuation,
                                      exec_yield_reason reason,
                                      exec_error *error) {
     if (!continuation || continuation->state != EXEC_CONTINUATION_CAPTURED)
-        return continuation_allocation_error(error,
+        return continuation_state_error(error,
                                              "continuation already consumed");
     if (continuation->owner_engine && continuation->owner_engine != engine)
-        return continuation_allocation_error(error,
+        return continuation_state_error(error,
                                              "continuation engine mismatch");
     if (continuation->expected_yield &&
         continuation->expected_yield != reason)
-        return continuation_allocation_error(error,
+        return continuation_state_error(error,
                                              "continuation yield mismatch");
     if (continuation->owner_pid && continuation->owner_pid != owner_pid)
-        return continuation_allocation_error(error,
+        return continuation_state_error(error,
                                              "continuation process mismatch");
     exec_status status = exec_continuation_restore(continuation, error);
     if (status != EXEC_OK) return status;
@@ -306,16 +348,16 @@ exec_status exec_continuation_resume(exec_continuation *continuation,
 }
 
 static void invalidate_jump_depth(waste_exec_engine *eng, uint32_t depth) {
-    for (uint32_t i = 0; i < eng->jump_snapshot_count; i++)
-        if (eng->jump_snapshots[i].valid &&
-            eng->jump_snapshots[i].depth == depth)
-            eng->jump_snapshots[i].valid = 0;
+    for (uint32_t i = 0; i < eng->evaluator.jump_snapshot_count; i++)
+        if (eng->evaluator.jump_snapshots[i].valid &&
+            eng->evaluator.jump_snapshots[i].depth == depth)
+            eng->evaluator.jump_snapshots[i].valid = 0;
 }
 
 static void invalidate_jump_frame(waste_exec_engine *eng, uint32_t depth,
                                   uint64_t frame_generation) {
-    for (uint32_t i = 0; i < eng->jump_snapshot_count; i++) {
-        exec_jump_snapshot *snapshot = &eng->jump_snapshots[i];
+    for (uint32_t i = 0; i < eng->evaluator.jump_snapshot_count; i++) {
+        exec_jump_snapshot *snapshot = &eng->evaluator.jump_snapshots[i];
         if (snapshot->valid && snapshot->depth == depth &&
             snapshot->frame_generation == frame_generation)
             snapshot->valid = 0;
@@ -341,8 +383,8 @@ static exec_status save_jump_frame(waste_exec_context *ctx,
                          "setjmp signal mask unavailable");
     if (eng->next_jump_token == UINT32_MAX)
         return exec_fail(ctx->error, EXEC_ERROR_TRAP, "setjmp token exhausted");
-    for (uint32_t i = 0; i < eng->jump_snapshot_count; i++) {
-        exec_jump_snapshot *saved = &eng->jump_snapshots[i];
+    for (uint32_t i = 0; i < eng->evaluator.jump_snapshot_count; i++) {
+        exec_jump_snapshot *saved = &eng->evaluator.jump_snapshots[i];
         if (saved->valid && saved->environment == environment &&
             saved->depth == ctx->depth &&
             saved->frame_generation == ctx->frame_generation &&
@@ -352,28 +394,28 @@ static exec_status save_jump_frame(waste_exec_context *ctx,
         }
     }
     if (!snapshot) {
-        for (uint32_t i = 0; i < eng->jump_snapshot_count; i++)
-            if (!eng->jump_snapshots[i].valid) {
-                snapshot = &eng->jump_snapshots[i];
+        for (uint32_t i = 0; i < eng->evaluator.jump_snapshot_count; i++)
+            if (!eng->evaluator.jump_snapshots[i].valid) {
+                snapshot = &eng->evaluator.jump_snapshots[i];
                 break;
             }
     }
     if (!snapshot) {
-        if (eng->jump_snapshot_count == eng->jump_snapshot_capacity) {
-            uint32_t capacity = eng->jump_snapshot_capacity ?
-                                eng->jump_snapshot_capacity * 2u : 8u;
+        if (eng->evaluator.jump_snapshot_count == eng->evaluator.jump_snapshot_capacity) {
+            uint32_t capacity = eng->evaluator.jump_snapshot_capacity ?
+                                eng->evaluator.jump_snapshot_capacity * 2u : 8u;
             exec_jump_snapshot *next = (exec_jump_snapshot *)realloc(
-                eng->jump_snapshots, (size_t)capacity * sizeof(*next));
+                eng->evaluator.jump_snapshots, (size_t)capacity * sizeof(*next));
             if (!next)
                 return exec_fail(ctx->error, EXEC_ERROR_RESOURCE,
                                  "setjmp snapshot allocation failed");
-            memset(next + eng->jump_snapshot_capacity, 0,
-                   (size_t)(capacity - eng->jump_snapshot_capacity) *
+            memset(next + eng->evaluator.jump_snapshot_capacity, 0,
+                   (size_t)(capacity - eng->evaluator.jump_snapshot_capacity) *
                    sizeof(*next));
-            eng->jump_snapshots = next;
-            eng->jump_snapshot_capacity = capacity;
+            eng->evaluator.jump_snapshots = next;
+            eng->evaluator.jump_snapshot_capacity = capacity;
         }
-        snapshot = &eng->jump_snapshots[eng->jump_snapshot_count++];
+        snapshot = &eng->evaluator.jump_snapshots[eng->evaluator.jump_snapshot_count++];
     }
     if (ctx->local_count) {
         wasm_value *next = (wasm_value *)realloc(
@@ -427,8 +469,8 @@ static int restore_jump_frame(waste_exec_context *ctx) {
     if (!err || err->status != EXEC_ERROR_LONGJMP ||
         err->jump_owner != eng)
         return 0;
-    for (uint32_t i = 0; i < eng->jump_snapshot_count; i++) {
-        exec_jump_snapshot *snapshot = &eng->jump_snapshots[i];
+    for (uint32_t i = 0; i < eng->evaluator.jump_snapshot_count; i++) {
+        exec_jump_snapshot *snapshot = &eng->evaluator.jump_snapshots[i];
         if (!snapshot->valid ||
             snapshot->token != err->jump_environment ||
             snapshot->depth != ctx->depth ||
@@ -476,7 +518,8 @@ static int handle_call_result(waste_exec_context *ctx,
                               int call_result_count) {
     if (status == EXEC_ERROR_EXCEPTION) {
         int handled = handle_exception(
-            ctx, ctx->error->exception_tag, ctx->error->exception_payload,
+            ctx, ctx->error->exception_tag, ctx->error->exception_tag_identity,
+            ctx->error->exception_payload,
             ctx->error->exception_payload_count, ctx->error->exception_owner,
             ctx->error->exception_ref);
         if (handled < 0) return ctx->error->status;
@@ -500,10 +543,10 @@ static int handle_call_result(waste_exec_context *ctx,
 
 static void save_yield_frame(waste_exec_context *ctx) {
     waste_exec_engine *eng = ctx->engine;
-    eng->yield_frames[ctx->depth].valid = 1;
-    eng->yield_frames[ctx->depth].func_idx = ctx->function_index;
-    eng->yield_frames[ctx->depth].pc = *ctx->pc;
-    eng->yield_frames[ctx->depth].control_top = *ctx->control_top;
+    eng->evaluator.yield_frames[ctx->depth].valid = 1;
+    eng->evaluator.yield_frames[ctx->depth].func_idx = ctx->function_index;
+    eng->evaluator.yield_frames[ctx->depth].pc = *ctx->pc;
+    eng->evaluator.yield_frames[ctx->depth].control_top = *ctx->control_top;
 }
 
 /* ---- Invoke ---- */
@@ -538,30 +581,39 @@ static exec_status exec_invoke_managed(waste_exec_engine *eng,
     uint32_t depth;
     exec_status status;
     if (!eng) return exec_fail(err, EXEC_ERROR_NOT_FOUND, "null engine");
-    depth = eng->active_call_depth;
+    depth = eng->evaluator.active_call_depth;
     if (depth >= EXEC_MAX_CALL_DEPTH) {
         char message[512];
         int pos = snprintf(message, sizeof(message),
-                 "call stack exhausted at depth %u calling func %u; trace:",
-                 depth, func_idx);
+                 "call stack exhausted at depth %u (limit %u) calling func %u; trace:",
+                 depth, EXEC_MAX_CALL_DEPTH, func_idx);
         /* Dump last 16 frames of the call chain */
         uint32_t start = depth > 16 ? depth - 16 : 0;
         for (uint32_t i = start; i < depth && pos < (int)sizeof(message) - 8; i++)
             pos += snprintf(message + pos, sizeof(message) - (size_t)pos,
-                            " %u", eng->call_func_trace[i]);
+                            " %u", eng->evaluator.call_func_trace[i]);
         return exec_fail(err, EXEC_ERROR_TRAP, message);
     }
-    eng->call_func_trace[depth] = func_idx;
-    eng->active_call_depth = depth + 1;
+    eng->evaluator.call_func_trace[depth] = func_idx;
+    eng->evaluator.active_call_depth = depth + 1;
     status = exec_invoke_frame(eng, func_idx, args, arg_count, results,
                                result_count, err, depth);
+    if (status != EXEC_YIELD) {
+        exec_yield_frame *frame = &eng->evaluator.yield_frames[depth];
+        if (frame->valid && frame->func_idx < eng->import_func_count &&
+            eng->function_imports[frame->func_idx].control == EXEC_HOST_CONTROL_YIELD)
+            frame->valid = 0;
+        memset(&eng->evaluator.host_call_tokens[depth], 0,
+               (EXEC_MAX_CALL_DEPTH - depth) * sizeof(uint64_t));
+    }
     if (status == EXEC_YIELD && eng->execution_control &&
         eng->execution_control->synchronous_callbacks) {
-        eng->yield_frames[depth].valid = 0;
+        eng->evaluator.yield_frames[depth].valid = 0;
+        eng->evaluator.host_call_tokens[depth] = 0;
         status = exec_fail(err, EXEC_ERROR_UNSUPPORTED,
                            "blocking operations in signal handlers are unsupported");
     }
-    eng->active_call_depth = depth;
+    eng->evaluator.active_call_depth = depth;
     return status;
 }
 
@@ -600,10 +652,10 @@ int execute_op_throw(waste_exec_context *ctx, const exec_instr *instr) {
                          "throw payload missing");
     for (int i = tag_type->param_count; i-- > 0;)
         stack_pop(ctx->operand_stack, &payload[i]);
-    exec_raise(ctx->error, eng->tags[instr->u32_imm], payload,
+    exec_raise(ctx->error, eng->tags[instr->u32_imm], eng->tags[instr->u32_imm]->identity, payload,
                tag_type->param_count, NULL, UINT32_MAX);
     int handled = handle_exception(
-        ctx, eng->tags[instr->u32_imm], payload, tag_type->param_count,
+        ctx, eng->tags[instr->u32_imm], eng->tags[instr->u32_imm]->identity, payload, tag_type->param_count,
         NULL, UINT32_MAX);
     if (handled < 0) return ctx->error ? ctx->error->status : EXEC_ERROR_TRAP;
     if (handled == 0) return EXEC_ERROR_EXCEPTION;
@@ -623,15 +675,16 @@ int execute_op_throw_ref(waste_exec_context *ctx, const exec_instr *instr) {
     if (reference.ref == UINT32_MAX)
         return exec_fail(ctx->error, EXEC_ERROR_TRAP,
                          "null exception reference");
+    waste_exec_engine *owner = exception_owner(eng, &reference);
     exec_exception_object *object = exception_object(eng, &reference);
-    if (!object)
+    if (!owner || !object)
         return exec_fail(ctx->error, EXEC_ERROR_TRAP,
                          "invalid exception reference");
-    exec_raise(ctx->error, object->tag, object->payload,
-               object->payload_count, eng, reference.ref);
+    exec_raise(ctx->error, object->tag, object->tag_identity, object->payload,
+               object->payload_count, owner, reference.ref);
     int handled = handle_exception(
-        ctx, object->tag, object->payload, object->payload_count,
-        eng, reference.ref);
+        ctx, object->tag, object->tag_identity, object->payload, object->payload_count,
+        owner, reference.ref);
     if (handled < 0) return ctx->error ? ctx->error->status : EXEC_ERROR_TRAP;
     if (handled == 0) return EXEC_ERROR_EXCEPTION;
     if (handled == 2) return WASM_DISPATCH_RETURN;
@@ -786,6 +839,12 @@ int execute_op_global(waste_exec_context *ctx, const exec_instr *instr) {
         if (!stack_pop(ctx->operand_stack, &value))
             return exec_fail(ctx->error, EXEC_ERROR_TRAP, "global value mismatch");
         value.type = global->value.type;
+        if ((eng->abi_global_kinds[instr->u32_imm] & EXEC_ABI_GLOBAL_STACK) &&
+            eng->execution_control && eng->execution_control->stack_check) {
+            exec_status status = eng->execution_control->stack_check(
+                eng->execution_control->stack_context, eng, (uint32_t)value.i32, ctx->error);
+            if (status != EXEC_OK) return status;
+        }
         global->value = value;
     }
     return EXEC_OK;
@@ -801,6 +860,12 @@ int execute_op_memory(waste_exec_context *ctx, const exec_instr *instr) {
     exec_status status = exec_memory_instruction(ctx, instr, ctx->error);
     if (status != EXEC_OK) return status;
     return EXEC_OK;
+}
+
+int execute_op_atomic(waste_exec_context *ctx, const exec_instr *instr) {
+    exec_status status = exec_atomic_instruction(ctx, instr, ctx->error);
+    if (status == EXEC_YIELD) save_yield_frame(ctx);
+    return status;
 }
 
 int execute_op_gc(waste_exec_context *ctx, const exec_instr *instr) {
@@ -907,6 +972,8 @@ int execute_op_call(waste_exec_context *ctx, const exec_instr *instr) {
     waste_exec_engine *eng = ctx->engine;
     exec_func_type *callee_type =
         &eng->types[instr->resolved_type_index];
+    if (callee_type->param_count > EXEC_MAX_CALL_ARGS)
+        return exec_fail(ctx->error, EXEC_ERROR_UNSUPPORTED, "call argument limit exceeded");
     if (instr->opcode == 0x12) {
         /* return_call: tail call — restart function without recursion */
         for (int i = callee_type->param_count; i-- > 0;)
@@ -916,15 +983,15 @@ int execute_op_call(waste_exec_context *ctx, const exec_instr *instr) {
         ctx->function_index = instr->u32_imm;
         return WASM_DISPATCH_TAIL_CALL;
     }
-    if (!eng->call_arg_frames[ctx->depth]) {
-        eng->call_arg_frames[ctx->depth] = (wasm_value *)calloc(
+    if (!eng->evaluator.call_arg_frames[ctx->depth]) {
+        eng->evaluator.call_arg_frames[ctx->depth] = (wasm_value *)calloc(
             EXEC_MAX_CALL_ARGS, sizeof(wasm_value));
-        if (!eng->call_arg_frames[ctx->depth])
+        if (!eng->evaluator.call_arg_frames[ctx->depth])
             return exec_fail(ctx->error, EXEC_ERROR_RESOURCE,
                              "call arg frame allocation failed");
     }
-    wasm_value *call_args = eng->call_arg_frames[ctx->depth];
-    wasm_value *call_results = eng->call_results_buffer;
+    wasm_value *call_args = eng->evaluator.call_arg_frames[ctx->depth];
+    wasm_value *call_results = eng->evaluator.call_results_buffer;
     int call_result_count = 0;
     for (int i = callee_type->param_count; i-- > 0;) {
         if (!stack_pop(ctx->operand_stack, &call_args[i]))
@@ -933,6 +1000,8 @@ int execute_op_call(waste_exec_context *ctx, const exec_instr *instr) {
     if (instr->u32_imm < eng->import_func_count &&
         eng->function_imports[instr->u32_imm].control ==
             EXEC_HOST_CONTROL_SIGSETJMP) {
+        if (exec_mutation_active(eng->execution_control))
+            return exec_fail(ctx->error, EXEC_ERROR_TRAP, "host operation during libc mutation");
         if ((callee_type->param_count != 1 && callee_type->param_count != 2) ||
             call_args[0].type != WASM_VALTYPE_I32 ||
             (callee_type->param_count == 2 && call_args[1].type != WASM_VALTYPE_I32) ||
@@ -972,8 +1041,14 @@ int execute_op_call_indirect(waste_exec_context *ctx, const exec_instr *instr) {
     if (element >= table->size)
         return exec_fail(ctx->error, EXEC_ERROR_TRAP, "undefined element");
     exec_table_element slot = table->elements[(size_t)element];
-    if (!slot.owner)
-        return exec_fail(ctx->error, EXEC_ERROR_TRAP, "uninitialized element");
+    if (!slot.owner) {
+        char message[80];
+        snprintf(message, sizeof(message),
+                 "uninitialized table element %llu in function %u at instruction %u",
+                 (unsigned long long)element, ctx->function_index,
+                 ctx->pc ? *ctx->pc : 0);
+        return exec_fail(ctx->error, EXEC_ERROR_TRAP, message);
+    }
     /* Imported tables also contain references defined by other modules in
      * the process graph. A fork must enter the child-owned instance even
      * when the table's owner still records the canonical parent instance. */
@@ -997,6 +1072,8 @@ int execute_op_call_indirect(waste_exec_context *ctx, const exec_instr *instr) {
         return EXEC_ERROR_TRAP;
     }
     exec_func_type *expected = &eng->types[instr->u32_imm];
+    if (expected->param_count > EXEC_MAX_CALL_ARGS)
+        return exec_fail(ctx->error, EXEC_ERROR_UNSUPPORTED, "call argument limit exceeded");
     if (instr->opcode == 0x13) {
         /* return_call_indirect: tail call — restart without recursion */
         for (int i = expected->param_count; i-- > 0;)
@@ -1011,15 +1088,15 @@ int execute_op_call_indirect(waste_exec_context *ctx, const exec_instr *instr) {
         *ctx->tail_arg_count = expected->param_count;
         return WASM_DISPATCH_TAIL_CALL;
     }
-    if (!eng->call_arg_frames[ctx->depth]) {
-        eng->call_arg_frames[ctx->depth] = (wasm_value *)calloc(
+    if (!eng->evaluator.call_arg_frames[ctx->depth]) {
+        eng->evaluator.call_arg_frames[ctx->depth] = (wasm_value *)calloc(
             EXEC_MAX_CALL_ARGS, sizeof(wasm_value));
-        if (!eng->call_arg_frames[ctx->depth])
+        if (!eng->evaluator.call_arg_frames[ctx->depth])
             return exec_fail(ctx->error, EXEC_ERROR_RESOURCE,
                              "call arg frame allocation failed");
     }
-    wasm_value *call_args = eng->call_arg_frames[ctx->depth];
-    wasm_value *call_results = eng->call_results_buffer;
+    wasm_value *call_args = eng->evaluator.call_arg_frames[ctx->depth];
+    wasm_value *call_results = eng->evaluator.call_results_buffer;
     int call_result_count = 0;
     for (int i = expected->param_count; i-- > 0;)
         if (!stack_pop(ctx->operand_stack, &call_args[i]))
@@ -1043,6 +1120,8 @@ int execute_op_call_ref(waste_exec_context *ctx, const exec_instr *instr) {
         return exec_fail(ctx->error, EXEC_ERROR_TRAP,
                          "call_ref type out of range");
     exec_func_type *callee_type = &eng->types[instr->u32_imm];
+    if (callee_type->param_count > EXEC_MAX_CALL_ARGS)
+        return exec_fail(ctx->error, EXEC_ERROR_UNSUPPORTED, "call argument limit exceeded");
     wasm_value reference;
     if (!stack_pop(ctx->operand_stack, &reference))
         return exec_fail(ctx->error, EXEC_ERROR_TRAP,
@@ -1071,15 +1150,15 @@ int execute_op_call_ref(waste_exec_context *ctx, const exec_instr *instr) {
         *ctx->tail_arg_count = callee_type->param_count;
         return WASM_DISPATCH_TAIL_CALL;
     }
-    if (!eng->call_arg_frames[ctx->depth]) {
-        eng->call_arg_frames[ctx->depth] = (wasm_value *)calloc(
+    if (!eng->evaluator.call_arg_frames[ctx->depth]) {
+        eng->evaluator.call_arg_frames[ctx->depth] = (wasm_value *)calloc(
             EXEC_MAX_CALL_ARGS, sizeof(wasm_value));
-        if (!eng->call_arg_frames[ctx->depth])
+        if (!eng->evaluator.call_arg_frames[ctx->depth])
             return exec_fail(ctx->error, EXEC_ERROR_RESOURCE,
                              "call arg frame allocation failed");
     }
-    wasm_value *call_args = eng->call_arg_frames[ctx->depth];
-    wasm_value *call_results = eng->call_results_buffer;
+    wasm_value *call_args = eng->evaluator.call_arg_frames[ctx->depth];
+    wasm_value *call_results = eng->evaluator.call_results_buffer;
     int call_result_count = 0;
     for (int i = callee_type->param_count; i-- > 0;)
         if (!stack_pop(ctx->operand_stack, &call_args[i]))
@@ -1417,7 +1496,7 @@ static exec_status exec_invoke_frame(waste_exec_engine *eng,
     waste_exec_context context;
     /* Tail-call arguments use the engine's shared buffer to reduce C stack
      * usage.  Safe because args are consumed before any nested reuse. */
-    wasm_value *tail_args = eng->tail_args_buffer;
+    wasm_value *tail_args = eng->evaluator.tail_args_buffer;
     int tail_arg_count;
 
 tail_entry:
@@ -1425,10 +1504,33 @@ tail_entry:
         return exec_fail(err, EXEC_ERROR_NOT_FOUND, "function index out of range");
     if (depth >= EXEC_MAX_CALL_DEPTH)
         return exec_fail(err, EXEC_ERROR_TRAP, "call stack exhausted");
+    exec_yield_frame *yielded = &eng->evaluator.yield_frames[depth];
+    if (yielded->valid && yielded->func_idx < eng->import_func_count &&
+        eng->function_imports[yielded->func_idx].control == EXEC_HOST_CONTROL_YIELD) {
+        /* A tail-called yielding import has replaced the defined activation.
+         * Resume that import, including when its caller originally took
+         * arguments. This control role has a strict zero-argument signature. */
+        if (eng->evaluator.host_call_tokens[depth]) {
+            func_idx = yielded->func_idx;
+            args = NULL;
+            arg_count = 0;
+        }
+        yielded->valid = 0;
+    }
+    if (arg_count < 0 || arg_count > EXEC_MAX_CALL_ARGS)
+        return exec_fail(err, EXEC_ERROR_UNSUPPORTED, "call argument limit exceeded");
 
     if (func_idx < eng->import_func_count) {
+        exec_host_control role = eng->function_imports[func_idx].control;
+        if (exec_mutation_active(eng->execution_control) &&
+            role != EXEC_HOST_CONTROL_GUEST_CALL && role != EXEC_HOST_CONTROL_MUTATION_SAFE) {
+            return exec_fail(err, EXEC_ERROR_TRAP, "host operation during libc mutation");
+        }
         exec_func_type *type=&eng->types[eng->function_imports[func_idx].type_index];
         if (arg_count != type->param_count) return exec_fail(err, EXEC_ERROR_TRAP, "import argument count mismatch");
+        if (role == EXEC_HOST_CONTROL_YIELD &&
+            (type->param_count || type->result_count != 1 || type->results[0] != WASM_VALTYPE_I32))
+            return exec_fail(err, EXEC_ERROR_TRAP, "unsupported yielding import signature");
         if (eng->function_imports[func_idx].control == EXEC_HOST_CONTROL_EXIT) {
             if (arg_count < 1 || args[0].type != WASM_VALTYPE_I32)
                 return exec_fail(err, EXEC_ERROR_TRAP,
@@ -1454,9 +1556,9 @@ tail_entry:
             for (unsigned i = 0; i < sizeof(token_bytes); i++)
                 token |= (uint32_t)token_bytes[i] << (8u * i);
             int active = 0;
-            for (uint32_t i = 0; i < eng->jump_snapshot_count; i++) {
-                if (eng->jump_snapshots[i].valid &&
-                    eng->jump_snapshots[i].token == token) {
+            for (uint32_t i = 0; i < eng->evaluator.jump_snapshot_count; i++) {
+                if (eng->evaluator.jump_snapshots[i].valid &&
+                    eng->evaluator.jump_snapshots[i].token == token) {
                     active = 1;
                     break;
                 }
@@ -1474,38 +1576,68 @@ tail_entry:
             return EXEC_ERROR_LONGJMP;
         }
         int count=0;
+        if (role == EXEC_HOST_CONTROL_STATEFUL_CALL && !eng->evaluator.host_call_tokens[depth]) {
+            if (eng->evaluator.next_host_call_token == UINT64_MAX)
+                return exec_fail(err, EXEC_ERROR_RESOURCE, "host call activation space exhausted");
+            eng->evaluator.host_call_tokens[depth] = ++eng->evaluator.next_host_call_token;
+        }
         exec_status status=eng->function_imports[func_idx].function(eng->function_imports[func_idx].host_data,args,arg_count,results,&count,err,eng);
+        if (status == EXEC_OK && count != type->result_count)
+            status = exec_fail(err, EXEC_ERROR_TRAP, "import result count mismatch");
+        if (status == EXEC_OK && role == EXEC_HOST_CONTROL_YIELD && !results[0].i32 &&
+            !eng->evaluator.host_call_tokens[depth]) {
+            if (eng->evaluator.next_host_call_token == UINT64_MAX)
+                return exec_fail(err, EXEC_ERROR_RESOURCE, "host call activation space exhausted");
+            /* The existing per-activation token survives evaluator exchange,
+             * continuation capture and fork. Resume retries this import once;
+             * its token then completes the call instead of yielding again. */
+            eng->evaluator.host_call_tokens[depth] = ++eng->evaluator.next_host_call_token;
+            *yielded = (exec_yield_frame){.valid = 1, .func_idx = func_idx};
+            if (err) {
+                err->status = EXEC_YIELD;
+                err->yield_reason = EXEC_YIELD_PUMP;
+            }
+            return EXEC_YIELD;
+        }
+        /* Rebuild the saved call chain before delivering a caught signal.
+         * A cooperative handoff must nevertheless check signals before the
+         * caller's next opcode, even when its normal instruction budget has
+         * not expired. Synchronous callbacks cannot admit this handoff. */
+        if (status == EXEC_OK && role == EXEC_HOST_CONTROL_YIELD &&
+            eng->evaluator.host_call_tokens[depth] && eng->execution_control)
+            eng->execution_control->remaining = 0;
+        if (status != EXEC_YIELD) eng->evaluator.host_call_tokens[depth] = 0;
         if (status != EXEC_OK) return status;
-        if (count != type->result_count) return exec_fail(err, EXEC_ERROR_TRAP, "import result count mismatch");
         if (result_count) *result_count=count;
         return EXEC_OK;
     }
 
-    if (!eng->operand_frames[depth]) {
-        eng->operand_frames[depth] =
-            (exec_stack *)calloc(1, sizeof(*eng->operand_frames[depth]));
-        eng->control_frames[depth] = (exec_control *)calloc(
-            EXEC_MAX_CONTROL, sizeof(*eng->control_frames[depth]));
-        if (!eng->operand_frames[depth] || !eng->control_frames[depth])
-            return exec_fail(err, EXEC_ERROR_RESOURCE,
-                             "runtime frame allocation failed");
+    if (!eng->evaluator.operand_frames[depth]) {
+        eng->evaluator.operand_frames[depth] =
+            (exec_stack *)calloc(1, sizeof(*eng->evaluator.operand_frames[depth]));
     }
-    exec_stack *runtime_stack = eng->operand_frames[depth];
-    exec_control *controls = eng->control_frames[depth];
+    if (!eng->evaluator.control_frames[depth]) {
+        eng->evaluator.control_frames[depth] = (exec_control *)calloc(
+            EXEC_MAX_CONTROL, sizeof(*eng->evaluator.control_frames[depth]));
+    }
+    if (!eng->evaluator.operand_frames[depth] || !eng->evaluator.control_frames[depth])
+        return exec_fail(err, EXEC_ERROR_RESOURCE, "runtime frame allocation failed");
+    exec_stack *runtime_stack = eng->evaluator.operand_frames[depth];
+    exec_control *controls = eng->evaluator.control_frames[depth];
     context.engine = eng;
     context.operand_stack = runtime_stack;
     context.controls = controls;
     context.depth = depth;
 
-    int resuming = eng->yield_frames[depth].valid;
+    int resuming = eng->evaluator.yield_frames[depth].valid;
     uint32_t start_pc = 0;
     int control_top = 0;
 
     if (resuming) {
-        func_idx = eng->yield_frames[depth].func_idx;
-        control_top = eng->yield_frames[depth].control_top;
-        start_pc = eng->yield_frames[depth].pc;
-        eng->yield_frames[depth].valid = 0;
+        func_idx = eng->evaluator.yield_frames[depth].func_idx;
+        control_top = eng->evaluator.yield_frames[depth].control_top;
+        start_pc = eng->evaluator.yield_frames[depth].pc;
+        eng->evaluator.yield_frames[depth].valid = 0;
     }
 
     uint32_t defined_index=func_idx-eng->import_func_count;
@@ -1518,8 +1650,8 @@ tail_entry:
          * deliberately replaced. */
         invalidate_jump_depth(eng, depth);
     }
-    uint64_t frame_generation = resuming ? eng->frame_generations[depth]
-                                         : ++eng->frame_generations[depth];
+    uint64_t frame_generation = resuming ? eng->evaluator.frame_generations[depth]
+                                         : ++eng->evaluator.frame_generations[depth];
 
     exec_func      *func = &eng->funcs[defined_index];
     exec_func_type *type = &eng->types[func->type_index];
@@ -1539,28 +1671,28 @@ tail_entry:
         if (local_count > EXEC_MAX_LOCALS)
             return exec_fail(err, EXEC_ERROR_TRAP, "too many runtime locals");
         uint32_t storage_count = local_count ? local_count : 1;
-        if (eng->local_frame_capacities[depth] < storage_count) {
+        if (eng->evaluator.local_frame_capacities[depth] < storage_count) {
             wasm_value *next = (wasm_value *)realloc(
-                eng->local_frames[depth],
+                eng->evaluator.local_frames[depth],
                 (size_t)storage_count * sizeof(*next));
             if (!next)
                 return exec_fail(err, EXEC_ERROR_RESOURCE,
                                  "runtime locals allocation failed");
-            eng->local_frames[depth] = next;
-            eng->local_frame_capacities[depth] = storage_count;
+            eng->evaluator.local_frames[depth] = next;
+            eng->evaluator.local_frame_capacities[depth] = storage_count;
         }
-        memset(eng->local_frames[depth], 0,
-               (size_t)storage_count * sizeof(*eng->local_frames[depth]));
+        memset(eng->evaluator.local_frames[depth], 0,
+               (size_t)storage_count * sizeof(*eng->evaluator.local_frames[depth]));
         for (int i = 0; i < arg_count; i++)
-            eng->local_frames[depth][i] = args[i];
+            eng->evaluator.local_frames[depth][i] = args[i];
         for (uint32_t i = 0; i < func->local_count; i++)
-            eng->local_frames[depth][arg_count + i].type = func->locals[i];
+            eng->evaluator.local_frames[depth][arg_count + i].type = func->locals[i];
 
         runtime_stack->top = 0;
     }
 
     uint32_t local_count = (uint32_t)type->param_count + func->local_count;
-    wasm_value *locals = eng->local_frames[depth];
+    wasm_value *locals = eng->evaluator.local_frames[depth];
     context.function = func;
     context.type = type;
     context.locals = locals;
@@ -1575,6 +1707,8 @@ tail_entry:
     context.tail_arg_count = &tail_arg_count;
 
     for (uint32_t pc = start_pc; pc < func->code_size; pc++) {
+        /* A signal callback can jump to this frame before its next opcode. */
+        context.pc = &pc;
         exec_execution_control *control = eng->execution_control;
         if (control && control->stopped)
             return exec_execution_check(control, err);
@@ -1583,8 +1717,14 @@ tail_entry:
                 control->remaining = 4095;
                 exec_status stop = exec_execution_check(control, err);
                 if (stop != EXEC_OK) return stop;
-                if (control->signal_deliver && !control->synchronous_callbacks) {
+                if (control->signal_deliver && !control->synchronous_callbacks &&
+                    !exec_mutation_active(control)) {
                     stop = control->signal_deliver(control->signal_context, eng, err);
+                    if (stop == EXEC_ERROR_LONGJMP) {
+                        int restored = handle_call_result(&context, stop, NULL, 0);
+                        if (restored == EXEC_OK) continue;
+                        return (exec_status)restored;
+                    }
                     if (stop != EXEC_OK) return stop;
                 }
                 /* Cooperative pump: between opcodes the operand stack is a
@@ -1623,6 +1763,10 @@ tail_entry:
             return exec_fail(err, EXEC_ERROR_UNSUPPORTED, "unsupported opcode");
 
         int action = dispatch->execute(&context, instr);
+        /* Call opcodes already handle this status. Other callback-capable
+         * operations, including atomic wait, need the same owning-frame check. */
+        if (action == EXEC_ERROR_LONGJMP)
+            action = handle_call_result(&context, (exec_status)action, NULL, 0);
         if (action == EXEC_OK) continue;
         if (action == WASM_DISPATCH_RETURN) goto func_return;
         if (action == WASM_DISPATCH_TAIL_CALL) {

@@ -1,0 +1,11 @@
+--- a/make/modules/java.desktop/lib/Awt2dLibraries.gmk
++++ b/make/modules/java.desktop/lib/Awt2dLibraries.gmk
+@@ -77,7 +77,7 @@
+       #
+ endif
+ 
+-ifeq ($(call isTargetOs, linux macosx aix), true)
++ifeq ($(call isTargetOs, linux macosx aix waste), true)
+   LIBAWT_EXFILES += awt_Font.c CUPSfuncs.c fontpath.c X11Color.c
+ endif
+ 

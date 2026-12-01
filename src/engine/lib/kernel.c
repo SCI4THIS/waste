@@ -5,6 +5,46 @@
 #include <string.h>
 #include <limits.h>
 
+struct posix_message {
+    struct posix_message *next;
+    uint32_t length;
+    int32_t type;
+    uint8_t data[];
+};
+struct posix_message_queue {
+    uint32_t refs;
+    int id, removed;
+    posix_message_info info;
+    posix_message *head, *tail;
+};
+struct posix_mqueue {
+    uint32_t refs, uid, gid, mode, maxmsg, msgsize, count;
+    char name[WASTE_MQ_NAME_MAX + 1];
+    posix_message *head;
+};
+struct posix_mqueue_description {
+    uint32_t refs;
+    int flags;
+    posix_mqueue *queue;
+};
+struct posix_message_namespace {
+    uint32_t refs, next_id;
+    posix_message_queue *queues[WASTE_MESSAGE_QUEUE_MAX];
+    /* Includes unlinked queues until the last open description/wait closes,
+     * so unlink/recreate cannot bypass the sandbox's object bound. */
+    posix_mqueue *named[WASTE_MQ_MAX];
+};
+
+static posix_message_namespace *message_namespace_create(void);
+static void message_namespace_release(posix_message_namespace *);
+static void message_queue_release(posix_message_queue *);
+static int message_wait_ready(posix_kernel *, const posix_wait_record *);
+static void mqueue_description_release(posix_mqueue_description *);
+static void mqueue_queue_release(posix_mqueue *);
+static int mqueue_wait_ready(posix_kernel *, const posix_wait_record *);
+static void aio_release(posix_aio_request *);
+static int aio_wait_ready(const posix_wait_record *);
+
 /* --- Internal helpers --- */
 
 static void metadata_set_now(const posix_kernel *kernel,
@@ -24,6 +64,10 @@ static posix_ofd *ofd_alloc(posix_ofd_kind kind) {
     ofd->ref_count = 1;
     ofd->input_handle = ofd->output_handle = -1;
     return ofd;
+}
+
+static void ofd_retain(posix_ofd *ofd) {
+    if (ofd) ofd->ref_count++;
 }
 
 /* Decrement the pipe endpoint count for this OFD kind.  Called once per
@@ -63,14 +107,131 @@ static void ofd_release(posix_ofd *ofd) {
     free(ofd);
 }
 
+static void wait_release_ofds(posix_wait_record *wait) {
+    if (!wait) return;
+    for (int fd = 0; fd < POSIX_KERNEL_FD_MAX; fd++) {
+        ofd_release(wait->fd_ofds[fd]);
+        wait->fd_ofds[fd] = NULL;
+    }
+}
+
+static int wait_fd_interested(const posix_wait_record *wait, int fd) {
+    return posix_fd_isset(fd, &wait->readfds) ||
+           posix_fd_isset(fd, &wait->writefds) ||
+           posix_fd_isset(fd, &wait->exceptfds);
+}
+
+static int wait_snapshot_ofds(posix_kernel *kernel, posix_wait_record *wait) {
+    for (int fd = 0; fd < POSIX_KERNEL_FD_MAX; fd++) {
+        if (!wait_fd_interested(wait, fd)) continue;
+        posix_ofd *ofd = kernel->fds[fd].ofd;
+        if (!ofd) {
+            wait_release_ofds(wait);
+            return -POSIX_EBADF;
+        }
+        if (ofd->ref_count == INT_MAX) {
+            wait_release_ofds(wait);
+            return -POSIX_EOVERFLOW;
+        }
+        ofd_retain(ofd);
+        wait->fd_ofds[fd] = ofd;
+    }
+    return 0;
+}
+
+static int wait_fd_identity_changed(const posix_kernel *kernel,
+                                    const posix_wait_record *wait) {
+    for (int fd = 0; fd < POSIX_KERNEL_FD_MAX; fd++) {
+        if (wait_fd_interested(wait, fd) &&
+            kernel->fds[fd].ofd != wait->fd_ofds[fd]) return 1;
+    }
+    return 0;
+}
+
+/* File views own stable storage independently of inode-data reallocations.
+ * Shared mapped writes land there; descriptor reads publish only the requested
+ * bytes into the inode, and descriptor writes refresh only their changed range.
+ * Bytes after EOF are never published as file contents. */
+static void file_copy_views(posix_file_object *object, uint64_t offset,
+                             size_t length, int to_file) {
+    if (!object || offset >= object->data_capacity || !length) return;
+    size_t available = object->data_capacity - (size_t)offset;
+    if (length > available) length = available;
+    uint64_t end = offset + length;
+    for (posix_file_view *view = object->views; view; view = view->next) {
+        uint64_t first = offset > view->offset ? offset : view->offset;
+        uint64_t last = end < view->offset + view->length ?
+            end : view->offset + view->length;
+        if (first >= last) continue;
+        uint8_t *file_bytes = object->data + (size_t)first;
+        uint8_t *view_bytes = view->data + (size_t)(first - view->offset);
+        if (to_file) memcpy(file_bytes, view_bytes, (size_t)(last - first));
+        else memcpy(view_bytes, file_bytes, (size_t)(last - first));
+    }
+}
+
+void posix_kernel_file_sync_views(posix_file_object *object) {
+    if (object) file_copy_views(object, 0, object->data_capacity, 1);
+}
+
+posix_file_view *posix_kernel_file_find_view(posix_file_object *object,
+                                             uint64_t offset, size_t length) {
+    if (!object) return NULL;
+    for (posix_file_view *view = object->views; view; view = view->next)
+        if (view->offset == offset && view->length == length) return view;
+    return NULL;
+}
+
+int posix_kernel_file_add_view(posix_file_object *object, uint64_t offset,
+                               size_t length, uint8_t *data, void *backing,
+                               void (*release)(void *)) {
+    if (!object || object->metadata.kind != POSIX_NODE_REGULAR ||
+        !length || offset > UINT64_MAX - length || !data || !backing || !release)
+        return -POSIX_EINVAL;
+    for (posix_file_view *view = object->views; view; view = view->next)
+        if (offset < view->offset + view->length && view->offset < offset + length)
+            return -POSIX_EEXIST;
+    posix_file_view *view = malloc(sizeof(*view));
+    if (!view) return -POSIX_ENOMEM;
+    *view = (posix_file_view){offset, length, data, backing, release, object->views};
+    object->views = view;
+    return 0;
+}
+
+int posix_kernel_file_remove_view(posix_file_object *object, posix_file_view *view) {
+    if (!object || !view) return -POSIX_EINVAL;
+    posix_file_view **link = &object->views;
+    while (*link && *link != view) link = &(*link)->next;
+    if (!*link) return -POSIX_EINVAL;
+    file_copy_views(object, view->offset, view->length, 1);
+    *link = view->next;
+    view->release(view->backing);
+    free(view);
+    return 0;
+}
+
+void posix_kernel_file_zero_view_tails(posix_file_object *object,
+                                      uint64_t offset, uint64_t length) {
+    if (!object || offset > UINT64_MAX - length) return;
+    uint64_t end = offset + length;
+    for (posix_file_view *view = object->views; view; view = view->next) {
+        uint64_t first = offset > view->offset ? offset : view->offset;
+        if (first < object->data_capacity) first = object->data_capacity;
+        uint64_t last = end < view->offset + view->length ? end : view->offset + view->length;
+        if (first < last) memset(view->data + (size_t)(first - view->offset), 0, (size_t)(last - first));
+    }
+}
+
 static int file_object_resize(posix_file_object *object, size_t size) {
     size_t extra = object->metadata.kind == POSIX_NODE_SYMLINK;
-    if (size > SIZE_MAX - extra) return 0;
+    if (size > SIZE_MAX - extra || size > WASTE_FILE_MAX_BYTES) return 0;
     size_t allocated = size + extra;
     size_t old_capacity = object->data_capacity + extra;
     uint64_t old_charge = object->resource_bytes;
     uint64_t added = allocated > old_charge ? allocated - old_charge : 0;
     if (!waste_resource_reserve(object->resources, WASTE_RESOURCE_FILESYSTEM, added)) return 0;
+    posix_kernel_file_sync_views(object);
+    size_t old_size = object->data_capacity;
     uint8_t *data = realloc(object->data, allocated);
     if (!data && allocated) {
         waste_resource_release(object->resources, WASTE_RESOURCE_FILESYSTEM, added);
@@ -83,6 +244,13 @@ static int file_object_resize(posix_file_object *object, size_t size) {
     object->data = data;
     object->data_capacity = size;
     object->resource_bytes = allocated;
+    if (size > old_size) file_copy_views(object, old_size, size - old_size, 0);
+    if (size < old_size) {
+        for (posix_file_view *view = object->views; view; view = view->next) {
+            size_t valid = size > view->offset ? (size_t)(size - view->offset) : 0;
+            if (valid < view->length) memset(view->data + valid, 0, view->length - valid);
+        }
+    }
     return 1;
 }
 
@@ -133,6 +301,12 @@ void posix_file_object_retain(posix_file_object *object) {
 
 void posix_kernel_file_release(posix_file_object *object) {
     if (!object || !object->refs || --object->refs > 0) return;
+    while (object->views) {
+        posix_file_view *view = object->views;
+        object->views = view->next;
+        view->release(view->backing);
+        free(view);
+    }
     waste_resource_release(object->resources, WASTE_RESOURCE_FILESYSTEM, object->resource_bytes);
     free(object->data);
     free(object);
@@ -164,6 +338,7 @@ posix_shm_namespace *posix_shm_namespace_clone(
     clone->count = source->count;
     for (uint32_t i = 0; i < source->count; i++) {
         clone->objects[i] = source->objects[i];
+        posix_kernel_file_sync_views(source->objects[i].file);
         clone->objects[i].file = file_object_create(
             source->objects[i].file->data,
             source->objects[i].file->data_capacity,
@@ -177,7 +352,7 @@ posix_shm_namespace *posix_shm_namespace_clone(
 }
 
 static int kernel_find_free_fd(posix_kernel *k, int from) {
-    for (int i = from; i < POSIX_KERNEL_FD_MAX; i++)
+    for (int i = from; i < (int)k->nofile_cur; i++)
         if (!k->fds[i].ofd) return i;
     return -POSIX_EMFILE;
 }
@@ -196,11 +371,11 @@ static int terminal_wait_with_timeout(posix_kernel *kernel, int fd,
     if (minimum > count) minimum = count;
     int result = kernel_wait_read(kernel, fd, minimum);
     if (result == -POSIX_EAGAIN && vtime > 0 && kernel->clock_now &&
-        !kernel->wait.has_deadline) {
+        !posix_kernel_thread(kernel)->wait.has_deadline) {
         uint64_t now = kernel->clock_now(kernel->clock_data);
         uint64_t duration = (uint64_t)vtime * UINT64_C(100000000);
-        kernel->wait.has_deadline = 1;
-        kernel->wait.deadline_ns = now > UINT64_MAX - duration ?
+        posix_kernel_thread(kernel)->wait.has_deadline = 1;
+        posix_kernel_thread(kernel)->wait.deadline_ns = now > UINT64_MAX - duration ?
             UINT64_MAX : now + duration;
     }
     return result;
@@ -281,6 +456,13 @@ static posix_kernel_path_node *path_find(posix_kernel *kernel,
     return NULL;
 }
 
+static int kernel_group_member(const posix_kernel *kernel, uint32_t gid) {
+    if (kernel->gid == gid) return 1;
+    for (uint32_t i = 0; i < kernel->supplementary_count; i++)
+        if (kernel->supplementary_groups[i] == gid) return 1;
+    return 0;
+}
+
 static int path_search_directory(posix_kernel *kernel, const char *path) {
     posix_kernel_path_node *node = path_find(kernel, path);
     if (!node) return -POSIX_ENOENT;
@@ -288,7 +470,7 @@ static int path_search_directory(posix_kernel *kernel, const char *path) {
     const posix_path_metadata *metadata = node_metadata(node);
     if (kernel->uid != 0) {
         uint32_t permissions = metadata->uid == kernel->uid ?
-            metadata->mode >> 6 : (metadata->gid == kernel->gid ?
+            metadata->mode >> 6 : (kernel_group_member(kernel, metadata->gid) ?
                                    metadata->mode >> 3 : metadata->mode);
         if (!(permissions & 1u)) return -POSIX_EACCES;
     }
@@ -780,6 +962,7 @@ static int path_snapshot(posix_kernel *kernel, const uint8_t *path,
     if (node->file->data_capacity > 0) {
         copy = (uint8_t *)malloc(node->file->data_capacity);
         if (!copy) return -POSIX_ENOMEM;
+        posix_kernel_file_sync_views(node->file);
         memcpy(copy, node->file->data, node->file->data_capacity);
     }
     *data_out = copy;
@@ -1049,6 +1232,9 @@ no_resources:
     return -POSIX_ENOLCK;
 }
 
+static void cancel_thread_wait(posix_kernel *kernel, posix_thread_context *thread);
+static void route_terminal_signals(posix_kernel *kernel);
+
 static int record_wait_cycle(posix_lock_owner *owner, posix_lock_owner *target,
                               posix_lock_owner **visited, unsigned *count) {
     if (owner == target) return 1;
@@ -1056,14 +1242,20 @@ static int record_wait_cycle(posix_lock_owner *owner, posix_lock_owner *target,
     if (*count == POSIX_RECORD_LOCK_MAX) return -POSIX_ENOLCK;
     visited[(*count)++] = owner;
     posix_kernel *kernel = owner->waiting_kernel;
-    if (!kernel || !kernel->wait.active || !kernel->wait.lock_file) return 0;
-    posix_wait_record *wait = &kernel->wait;
-    for (posix_record_lock *record = wait->lock_file->locks; record;
-         record = record->file_next) {
-        if (record->owner == owner || !record_overlap(wait->lock_start, wait->lock_end, record) ||
-            (wait->lock_type != POSIX_F_WRLCK && record->type != POSIX_F_WRLCK)) continue;
-        int result = record_wait_cycle(record->owner, target, visited, count);
-        if (result) return result;
+    if (!kernel) return 0;
+    for (posix_thread_context *thread = &kernel->initial_thread;
+         thread; thread = thread->next) {
+        posix_wait_record *wait = &thread->wait;
+        if (!wait->active || !wait->lock_file) continue;
+        for (posix_record_lock *record = wait->lock_file->locks; record;
+             record = record->file_next) {
+            if (record->owner == owner ||
+                !record_overlap(wait->lock_start, wait->lock_end, record) ||
+                (wait->lock_type != POSIX_F_WRLCK && record->type != POSIX_F_WRLCK))
+                continue;
+            int result = record_wait_cycle(record->owner, target, visited, count);
+            if (result) return result;
+        }
     }
     return 0;
 }
@@ -1071,6 +1263,18 @@ static int record_wait_cycle(posix_lock_owner *owner, posix_lock_owner *target,
 posix_kernel *posix_kernel_create(int interactive) {
     posix_kernel *k = calloc(1, sizeof(posix_kernel));
     if (!k) return NULL;
+    k->initial_thread.tid = 1;
+    k->current_thread = &k->initial_thread;
+    k->next_tid = 2;
+    k->thread_count = 1;
+    k->nofile_cur = k->nofile_max = POSIX_KERNEL_FD_MAX;
+    k->nproc_cur = k->nproc_max = UINT64_MAX;
+    k->stack_cur = k->stack_max = UINT64_MAX;
+    k->fsize_cur = k->fsize_max = UINT64_MAX;
+    k->data_cur = k->data_max = UINT64_MAX;
+    k->as_cur = k->as_max = UINT64_MAX;
+    k->rss_cur = k->rss_max = UINT64_MAX;
+    k->core_cur = k->core_max = 0;
     k->lock_owner = lock_owner_create(1);
     if (!k->lock_owner) { free(k); return NULL; }
     k->shm_namespace = posix_shm_namespace_create();
@@ -1083,6 +1287,8 @@ posix_kernel *posix_kernel_create(int interactive) {
         return NULL;
     }
     k->inode_sequence->refs = 1;
+    k->messages = message_namespace_create();
+    if (!k->messages) { posix_kernel_destroy(k); return NULL; }
     /* Transport catalogues number their bounded entries from one. Keep
      * synthesized devices and later guest-created inodes outside that range. */
     k->inode_sequence->next = (uint64_t)VFS_MAX_ENTRIES + 1;
@@ -1121,27 +1327,93 @@ posix_kernel *posix_kernel_create(int interactive) {
     return k;
 }
 
-void posix_kernel_destroy(posix_kernel *kernel);
-posix_kernel *posix_kernel_clone(const posix_kernel *source);
+int posix_kernel_thread_create(posix_kernel *kernel, uint64_t *tid_out) {
+    if (!kernel || !kernel->current_thread || !tid_out) return -POSIX_EINVAL;
+    if (!kernel->next_tid || kernel->thread_count >= POSIX_KERNEL_THREAD_MAX)
+        return -POSIX_EAGAIN;
+    posix_thread_context *thread = calloc(1, sizeof(*thread));
+    if (!thread) return -POSIX_ENOMEM;
+    thread->tid = kernel->next_tid;
+    thread->signal_mask = kernel->current_thread->signal_mask;
+    thread->next = kernel->initial_thread.next;
+    kernel->initial_thread.next = thread;
+    kernel->next_tid++;
+    kernel->thread_count++;
+    *tid_out = thread->tid;
+    return 0;
+}
+
+int posix_kernel_thread_select(posix_kernel *kernel, uint64_t tid) {
+    if (!kernel || !tid) return -POSIX_EINVAL;
+    for (posix_thread_context *thread = &kernel->initial_thread;
+         thread; thread = thread->next) {
+        if (thread->tid != tid) continue;
+        kernel->current_thread = thread;
+        return 0;
+    }
+    return -POSIX_ESRCH;
+}
+
+int posix_kernel_thread_remove(posix_kernel *kernel, uint64_t tid) {
+    if (!kernel || !tid) return -POSIX_EINVAL;
+    if (kernel->initial_thread.tid == tid ||
+        (kernel->current_thread && kernel->current_thread->tid == tid))
+        return -POSIX_EBUSY;
+    posix_thread_context **at = &kernel->initial_thread.next;
+    while (*at) {
+        posix_thread_context *thread = *at;
+        if (thread->tid != tid) { at = &thread->next; continue; }
+        cancel_thread_wait(kernel, thread);
+        *at = thread->next;
+        free(thread);
+        kernel->thread_count--;
+        return 0;
+    }
+    return -POSIX_ESRCH;
+}
 
 posix_kernel *posix_kernel_clone(const posix_kernel *source) {
-    if (!source || !source->lock_owner || source->lock_owner->refs == UINT32_MAX)
+    if (!source || !source->lock_owner || source->lock_owner->refs == UINT32_MAX ||
+        !source->messages || source->messages->refs == UINT32_MAX)
         return NULL;
+    for (unsigned i = 0; i < WASTE_MQ_MAX; i++)
+        if (source->mqueue_descriptors[i] && source->mqueue_descriptors[i]->refs == UINT32_MAX)
+            return NULL;
     posix_kernel *clone = calloc(1, sizeof(*clone));
     if (!clone) return NULL;
     memcpy(clone, source, sizeof(*clone));
+    /* POSIX asynchronous requests do not survive fork. The copied address
+     * space may contain control blocks, but none becomes a child request. */
+    memset(clone->aio_requests, 0, sizeof(clone->aio_requests));
+    clone->aio_sequence = 0;
+    /* Fork/exec preflight retains only the calling thread. Never leave the
+     * cloned selection or list linked into the source kernel. */
+    clone->initial_thread = *posix_kernel_thread(source);
+    clone->initial_thread.next = NULL;
+    clone->current_thread = &clone->initial_thread;
+    clone->thread_count = 1;
+    uint64_t wait_generation = clone->initial_thread.wait.generation;
+    memset(&clone->initial_thread.wait, 0, sizeof(clone->initial_thread.wait));
+    clone->initial_thread.wait.generation = wait_generation;
     clone->lock_owner->refs++;
     posix_shm_namespace_retain(clone->shm_namespace);
+    /* Fork shares the IPC namespace; its caller's blocked operation does not
+     * survive as a second wait/payload reference in the child. */
+    clone->messages->refs++;
+    for (unsigned i = 0; i < WASTE_MQ_MAX; i++)
+        if (clone->mqueue_descriptors[i]) clone->mqueue_descriptors[i]->refs++;
     clone->inode_sequence->refs++;
     for (int i = 0; i < clone->path_node_count; i++)
         posix_file_object_retain(clone->path_nodes[i].file);
     memset(clone->fds, 0, sizeof(clone->fds));
-    clone->wait.active = 0;
-    clone->wait.read_minimum = 0;
-    clone->wait.lock_file = NULL;
-    /* Dispositions and masks are inherited; queued process signals are not. */
+    /* Dispositions and masks are inherited; neither pending queue is. */
     memset(&clone->pending_signals, 0, sizeof(clone->pending_signals));
-    clone->delivered_signal = 0;
+    memset(&clone->initial_thread.pending_signals, 0,
+           sizeof(clone->initial_thread.pending_signals));
+    memset(clone->pending_signal_info, 0, sizeof(clone->pending_signal_info));
+    memset(clone->initial_thread.pending_signal_info, 0,
+           sizeof(clone->initial_thread.pending_signal_info));
+    posix_kernel_thread(clone)->delivered_signal = 0;
     const posix_ofd *regular_sources[POSIX_KERNEL_FD_MAX] = {0};
     posix_ofd *regular_clones[POSIX_KERNEL_FD_MAX] = {0};
     int regular_count = 0;
@@ -1230,7 +1502,9 @@ int posix_kernel_merge_paths(posix_kernel *target,
  * kernel remains alive for path-node merging at waitpid time. */
 void posix_kernel_close_all_fds(posix_kernel *kernel) {
     if (!kernel) return;
-    posix_kernel_cancel_wait(kernel);
+    posix_kernel_cancel_all_waits(kernel);
+    posix_kernel_aio_clear(kernel);
+    for (unsigned i = 0; i < WASTE_MQ_MAX; i++) (void)posix_kernel_mq_close(kernel, (int)i);
     for (int i = 0; i < POSIX_KERNEL_FD_MAX; i++) {
         if (kernel->fds[i].ofd) (void)posix_kernel_close(kernel, i);
     }
@@ -1238,7 +1512,15 @@ void posix_kernel_close_all_fds(posix_kernel *kernel) {
 
 void posix_kernel_destroy(posix_kernel *kernel) {
     if (!kernel) return;
-    posix_kernel_cancel_wait(kernel);
+    posix_kernel_cancel_all_waits(kernel);
+    posix_kernel_aio_clear(kernel);
+    for (unsigned i = 0; i < WASTE_MQ_MAX; i++) (void)posix_kernel_mq_close(kernel, (int)i);
+    kernel->current_thread = &kernel->initial_thread;
+    while (kernel->initial_thread.next) {
+        posix_thread_context *thread = kernel->initial_thread.next;
+        kernel->initial_thread.next = thread->next;
+        free(thread);
+    }
     for (int i = 0; i < POSIX_KERNEL_FD_MAX; i++) {
         posix_ofd *ofd = kernel->fds[i].ofd;
         if (ofd) {
@@ -1252,6 +1534,7 @@ void posix_kernel_destroy(posix_kernel *kernel) {
     if (kernel->inode_sequence && --kernel->inode_sequence->refs == 0)
         free(kernel->inode_sequence);
     posix_shm_namespace_release(kernel->shm_namespace);
+    message_namespace_release(kernel->messages);
     lock_owner_release(kernel->lock_owner);
     free(kernel);
 }
@@ -1265,11 +1548,125 @@ int posix_kernel_set_shm_namespace(posix_kernel *kernel,
     return 0;
 }
 
+static int kernel_rlimit_selector(int resource) {
+    switch (resource) {
+    case WASTE_RLIMIT_FSIZE: case WASTE_RLIMIT_DATA:
+    case WASTE_RLIMIT_STACK: case WASTE_RLIMIT_CORE:
+    case WASTE_RLIMIT_RSS: case WASTE_RLIMIT_NPROC:
+    case WASTE_RLIMIT_NOFILE: case WASTE_RLIMIT_AS: return 0;
+    case WASTE_RLIMIT_CPU: return -POSIX_ENOSYS;
+    default: return -POSIX_EINVAL;
+    }
+}
+
+static void kernel_rlimit_slots(posix_kernel *kernel, int resource,
+                                uint64_t **soft, uint64_t **hard,
+                                uint64_t *ceiling) {
+    *ceiling = UINT64_MAX;
+    switch (resource) {
+    case WASTE_RLIMIT_NOFILE:
+        *soft = &kernel->nofile_cur; *hard = &kernel->nofile_max;
+        *ceiling = POSIX_KERNEL_FD_MAX; break;
+    case WASTE_RLIMIT_NPROC:
+        *soft = &kernel->nproc_cur; *hard = &kernel->nproc_max; break;
+    case WASTE_RLIMIT_STACK:
+        *soft = &kernel->stack_cur; *hard = &kernel->stack_max; break;
+    case WASTE_RLIMIT_FSIZE:
+        *soft = &kernel->fsize_cur; *hard = &kernel->fsize_max; break;
+    case WASTE_RLIMIT_DATA:
+        *soft = &kernel->data_cur; *hard = &kernel->data_max; break;
+    case WASTE_RLIMIT_AS:
+        *soft = &kernel->as_cur; *hard = &kernel->as_max; break;
+    case WASTE_RLIMIT_RSS:
+        *soft = &kernel->rss_cur; *hard = &kernel->rss_max; break;
+    case WASTE_RLIMIT_CORE:
+    default:
+        *soft = &kernel->core_cur; *hard = &kernel->core_max;
+        *ceiling = 0; break;
+    }
+}
+
+int posix_kernel_getrlimit(const posix_kernel *kernel, int resource,
+                            uint64_t *current, uint64_t *maximum) {
+    if (!kernel) return -POSIX_EINVAL;
+    int status = kernel_rlimit_selector(resource);
+    if (status) return status;
+    if (!current || !maximum) return -POSIX_EFAULT;
+    uint64_t *soft, *hard, ceiling;
+    kernel_rlimit_slots((posix_kernel *)kernel, resource, &soft, &hard, &ceiling);
+    (void)ceiling;
+    *current = *soft;
+    *maximum = *hard;
+    return 0;
+}
+
+int posix_kernel_setrlimit(posix_kernel *kernel, int resource,
+                            uint64_t current, uint64_t maximum) {
+    if (!kernel) return -POSIX_EINVAL;
+    int status = kernel_rlimit_selector(resource);
+    if (status) return status;
+    if (current > maximum) return -POSIX_EINVAL;
+    uint64_t *soft, *hard, ceiling;
+    kernel_rlimit_slots(kernel, resource, &soft, &hard, &ceiling);
+    uint64_t old_maximum = *hard;
+    /* Root may raise a hard limit up to the runtime capability ceiling.
+     * Descriptor/core limits cannot exceed physical/supported caps. */
+    if (maximum > ceiling || (kernel->uid && maximum > old_maximum))
+        return -POSIX_EPERM;
+    *soft = current;
+    *hard = maximum;
+    return 0;
+}
+
 int posix_kernel_set_credentials(posix_kernel *kernel, uint32_t uid,
                                  uint32_t gid) {
     if (!kernel) return -POSIX_EINVAL;
     kernel->uid = uid;
     kernel->gid = gid;
+    kernel->real_uid = kernel->saved_uid = uid;
+    kernel->real_gid = kernel->saved_gid = gid;
+    return 0;
+}
+
+int64_t posix_kernel_credentials(posix_kernel *kernel, uint32_t operation,
+                                  uint32_t value) {
+    if (!kernel) return -POSIX_EINVAL;
+    switch (operation) {
+    case WASTE_CREDENTIAL_REAL_UID: return kernel->real_uid;
+    case WASTE_CREDENTIAL_EFFECTIVE_UID: return kernel->uid;
+    case WASTE_CREDENTIAL_REAL_GID: return kernel->real_gid;
+    case WASTE_CREDENTIAL_EFFECTIVE_GID: return kernel->gid;
+    case WASTE_CREDENTIAL_SET_UID:
+        if (value == UINT32_MAX) return -POSIX_EINVAL;
+        if (kernel->uid == 0) kernel->real_uid = kernel->saved_uid = value;
+        else if (value != kernel->real_uid && value != kernel->saved_uid) return -POSIX_EPERM;
+        kernel->uid = value;
+        return 0;
+    case WASTE_CREDENTIAL_SET_GID:
+        if (value == UINT32_MAX) return -POSIX_EINVAL;
+        if (kernel->uid == 0) kernel->real_gid = kernel->saved_gid = value;
+        else if (value != kernel->real_gid && value != kernel->saved_gid) return -POSIX_EPERM;
+        kernel->gid = value;
+        return 0;
+    default: return -POSIX_EINVAL;
+    }
+}
+
+void posix_kernel_exec_credentials(posix_kernel *kernel) {
+    if (!kernel) return;
+    kernel->saved_uid = kernel->uid;
+    kernel->saved_gid = kernel->gid;
+}
+
+int posix_kernel_set_groups(posix_kernel *kernel, uint32_t count,
+                             const uint32_t *groups) {
+    if (!kernel) return -POSIX_EINVAL;
+    if (kernel->uid != 0) return -POSIX_EPERM;
+    if (count > WASTE_SUPPLEMENTARY_GROUP_MAX) return -POSIX_EINVAL;
+    if (count && !groups) return -POSIX_EFAULT;
+    for (uint32_t i = 0; i < count; i++) if (groups[i] == UINT32_MAX) return -POSIX_EINVAL;
+    if (count) memcpy(kernel->supplementary_groups, groups, count * sizeof(*groups));
+    kernel->supplementary_count = count;
     return 0;
 }
 
@@ -1366,55 +1763,190 @@ static int signal_bit_test(const posix_sigset *set, int signal) {
 
 static int first_unmasked_pending(const posix_kernel *kernel) {
     for (int signal = 1; signal <= POSIX_SIGNAL_MAX; signal++)
-        if (signal_bit_test(&kernel->pending_signals, signal) &&
-            !signal_bit_test(&kernel->signal_mask, signal))
+        if (posix_kernel_signal_pending(kernel, signal) &&
+            (signal == POSIX_SIGKILL || signal == POSIX_SIGSTOP ||
+             !signal_bit_test(&posix_kernel_thread(kernel)->signal_mask, signal)))
             return signal;
     return 0;
+}
+
+int posix_kernel_signal_unmasked_pending(const posix_kernel *kernel) {
+    return kernel && posix_kernel_thread(kernel) ? first_unmasked_pending(kernel) : 0;
+}
+
+/* Two occurrences of one standard signal can exist, one for this thread and
+ * one for the process. Consume only one; never steal a peer's notification. */
+static void clear_pending_signal(posix_sigset *pending, posix_signal_info *info, int signal) {
+    signal_bit_clear(pending, signal);
+    info[signal] = (posix_signal_info){0};
+}
+
+static void consume_selected_signal(posix_kernel *kernel, int signal, posix_signal_info *info) {
+    posix_thread_context *thread = posix_kernel_thread(kernel);
+    int directed = signal_bit_test(&thread->pending_signals, signal);
+    posix_signal_info *source = directed ? thread->pending_signal_info : kernel->pending_signal_info;
+    if (info) *info = source[signal];
+    clear_pending_signal(directed ? &thread->pending_signals : &kernel->pending_signals, source, signal);
+}
+
+static void discard_ready_default_notifications(posix_kernel *kernel) {
+    static const int notifications[] = {17, 18, 23, POSIX_SIGWINCH};
+    posix_thread_context *thread = posix_kernel_thread(kernel);
+    for (size_t i = 0; i < sizeof(notifications) / sizeof(notifications[0]); i++) {
+        int signal = notifications[i];
+        if (kernel->signal_disposition[signal] != POSIX_SIGNAL_DEFAULT ||
+            signal_bit_test(&thread->signal_mask, signal)) continue;
+        clear_pending_signal(&thread->pending_signals, thread->pending_signal_info, signal);
+        clear_pending_signal(&kernel->pending_signals, kernel->pending_signal_info, signal);
+    }
+}
+
+static void normalize_signal_mask(posix_sigset *mask) {
+    signal_bit_clear(mask, POSIX_SIGKILL);
+    signal_bit_clear(mask, POSIX_SIGSTOP);
+}
+
+static int first_waited_signal(const posix_kernel *kernel, const posix_sigset *set) {
+    for (int signal = 1; signal <= POSIX_SIGNAL_MAX; signal++)
+        if (signal != POSIX_SIGKILL && signal != POSIX_SIGSTOP &&
+            signal_bit_test(set, signal) && posix_kernel_signal_pending(kernel, signal)) return signal;
+    return 0;
+}
+
+static int signal_wait(posix_kernel *kernel, const posix_sigset *set,
+                       int has_deadline, uint64_t deadline_ns, posix_signal_info *info) {
+    if (!kernel || !set) return -POSIX_EINVAL;
+    posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+    posix_sigset copied = wait->active && wait->signal_wait ? wait->signal_wait_set : *set;
+    if (wait->active && wait->signal_wait) {
+        has_deadline = wait->has_deadline;
+        deadline_ns = wait->deadline_ns;
+    }
+    posix_kernel_alarm_poll(kernel);
+    route_terminal_signals(kernel);
+    int signal = first_waited_signal(kernel, &copied);
+    if (signal) {
+        consume_selected_signal(kernel, signal, info);
+        posix_kernel_cancel_wait(kernel);
+        return signal;
+    }
+    if (posix_kernel_signal_interrupt(kernel)) return -POSIX_EINTR;
+    if (has_deadline && (!kernel->clock_now ||
+            kernel->clock_now(kernel->clock_data) >= deadline_ns)) {
+        posix_kernel_cancel_wait(kernel);
+        return -POSIX_EAGAIN;
+    }
+    if (wait->active && wait->signal_wait) return -POSIX_EAGAIN;
+    posix_kernel_cancel_wait(kernel);
+    posix_fd_zero(&wait->readfds);
+    posix_fd_zero(&wait->writefds);
+    posix_fd_zero(&wait->exceptfds);
+    wait->nfds = 0;
+    wait->has_deadline = has_deadline;
+    wait->deadline_ns = deadline_ns;
+    wait->signal_wait_set = copied;
+    wait->signal_wait = 1;
+    if (!++wait->generation) wait->generation = 1;
+    wait->active = 1;
+    return -POSIX_EAGAIN;
+}
+
+int posix_kernel_signal_wait(posix_kernel *kernel, const posix_sigset *set) {
+    return signal_wait(kernel, set, 0, 0, NULL);
+}
+
+int posix_kernel_signal_timedwait(posix_kernel *kernel, const posix_sigset *set,
+                                  uint64_t deadline_ns) {
+    if (!kernel || !kernel->clock_now) return -POSIX_ENOSYS;
+    return signal_wait(kernel, set, 1, deadline_ns, NULL);
+}
+
+int posix_kernel_signal_wait_info(posix_kernel *kernel, const posix_sigset *set,
+                                   const uint64_t *deadline_ns, posix_signal_info *info) {
+    if (deadline_ns && (!kernel || !kernel->clock_now)) return -POSIX_ENOSYS;
+    return signal_wait(kernel, set, deadline_ns != NULL, deadline_ns ? *deadline_ns : 0, info);
 }
 
 void posix_kernel_set_signal_mask(posix_kernel *kernel,
                                   const posix_sigset *mask) {
     if (!kernel || !mask) return;
-    if (!kernel->wait.has_signal_mask) kernel->signal_mask = *mask;
+    if (!posix_kernel_thread(kernel)->wait.has_signal_mask) {
+        posix_kernel_thread(kernel)->signal_mask = *mask;
+        normalize_signal_mask(&posix_kernel_thread(kernel)->signal_mask);
+        discard_ready_default_notifications(kernel);
+    }
 }
 
 void posix_kernel_get_signal_mask(const posix_kernel *kernel,
                                   posix_sigset *mask) {
     if (!kernel || !mask) return;
-    *mask = kernel->signal_mask;
+    *mask = posix_kernel_thread(kernel)->signal_mask;
 }
 
-int posix_kernel_signal_raise(posix_kernel *kernel, int signal) {
+int posix_kernel_signal_raise_info(posix_kernel *kernel, int signal, const posix_signal_info *info) {
     if (!kernel || !signal_valid(signal)) return -POSIX_EINVAL;
     if (kernel->signal_disposition[signal] == POSIX_SIGNAL_IGNORE)
         return 0;
     /* Default notifications do not interrupt a syscall or terminate a process.
      * Stop/continue scheduling is not implemented. */
     if (kernel->signal_disposition[signal] == POSIX_SIGNAL_DEFAULT) {
-        if (signal == 17 || signal == 18 || signal == 23 || signal == POSIX_SIGWINCH)
-            return 0;
         if (signal >= 19 && signal <= 22) return -POSIX_ENOSYS;
     }
-    signal_bit_set(&kernel->pending_signals, signal);
+    if (!signal_bit_test(&kernel->pending_signals, signal)) {
+        kernel->pending_signal_info[signal] = info ? *info : (posix_signal_info){.code = POSIX_SI_KERNEL};
+        signal_bit_set(&kernel->pending_signals, signal);
+    }
     return 0;
+}
+
+int posix_kernel_signal_raise(posix_kernel *kernel, int signal) {
+    return posix_kernel_signal_raise_info(kernel, signal, NULL);
+}
+
+int posix_kernel_thread_signal_raise_info(posix_kernel *kernel, uint64_t tid,
+                                          int signal, const posix_signal_info *info) {
+    if (!kernel || signal < 0 || signal > POSIX_SIGNAL_MAX) return -POSIX_EINVAL;
+    posix_thread_context *thread = &kernel->initial_thread;
+    while (thread && thread->tid != tid) thread = thread->next;
+    if (!thread) return -POSIX_ESRCH;
+    if (signal == POSIX_SIGKILL) return posix_kernel_signal_raise_info(kernel, signal, info);
+    if (!signal || kernel->signal_disposition[signal] == POSIX_SIGNAL_IGNORE) return 0;
+    if (kernel->signal_disposition[signal] == POSIX_SIGNAL_DEFAULT) {
+        if (signal >= 19 && signal <= 22) return -POSIX_ENOSYS;
+    }
+    if (!signal_bit_test(&thread->pending_signals, signal)) {
+        thread->pending_signal_info[signal] = info ? *info : (posix_signal_info){.code = POSIX_SI_KERNEL};
+        signal_bit_set(&thread->pending_signals, signal);
+    }
+    return 0;
+}
+
+int posix_kernel_thread_signal_raise(posix_kernel *kernel, uint64_t tid, int signal) {
+    return posix_kernel_thread_signal_raise_info(kernel, tid, signal, NULL);
 }
 
 int posix_kernel_signal_clear(posix_kernel *kernel, int signal) {
     if (!kernel || !signal_valid(signal)) return -POSIX_EINVAL;
-    signal_bit_clear(&kernel->pending_signals, signal);
+    clear_pending_signal(&kernel->pending_signals, kernel->pending_signal_info, signal);
     return 0;
 }
 
 int posix_kernel_signal_pending(const posix_kernel *kernel, int signal) {
     if (!kernel || !signal_valid(signal)) return 0;
-    return signal_bit_test(&kernel->pending_signals, signal);
+    return signal_bit_test(&kernel->pending_signals, signal) ||
+           signal_bit_test(&posix_kernel_thread(kernel)->pending_signals, signal);
 }
 
 int posix_kernel_signal_last_delivered(posix_kernel *kernel) {
+    return posix_kernel_signal_take_delivery(kernel, NULL);
+}
+
+int posix_kernel_signal_take_delivery(posix_kernel *kernel, posix_sigset *mask) {
     int signal;
     if (!kernel) return -POSIX_EINVAL;
-    signal = kernel->delivered_signal;
-    kernel->delivered_signal = 0;
+    signal = posix_kernel_thread(kernel)->delivered_signal;
+    if (signal && mask) *mask = posix_kernel_thread(kernel)->delivered_mask;
+    posix_kernel_thread(kernel)->delivered_signal = 0;
     return signal;
 }
 
@@ -1428,8 +1960,11 @@ int posix_kernel_signal_set_disposition(posix_kernel *kernel, int signal,
         disposition != POSIX_SIGNAL_DEFAULT)
         return -POSIX_EINVAL;
     kernel->signal_disposition[signal] = (uint8_t)disposition;
-    if (disposition == POSIX_SIGNAL_IGNORE)
-        signal_bit_clear(&kernel->pending_signals, signal);
+    if (disposition == POSIX_SIGNAL_IGNORE) {
+        clear_pending_signal(&kernel->pending_signals, kernel->pending_signal_info, signal);
+        for (posix_thread_context *thread = &kernel->initial_thread; thread; thread = thread->next)
+            clear_pending_signal(&thread->pending_signals, thread->pending_signal_info, signal);
+    }
     return 0;
 }
 
@@ -1470,21 +2005,24 @@ int posix_kernel_signal_get_action_mask(const posix_kernel *kernel, int signal,
 }
 
 int posix_kernel_signal_enter_handler(posix_kernel *kernel, int signal,
+                                      const posix_sigset *entry_mask,
                                       posix_sigset *saved_mask) {
     posix_sigset action_mask;
     if (!kernel || !signal_valid(signal) || !saved_mask) return -POSIX_EINVAL;
-    *saved_mask = kernel->signal_mask;
+    *saved_mask = posix_kernel_thread(kernel)->signal_mask;
     if (posix_kernel_signal_get_action_mask(kernel, signal, &action_mask) < 0)
         return -POSIX_EINVAL;
+    if (entry_mask) posix_kernel_thread(kernel)->signal_mask = *entry_mask;
     for (size_t i = 0; i < POSIX_SIGSET_BYTES / sizeof(uint32_t); i++)
-        kernel->signal_mask.words[i] |= action_mask.words[i];
-    signal_bit_set(&kernel->signal_mask, signal);
+        posix_kernel_thread(kernel)->signal_mask.words[i] |= action_mask.words[i];
+    signal_bit_set(&posix_kernel_thread(kernel)->signal_mask, signal);
+    normalize_signal_mask(&posix_kernel_thread(kernel)->signal_mask);
     return 0;
 }
 
 void posix_kernel_signal_leave_handler(posix_kernel *kernel,
                                        const posix_sigset *saved_mask) {
-    if (kernel && saved_mask) kernel->signal_mask = *saved_mask;
+    if (kernel && saved_mask) posix_kernel_thread(kernel)->signal_mask = *saved_mask;
 }
 
 int posix_kernel_getpgid(const posix_kernel *kernel) {
@@ -1552,15 +2090,22 @@ static void route_terminal_signals(posix_kernel *kernel) {
     }
 }
 
+static void claim_interrupted_signal(posix_kernel *kernel, int signal) {
+    posix_thread_context *thread = posix_kernel_thread(kernel);
+    consume_selected_signal(kernel, signal, NULL);
+    thread->delivered_signal = signal;
+    thread->delivered_mask = thread->signal_mask;
+    posix_kernel_cancel_wait(kernel);
+}
+
 int posix_kernel_signal_interrupt(posix_kernel *kernel) {
     if (!kernel) return 0;
     posix_kernel_alarm_poll(kernel);
     route_terminal_signals(kernel);
+    discard_ready_default_notifications(kernel);
     int signal = first_unmasked_pending(kernel);
     if (!signal) return 0;
-    signal_bit_clear(&kernel->pending_signals, signal);
-    kernel->delivered_signal = signal;
-    posix_kernel_cancel_wait(kernel);
+    claim_interrupted_signal(kernel, signal);
     return -POSIX_EINTR;
 }
 
@@ -1569,8 +2114,9 @@ int posix_kernel_signal_default_pending(posix_kernel *kernel) {
     posix_kernel_alarm_poll(kernel);
     route_terminal_signals(kernel);
     for (int signal = 1; signal <= POSIX_SIGNAL_MAX; signal++)
-        if (signal_bit_test(&kernel->pending_signals, signal) &&
-            !signal_bit_test(&kernel->signal_mask, signal) &&
+        if (posix_kernel_signal_pending(kernel, signal) &&
+            (signal == POSIX_SIGKILL || signal == POSIX_SIGSTOP ||
+             !signal_bit_test(&posix_kernel_thread(kernel)->signal_mask, signal)) &&
             kernel->signal_disposition[signal] == POSIX_SIGNAL_DEFAULT &&
             signal != 17 && signal != 18 && signal != 23 && signal != POSIX_SIGWINCH)
             return signal;
@@ -1578,38 +2124,83 @@ int posix_kernel_signal_default_pending(posix_kernel *kernel) {
 }
 
 void posix_kernel_signal_exec(posix_kernel *kernel) {
-    kernel->aborting = 0;
+    posix_kernel_thread(kernel)->aborting = 0;
     for (int signal = 1; signal <= POSIX_SIGNAL_MAX; signal++) {
         if (kernel->signal_disposition[signal] != POSIX_SIGNAL_HANDLER) continue;
         kernel->signal_disposition[signal] = POSIX_SIGNAL_DEFAULT;
         kernel->signal_handlers[signal] = POSIX_SIG_DFL;
         memset(&kernel->signal_action_masks[signal], 0, sizeof(posix_sigset));
         kernel->signal_action_flags[signal] = 0;
-        if (signal == 17 || signal == 18 || signal == 23 || signal == POSIX_SIGWINCH)
-            signal_bit_clear(&kernel->pending_signals, signal);
     }
-    kernel->delivered_signal = 0;
+    posix_kernel_thread(kernel)->delivered_signal = 0;
+}
+
+static void cancel_thread_wait(posix_kernel *kernel, posix_thread_context *thread) {
+    wait_release_ofds(&thread->wait);
+    posix_kernel_file_release(thread->wait.lock_file);
+    thread->wait.lock_file = NULL;
+    message_queue_release(thread->wait.message_queue);
+    thread->wait.message_queue = NULL;
+    free(thread->wait.message_pending);
+    thread->wait.message_pending = NULL;
+    thread->wait.message_operation = 0;
+    mqueue_description_release(thread->wait.mqueue_description);
+    thread->wait.mqueue_description = NULL;
+    free(thread->wait.mqueue_pending);
+    thread->wait.mqueue_pending = NULL;
+    thread->wait.mqueue_operation = 0;
+    for (uint32_t i = 0; i < thread->wait.aio_count; i++) {
+        aio_release(thread->wait.aio_requests[i]);
+        thread->wait.aio_requests[i] = NULL;
+    }
+    thread->wait.aio_count = 0;
+    thread->wait.aio_all = 0;
+    if (thread->wait.has_signal_mask) thread->signal_mask = thread->wait.saved_mask;
+    thread->wait.active = 0;
+    thread->wait.read_minimum = 0;
+    thread->wait.has_signal_mask = 0;
+    thread->wait.signal_wait = 0;
+    if (kernel->lock_owner && kernel->lock_owner->waiting_kernel == kernel) {
+        for (posix_thread_context *other = &kernel->initial_thread;
+             other; other = other->next)
+            if (other->wait.active && other->wait.lock_file) return;
+        kernel->lock_owner->waiting_kernel = NULL;
+    }
 }
 
 void posix_kernel_cancel_wait(posix_kernel *kernel) {
+    if (kernel) cancel_thread_wait(kernel, posix_kernel_thread(kernel));
+}
+
+void posix_kernel_cancel_all_waits(posix_kernel *kernel) {
     if (!kernel) return;
-    if (kernel->lock_owner && kernel->lock_owner->waiting_kernel == kernel)
-        kernel->lock_owner->waiting_kernel = NULL;
-    posix_kernel_file_release(kernel->wait.lock_file);
-    kernel->wait.lock_file = NULL;
-    if (kernel->wait.has_signal_mask)
-        kernel->signal_mask = kernel->wait.saved_mask;
-    kernel->wait.active = 0;
-    kernel->wait.read_minimum = 0;
-    kernel->wait.has_signal_mask = 0;
+    for (posix_thread_context *thread = &kernel->initial_thread;
+         thread; thread = thread->next)
+        cancel_thread_wait(kernel, thread);
+}
+
+void posix_kernel_thread_exec(posix_kernel *kernel) {
+    if (!kernel || !kernel->current_thread) return;
+    posix_kernel_cancel_all_waits(kernel);
+    posix_thread_context caller = *kernel->current_thread;
+    posix_thread_context *thread = kernel->initial_thread.next;
+    while (thread) {
+        posix_thread_context *next = thread->next;
+        free(thread);
+        thread = next;
+    }
+    kernel->initial_thread = caller;
+    kernel->initial_thread.next = NULL;
+    kernel->current_thread = &kernel->initial_thread;
+    kernel->thread_count = 1;
 }
 
 int posix_kernel_wait_active(const posix_kernel *kernel) {
-    return kernel && kernel->wait.active;
+    return kernel && posix_kernel_thread(kernel)->wait.active;
 }
 
 uint64_t posix_kernel_wait_generation(const posix_kernel *kernel) {
-    return kernel ? kernel->wait.generation : 0;
+    return kernel ? posix_kernel_thread(kernel)->wait.generation : 0;
 }
 
 static int wait_sets_ready(posix_kernel *kernel,
@@ -1621,6 +2212,9 @@ static int wait_sets_ready(posix_kernel *kernel,
                          posix_fd_isset(fd, &wait->writefds) ||
                          posix_fd_isset(fd, &wait->exceptfds);
         if (!interested) continue;
+        /* Wake the suspended syscall so it can reject a replaced descriptor;
+         * never let readiness from the replacement satisfy the old wait. */
+        if (kernel->fds[fd].ofd != wait->fd_ofds[fd]) return 1;
         int readiness = posix_kernel_query_readiness(kernel, fd);
         if (readiness < 0) continue;
         const posix_ofd *ofd = kernel->fds[fd].ofd;
@@ -1638,23 +2232,42 @@ static int wait_sets_ready(posix_kernel *kernel,
 }
 
 int posix_kernel_wait_poll(posix_kernel *kernel) {
-    if (!kernel || !kernel->wait.active) return POSIX_WAIT_BLOCKED;
+    if (!kernel || !posix_kernel_thread(kernel)->wait.active) return POSIX_WAIT_BLOCKED;
     posix_kernel_alarm_poll(kernel);
     route_terminal_signals(kernel);
+    if (posix_kernel_thread(kernel)->wait.signal_wait &&
+        first_waited_signal(kernel, &posix_kernel_thread(kernel)->wait.signal_wait_set)) return POSIX_WAIT_READY;
     if (first_unmasked_pending(kernel)) return POSIX_WAIT_SIGNAL;
-    if (kernel->wait.lock_file) {
-        int fd = kernel->wait.lock_fd;
+    if (posix_kernel_thread(kernel)->wait.aio_count) {
+        posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+        if (aio_wait_ready(wait)) return POSIX_WAIT_READY;
+        if (wait->has_deadline && kernel->clock_now &&
+            kernel->clock_now(kernel->clock_data) >= wait->deadline_ns) return POSIX_WAIT_TIMEOUT;
+        return POSIX_WAIT_BLOCKED;
+    }
+    if (posix_kernel_thread(kernel)->wait.mqueue_description) {
+        posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+        if (mqueue_wait_ready(kernel, wait)) return POSIX_WAIT_READY;
+        if (wait->has_deadline && kernel->clock_now &&
+            kernel->clock_now(kernel->clock_data) >= wait->deadline_ns) return POSIX_WAIT_TIMEOUT;
+        return POSIX_WAIT_BLOCKED;
+    }
+    if (posix_kernel_thread(kernel)->wait.message_queue)
+        return message_wait_ready(kernel, &posix_kernel_thread(kernel)->wait) ?
+            POSIX_WAIT_READY : POSIX_WAIT_BLOCKED;
+    if (posix_kernel_thread(kernel)->wait.lock_file) {
+        int fd = posix_kernel_thread(kernel)->wait.lock_fd;
         posix_ofd *ofd = fd_valid(fd) ? kernel->fds[fd].ofd : NULL;
         if (!ofd || ofd->kind != POSIX_OFD_REGULAR ||
-            ofd->regular.file != kernel->wait.lock_file) return POSIX_WAIT_READY;
-        return record_conflict(kernel->wait.lock_file, kernel->lock_owner,
-            kernel->wait.lock_type, kernel->wait.lock_start, kernel->wait.lock_end) ?
+            ofd->regular.file != posix_kernel_thread(kernel)->wait.lock_file) return POSIX_WAIT_READY;
+        return record_conflict(posix_kernel_thread(kernel)->wait.lock_file, kernel->lock_owner,
+            posix_kernel_thread(kernel)->wait.lock_type, posix_kernel_thread(kernel)->wait.lock_start, posix_kernel_thread(kernel)->wait.lock_end) ?
             POSIX_WAIT_BLOCKED : POSIX_WAIT_READY;
     }
-    if (wait_sets_ready(kernel, &kernel->wait)) return POSIX_WAIT_READY;
-    if (kernel->wait.has_deadline && kernel->clock_now) {
+    if (wait_sets_ready(kernel, &posix_kernel_thread(kernel)->wait)) return POSIX_WAIT_READY;
+    if (posix_kernel_thread(kernel)->wait.has_deadline && kernel->clock_now) {
         uint64_t now = kernel->clock_now(kernel->clock_data);
-        if (now >= kernel->wait.deadline_ns) return POSIX_WAIT_TIMEOUT;
+        if (now >= posix_kernel_thread(kernel)->wait.deadline_ns) return POSIX_WAIT_TIMEOUT;
     }
     return POSIX_WAIT_BLOCKED;
 }
@@ -1665,23 +2278,32 @@ int posix_kernel_wait_until(posix_kernel *kernel, uint64_t deadline_ns) {
         posix_kernel_cancel_wait(kernel);
         return 0;
     }
-    if (kernel->wait.active && kernel->wait.has_deadline &&
-        kernel->wait.deadline_ns == deadline_ns) return -POSIX_EAGAIN;
+    if (posix_kernel_thread(kernel)->wait.active && posix_kernel_thread(kernel)->wait.has_deadline &&
+        posix_kernel_thread(kernel)->wait.deadline_ns == deadline_ns) return -POSIX_EAGAIN;
     posix_kernel_cancel_wait(kernel);
-    posix_fd_zero(&kernel->wait.readfds);
-    posix_fd_zero(&kernel->wait.writefds);
-    posix_fd_zero(&kernel->wait.exceptfds);
-    kernel->wait.nfds = 0;
-    kernel->wait.has_deadline = 1;
-    kernel->wait.deadline_ns = deadline_ns;
-    kernel->wait.generation++;
-    if (kernel->wait.generation == 0) kernel->wait.generation = 1;
-    kernel->wait.active = 1;
+    posix_fd_zero(&posix_kernel_thread(kernel)->wait.readfds);
+    posix_fd_zero(&posix_kernel_thread(kernel)->wait.writefds);
+    posix_fd_zero(&posix_kernel_thread(kernel)->wait.exceptfds);
+    posix_kernel_thread(kernel)->wait.nfds = 0;
+    posix_kernel_thread(kernel)->wait.has_deadline = 1;
+    posix_kernel_thread(kernel)->wait.deadline_ns = deadline_ns;
+    posix_kernel_thread(kernel)->wait.generation++;
+    if (posix_kernel_thread(kernel)->wait.generation == 0) posix_kernel_thread(kernel)->wait.generation = 1;
+    posix_kernel_thread(kernel)->wait.active = 1;
     return -POSIX_EAGAIN;
 }
 
 static int kernel_wait_read(posix_kernel *kernel, int fd, int minimum) {
     if (!kernel || !fd_valid(fd)) return -POSIX_EINVAL;
+    posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+    if (wait->active) {
+        if (wait_fd_interested(wait, fd) &&
+            kernel->fds[fd].ofd != wait->fd_ofds[fd]) {
+            posix_kernel_cancel_wait(kernel);
+            return -POSIX_EBADF;
+        }
+        return -POSIX_EAGAIN;
+    }
     int readiness = posix_kernel_query_readiness(kernel, fd);
     if (readiness < 0) return readiness;
     const posix_ofd *ofd = kernel->fds[fd].ofd;
@@ -1692,18 +2314,19 @@ static int kernel_wait_read(posix_kernel *kernel, int fd, int minimum) {
         posix_kernel_cancel_wait(kernel);
         return 0;
     }
-    if (kernel->wait.active) return -POSIX_EAGAIN;
-    posix_fd_zero(&kernel->wait.readfds);
-    posix_fd_set_bit(fd, &kernel->wait.readfds);
-    posix_fd_zero(&kernel->wait.writefds);
-    posix_fd_zero(&kernel->wait.exceptfds);
-    kernel->wait.nfds = fd + 1;
-    kernel->wait.read_minimum = minimum;
-    kernel->wait.has_deadline = 0;
-    kernel->wait.has_signal_mask = 0;
-    kernel->wait.generation++;
-    if (kernel->wait.generation == 0) kernel->wait.generation = 1;
-    kernel->wait.active = 1;
+    posix_fd_zero(&wait->readfds);
+    posix_fd_set_bit(fd, &wait->readfds);
+    posix_fd_zero(&wait->writefds);
+    posix_fd_zero(&wait->exceptfds);
+    wait->nfds = fd + 1;
+    wait->read_minimum = minimum;
+    wait->has_deadline = 0;
+    wait->has_signal_mask = 0;
+    wait->generation++;
+    if (wait->generation == 0) wait->generation = 1;
+    int snapshot = wait_snapshot_ofds(kernel, wait);
+    if (snapshot) return snapshot;
+    wait->active = 1;
     return -POSIX_EAGAIN;
 }
 
@@ -1969,6 +2592,21 @@ int posix_kernel_pipe(posix_kernel *kernel, int fds[2]) {
     return 0;
 }
 
+int posix_kernel_fionread(const posix_kernel *kernel, int fd, int *available) {
+    if (!kernel || !available || !fd_valid(fd)) return -POSIX_EINVAL;
+    const posix_ofd *ofd = kernel->fds[fd].ofd;
+    if (!ofd) return -POSIX_EBADF;
+    if (ofd->kind == POSIX_OFD_PIPE_READ) {
+        *available = ofd->pipe->length;
+        return 0;
+    }
+    if (ofd->kind == POSIX_OFD_TERMINAL || ofd->kind == POSIX_OFD_STREAM) {
+        *available = ofd->terminal.input_length;
+        return 0;
+    }
+    return -POSIX_EINVAL;
+}
+
 /* --- Descriptor operations --- */
 
 int posix_kernel_close(posix_kernel *kernel, int fd) {
@@ -2046,11 +2684,7 @@ static int kernel_open_node(posix_kernel *kernel, posix_kernel_path_node *node,
     ofd->status->flags = flags & (POSIX_O_WRONLY | POSIX_O_RDWR |
                                 POSIX_O_APPEND | POSIX_O_NONBLOCK);
     if ((flags & POSIX_O_TRUNC) && ofd->regular.writable) {
-        waste_resource_release(ofd->regular.file->resources, WASTE_RESOURCE_FILESYSTEM,
-            ofd->regular.file->resource_bytes);
-        ofd->regular.file->resource_bytes = 0;
-        free(ofd->regular.file->data); ofd->regular.file->data = NULL;
-        ofd->regular.file->data_capacity = 0;
+        (void)file_object_resize(ofd->regular.file, 0);
         node->file->metadata.size = 0;
         metadata_set_now(kernel, &node->file->metadata);
     }
@@ -2087,6 +2721,7 @@ static int kernel_open_at(posix_kernel *kernel, int directory, const uint8_t *pa
     if (!node) {
         if (path_prefix_is_file(kernel, normalized)) return -POSIX_ENOTDIR;
         if (!(flags & POSIX_O_CREAT)) return -POSIX_ENOENT;
+        if (kernel_find_free_fd(kernel, 0) < 0) return -POSIX_EMFILE;
         posix_path_metadata metadata = { POSIX_NODE_REGULAR,
             ((uint32_t)mode & 07777u) & ~kernel->creation_mask, 0, 0, 0,
             posix_kernel_allocate_inode(kernel), 0, 0 };
@@ -2142,6 +2777,7 @@ int posix_kernel_shm_open(posix_kernel *kernel, const uint8_t *name,
             object = &kernel->shm_namespace->objects[i];
             break;
         }
+    if (kernel_find_free_fd(kernel, 0) < 0) return -POSIX_EMFILE;
     if (!object) {
         if (!(flags & POSIX_O_CREAT)) return -POSIX_ENOENT;
         if (kernel->shm_namespace->count >= POSIX_SHM_OBJECT_MAX)
@@ -2167,7 +2803,7 @@ int posix_kernel_shm_open(posix_kernel *kernel, const uint8_t *name,
     if (kernel->uid != 0) {
         uint32_t permissions = object->uid == kernel->uid ?
             (object->mode >> 6) & 7u :
-            (object->gid == kernel->gid ? (object->mode >> 3) & 7u :
+            (kernel_group_member(kernel, object->gid) ? (object->mode >> 3) & 7u :
                                           object->mode & 7u);
         uint32_t required = (flags & (POSIX_O_WRONLY | POSIX_O_RDWR)) ? 2u : 4u;
         if ((permissions & required) != required) {
@@ -2273,18 +2909,25 @@ int posix_kernel_readdir(posix_kernel *kernel, int fd, char *name,
 
 int posix_kernel_lseek(posix_kernel *kernel, int fd, int64_t offset,
                        int whence, int64_t *result) {
-    if (!kernel || !result || !fd_valid(fd)) return -POSIX_EINVAL;
+    return posix_kernel_seek(kernel, fd, offset, whence, INT64_MAX, result);
+}
+
+int posix_kernel_seek(posix_kernel *kernel, int fd, int64_t offset,
+                      int whence, int64_t maximum, int64_t *result) {
+    if (!kernel || !result || maximum < 0) return -POSIX_EINVAL;
+    if (!fd_valid(fd) || !kernel->fds[fd].ofd) return -POSIX_EBADF;
     posix_ofd *ofd = kernel->fds[fd].ofd;
     if (ofd && ofd->kind == POSIX_OFD_NULL) {
         if (whence < 0 || whence > 2) return -POSIX_EINVAL;
         *result = 0;
         return 0;
     }
-    if (!ofd || ofd->kind != POSIX_OFD_REGULAR) return -POSIX_ESPIPE;
+    if (ofd->kind != POSIX_OFD_REGULAR) return -POSIX_ESPIPE;
     int64_t base = whence == 0 ? 0 : whence == 1 ? (int64_t)ofd->regular.offset :
         whence == 2 ? (int64_t)ofd->regular.file->data_capacity : INT64_MIN;
     if (base == INT64_MIN || offset < -base) return -POSIX_EINVAL;
-    ofd->regular.offset = (size_t)(base + offset);
+    if (offset > INT64_MAX - base || base + offset > maximum) return -POSIX_EOVERFLOW;
+    ofd->regular.offset = (uint64_t)(base + offset);
     *result = (int64_t)ofd->regular.offset;
     return 0;
 }
@@ -2311,6 +2954,7 @@ int posix_kernel_dupfd(posix_kernel *kernel, int oldfd, int minfd,
     posix_ofd *ofd = kernel->fds[oldfd].ofd;
     if (!ofd) return -POSIX_EBADF;
 
+    if ((uint64_t)minfd >= kernel->nofile_cur) return -POSIX_EINVAL;
     int newfd = kernel_find_free_fd(kernel, minfd);
     if (newfd < 0) return newfd;
 
@@ -2332,10 +2976,12 @@ int posix_kernel_fchdir(posix_kernel *kernel, int fd) {
 }
 
 int posix_kernel_dup2(posix_kernel *kernel, int oldfd, int newfd) {
-    if (!kernel || !fd_valid(oldfd) || !fd_valid(newfd)) return -POSIX_EINVAL;
+    if (!kernel) return -POSIX_EINVAL;
+    if (!fd_valid(oldfd) || !fd_valid(newfd)) return -POSIX_EBADF;
     posix_ofd *ofd = kernel->fds[oldfd].ofd;
     if (!ofd) return -POSIX_EBADF;
     if (oldfd == newfd) return newfd;
+    if ((uint64_t)newfd >= kernel->nofile_cur) return -POSIX_EBADF;
 
     /* Close newfd if open */
     if (kernel->fds[newfd].ofd)
@@ -2349,8 +2995,8 @@ int posix_kernel_dup2(posix_kernel *kernel, int oldfd, int newfd) {
     return newfd;
 }
 
-int posix_kernel_record_lock(posix_kernel *kernel, int fd, int command,
-                              posix_flock *lock) {
+static int record_lock(posix_kernel *kernel, int fd, int command,
+                        posix_flock *lock, int64_t maximum) {
     if (!kernel || !lock) {
         if (kernel && command == POSIX_F_SETLKW) posix_kernel_cancel_wait(kernel);
         return -POSIX_EFAULT;
@@ -2371,28 +3017,28 @@ int posix_kernel_record_lock(posix_kernel *kernel, int fd, int command,
     posix_file_object *file = ofd->regular.file;
     int type = lock->type;
     uint64_t start, end;
-    if (command == POSIX_F_SETLKW && kernel->wait.active && kernel->wait.lock_file) {
-        if (kernel->wait.lock_fd != fd || kernel->wait.lock_file != file) {
+    if (command == POSIX_F_SETLKW && posix_kernel_thread(kernel)->wait.active && posix_kernel_thread(kernel)->wait.lock_file) {
+        if (posix_kernel_thread(kernel)->wait.lock_fd != fd || posix_kernel_thread(kernel)->wait.lock_file != file) {
             posix_kernel_cancel_wait(kernel);
             return -POSIX_EBADF;
         }
-        type = kernel->wait.lock_type;
-        start = kernel->wait.lock_start;
-        end = kernel->wait.lock_end;
+        type = posix_kernel_thread(kernel)->wait.lock_type;
+        start = posix_kernel_thread(kernel)->wait.lock_start;
+        end = posix_kernel_thread(kernel)->wait.lock_end;
     } else {
         if (type != POSIX_F_RDLCK && type != POSIX_F_WRLCK && type != POSIX_F_UNLCK)
             return -POSIX_EINVAL;
         if (command == POSIX_F_GETLK && type == POSIX_F_UNLCK) return -POSIX_EINVAL;
         if (lock->whence < 0 || lock->whence > 2) return -POSIX_EINVAL;
-        if (lock->start < INT32_MIN || lock->start > INT32_MAX ||
-            lock->length < INT32_MIN || lock->length > INT32_MAX) return -POSIX_EOVERFLOW;
+        if (maximum == INT32_MAX && (lock->start < INT32_MIN || lock->start > INT32_MAX ||
+            lock->length < INT32_MIN || lock->length > INT32_MAX)) return -POSIX_EOVERFLOW;
         uint64_t base = lock->whence == 0 ? 0 : lock->whence == 1 ?
             ofd->regular.offset : file->data_capacity;
         if (base > INT64_MAX || (lock->start > 0 && base > (uint64_t)(INT64_MAX - lock->start)))
             return -POSIX_EOVERFLOW;
         int64_t position = (int64_t)base + lock->start;
         if (position < 0) return -POSIX_EINVAL;
-        if (position > INT32_MAX) return -POSIX_EOVERFLOW;
+        if (position > maximum) return -POSIX_EOVERFLOW;
         if (lock->length < 0) {
             if (position + lock->length < 0) return -POSIX_EINVAL;
             start = (uint64_t)(position + lock->length);
@@ -2400,7 +3046,7 @@ int posix_kernel_record_lock(posix_kernel *kernel, int fd, int command,
         } else {
             start = (uint64_t)position;
             end = lock->length ? start + (uint64_t)lock->length - 1 : UINT64_MAX;
-            if (lock->length && end > INT32_MAX) return -POSIX_EOVERFLOW;
+            if (lock->length && end > (uint64_t)maximum) return -POSIX_EOVERFLOW;
         }
     }
     if (command != POSIX_F_GETLK &&
@@ -2421,7 +3067,7 @@ int posix_kernel_record_lock(posix_kernel *kernel, int fd, int command,
     if (command == POSIX_F_GETLK) {
         if (!conflict) { lock->type = POSIX_F_UNLCK; return 0; }
         uint64_t length = conflict->end == UINT64_MAX ? 0 : conflict->end - conflict->start + 1;
-        if (conflict->start > INT32_MAX || length > INT32_MAX) return -POSIX_EOVERFLOW;
+        if (conflict->start > (uint64_t)maximum || length > (uint64_t)maximum) return -POSIX_EOVERFLOW;
         lock->type = conflict->type;
         lock->whence = 0;
         lock->start = (int64_t)conflict->start;
@@ -2445,9 +3091,9 @@ int posix_kernel_record_lock(posix_kernel *kernel, int fd, int command,
             return cycle < 0 ? cycle : -POSIX_EDEADLK;
         }
     }
-    if (!kernel->wait.active) {
+    if (!posix_kernel_thread(kernel)->wait.active) {
         if (file->refs == UINT32_MAX) return -POSIX_ENOLCK;
-        posix_wait_record *wait = &kernel->wait;
+        posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
         posix_fd_zero(&wait->readfds);
         posix_fd_zero(&wait->writefds);
         posix_fd_zero(&wait->exceptfds);
@@ -2461,8 +3107,16 @@ int posix_kernel_record_lock(posix_kernel *kernel, int fd, int command,
         if (++wait->generation == 0) wait->generation = 1;
         wait->active = 1;
         owner->waiting_kernel = kernel;
-    } else if (!kernel->wait.lock_file) return -POSIX_EBUSY;
+    } else if (!posix_kernel_thread(kernel)->wait.lock_file) return -POSIX_EBUSY;
     return -POSIX_EAGAIN;
+}
+
+int posix_kernel_record_lock(posix_kernel *kernel, int fd, int command, posix_flock *lock) {
+    return record_lock(kernel, fd, command, lock, INT32_MAX);
+}
+
+int posix_kernel_record_lock64(posix_kernel *kernel, int fd, int command, posix_flock *lock) {
+    return record_lock(kernel, fd, command, lock, INT64_MAX);
 }
 
 int posix_kernel_get_cloexec(const posix_kernel *kernel, int fd) {
@@ -2495,6 +3149,9 @@ int posix_kernel_set_status_flags(posix_kernel *kernel, int fd, int flags) {
 
 void posix_kernel_close_on_exec(posix_kernel *kernel) {
     if (!kernel) return;
+    posix_kernel_aio_clear(kernel);
+    /* POSIX queue descriptors always close across successful exec. */
+    for (unsigned i = 0; i < WASTE_MQ_MAX; i++) (void)posix_kernel_mq_close(kernel, (int)i);
     for (int fd = 0; fd < POSIX_KERNEL_FD_MAX; fd++)
         if (kernel->fds[fd].ofd && kernel->fds[fd].cloexec)
             (void)posix_kernel_close(kernel, fd);
@@ -2506,6 +3163,12 @@ int posix_kernel_read(posix_kernel *kernel, int fd, void *buf, int count) {
     if (!kernel || !fd_valid(fd)) return -POSIX_EINVAL;
     if (!buf || count < 0) return -POSIX_EINVAL;
     if (count == 0) return 0;
+    posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+    if (wait->active && wait_fd_interested(wait, fd) &&
+        kernel->fds[fd].ofd != wait->fd_ofds[fd]) {
+        posix_kernel_cancel_wait(kernel);
+        return -POSIX_EBADF;
+    }
     posix_ofd *ofd = kernel->fds[fd].ofd;
     if (!ofd) return -POSIX_EBADF;
 
@@ -2520,8 +3183,8 @@ int posix_kernel_read(posix_kernel *kernel, int fd, void *buf, int count) {
                 return -POSIX_EAGAIN;
             }
             if (posix_kernel_signal_interrupt(kernel)) return -POSIX_EINTR;
-            posix_kernel_wait_read(kernel, fd);
-            return -POSIX_EAGAIN;
+            int wait_status = posix_kernel_wait_read(kernel, fd);
+            return wait_status == -POSIX_EAGAIN ? -POSIX_EAGAIN : wait_status;
         }
         if (n > count) n = count;
         memcpy(buf, ofd->terminal.input, (size_t)n);
@@ -2544,11 +3207,12 @@ int posix_kernel_read(posix_kernel *kernel, int fd, void *buf, int count) {
                 ofd->terminal.termios.cc[POSIX_TERMIOS_VTIME] == 0)
                 return 0;
             if (posix_kernel_signal_interrupt(kernel)) return -POSIX_EINTR;
-            terminal_wait_with_timeout(kernel, fd,
+            int wait_status = terminal_wait_with_timeout(kernel, fd,
                 ofd->terminal.termios.cc[POSIX_TERMIOS_VTIME], count);
+            if (wait_status != -POSIX_EAGAIN) return wait_status;
             if (!(ofd->terminal.termios.lflag & POSIX_TERMIOS_LFLAG_ICANON) &&
-                kernel->wait.has_deadline && kernel->clock_now &&
-                kernel->clock_now(kernel->clock_data) >= kernel->wait.deadline_ns) {
+                posix_kernel_thread(kernel)->wait.has_deadline && kernel->clock_now &&
+                kernel->clock_now(kernel->clock_data) >= posix_kernel_thread(kernel)->wait.deadline_ns) {
                 posix_kernel_cancel_wait(kernel);
                 return 0;
             }
@@ -2566,8 +3230,8 @@ int posix_kernel_read(posix_kernel *kernel, int fd, void *buf, int count) {
                     return -POSIX_EAGAIN;
                 }
                 if (posix_kernel_signal_interrupt(kernel)) return -POSIX_EINTR;
-                posix_kernel_wait_read(kernel, fd);
-                return -POSIX_EAGAIN;
+                int wait_status = posix_kernel_wait_read(kernel, fd);
+                return wait_status == -POSIX_EAGAIN ? -POSIX_EAGAIN : wait_status;
             }
         } else {
             uint8_t vmin = ofd->terminal.termios.cc[POSIX_TERMIOS_VMIN];
@@ -2576,9 +3240,10 @@ int posix_kernel_read(posix_kernel *kernel, int fd, void *buf, int count) {
             if (minimum > 0 && available < minimum && !ofd->terminal.eof &&
                 !(ofd->status->flags & POSIX_O_NONBLOCK)) {
                 if (posix_kernel_signal_interrupt(kernel)) return -POSIX_EINTR;
-                terminal_wait_with_timeout(kernel, fd, vtime, count);
-                if (kernel->wait.has_deadline && kernel->clock_now &&
-                    kernel->clock_now(kernel->clock_data) >= kernel->wait.deadline_ns) {
+                int wait_status = terminal_wait_with_timeout(kernel, fd, vtime, count);
+                if (wait_status != -POSIX_EAGAIN) return wait_status;
+                if (posix_kernel_thread(kernel)->wait.has_deadline && kernel->clock_now &&
+                    kernel->clock_now(kernel->clock_data) >= posix_kernel_thread(kernel)->wait.deadline_ns) {
                     posix_kernel_cancel_wait(kernel);
                     /* A VMIN/VTIME read returns bytes received before the
                      * timer expired, even when fewer than VMIN arrived. */
@@ -2605,8 +3270,8 @@ int posix_kernel_read(posix_kernel *kernel, int fd, void *buf, int count) {
                 return -POSIX_EAGAIN;
             }
             if (posix_kernel_signal_interrupt(kernel)) return -POSIX_EINTR;
-            posix_kernel_wait_read(kernel, fd);
-            return -POSIX_EAGAIN;
+            int wait_status = posix_kernel_wait_read(kernel, fd);
+            return wait_status == -POSIX_EAGAIN ? -POSIX_EAGAIN : wait_status;
         }
         int n = count < p->length ? count : p->length;
         memcpy(buf, p->buffer, n);
@@ -2619,9 +3284,10 @@ int posix_kernel_read(posix_kernel *kernel, int fd, void *buf, int count) {
     case POSIX_OFD_REGULAR: {
         if (!ofd->regular.readable) return -POSIX_EBADF;
         if (ofd->regular.offset >= ofd->regular.file->data_capacity) return 0;
-        size_t available = ofd->regular.file->data_capacity - ofd->regular.offset;
+        size_t available = ofd->regular.file->data_capacity - (size_t)ofd->regular.offset;
         int n = available < (size_t)count ? (int)available : count;
-        memcpy(buf, ofd->regular.file->data + ofd->regular.offset, (size_t)n);
+        file_copy_views(ofd->regular.file, ofd->regular.offset, (size_t)n, 1);
+        memcpy(buf, ofd->regular.file->data + (size_t)ofd->regular.offset, (size_t)n);
         ofd->regular.offset += (size_t)n;
         return n;
     }
@@ -2648,8 +3314,44 @@ int posix_kernel_file_read_at(posix_kernel *kernel, int fd, uint64_t offset,
     if (offset > ofd->regular.file->data_capacity ||
         count > ofd->regular.file->data_capacity - offset)
         return -POSIX_EINVAL;
+    file_copy_views(ofd->regular.file, offset, count, 1);
     if (count) memcpy(buf, ofd->regular.file->data + (size_t)offset, count);
     return (int)count;
+}
+
+int posix_kernel_pread(posix_kernel *kernel, int fd, void *buffer,
+                       size_t count, int64_t offset) {
+    if (!kernel || (!buffer && count) || count > INT_MAX || offset < 0)
+        return -POSIX_EINVAL;
+    if (!fd_valid(fd) || !kernel->fds[fd].ofd) return -POSIX_EBADF;
+    posix_ofd *ofd = kernel->fds[fd].ofd;
+    if (ofd->kind == POSIX_OFD_DIRECTORY) return -POSIX_EISDIR;
+    if (ofd->kind != POSIX_OFD_REGULAR) return -POSIX_ESPIPE;
+    if (!ofd->regular.readable) return -POSIX_EBADF;
+    if ((uint64_t)offset >= ofd->regular.file->data_capacity) return 0;
+    size_t available = ofd->regular.file->data_capacity - (size_t)offset;
+    if (count > available) count = available;
+    file_copy_views(ofd->regular.file, (uint64_t)offset, count, 1);
+    if (count) memcpy(buffer, ofd->regular.file->data + (size_t)offset, count);
+    return (int)count;
+}
+
+int posix_kernel_pwrite(posix_kernel *kernel, int fd, const void *buffer,
+                        size_t count, int64_t offset) {
+    if (!kernel || (!buffer && count) || count > INT_MAX || offset < 0)
+        return -POSIX_EINVAL;
+    if (!fd_valid(fd) || !kernel->fds[fd].ofd) return -POSIX_EBADF;
+    posix_ofd *ofd = kernel->fds[fd].ofd;
+    if (ofd->kind != POSIX_OFD_REGULAR) return -POSIX_ESPIPE;
+    if (!ofd->regular.writable) return -POSIX_EBADF;
+    if (!count) return 0;
+    if ((uint64_t)offset > INT64_MAX - count || count > WASTE_FILE_MAX_BYTES ||
+        (uint64_t)offset > WASTE_FILE_MAX_BYTES - count)
+        return -POSIX_EFBIG;
+    /* The explicit position is independent of both the shared cursor and
+     * O_APPEND. The kernel owns publication, including zero-filled gaps. */
+    return posix_kernel_file_write_object(kernel, ofd->regular.file,
+                                         (uint64_t)offset, buffer, count);
 }
 
 int posix_kernel_file_size(posix_kernel *kernel, int fd, uint64_t *size_out) {
@@ -2690,16 +3392,54 @@ int posix_kernel_fsync(posix_kernel *kernel, int fd) {
 
 int posix_kernel_ftruncate(posix_kernel *kernel, int fd, uint64_t size) {
     posix_ofd *ofd;
-    if (!kernel || !fd_valid(fd) || size > SIZE_MAX)
+    if (!kernel || !fd_valid(fd) || size > INT64_MAX)
         return -POSIX_EINVAL;
     ofd = kernel->fds[fd].ofd;
     if (!ofd) return -POSIX_EBADF;
     if (ofd->kind != POSIX_OFD_REGULAR || !ofd->regular.writable)
         return -POSIX_EBADF;
+    uint64_t old_size = ofd->regular.file->data_capacity;
+    uint64_t limit = kernel->fsize_cur > old_size ? kernel->fsize_cur : old_size;
+    if (size > limit) {
+        (void)posix_kernel_signal_raise(kernel, POSIX_SIGXFSZ);
+        return -POSIX_EFBIG;
+    }
+    if (size > WASTE_FILE_MAX_BYTES) return -POSIX_EFBIG;
     if ((size_t)size == ofd->regular.file->data_capacity) return 0;
     if (!file_object_resize(ofd->regular.file, (size_t)size)) return -POSIX_ENOMEM;
     ofd->regular.file->metadata.size = (int64_t)size;
     metadata_set_now(kernel, &ofd->regular.file->metadata);
+    return 0;
+}
+
+int posix_kernel_fallocate(posix_kernel *kernel, int fd, int64_t offset, int64_t length) {
+    if (!kernel || offset < 0 || length <= 0) return -POSIX_EINVAL;
+    if (!fd_valid(fd) || !kernel->fds[fd].ofd) return -POSIX_EBADF;
+    posix_ofd *ofd = kernel->fds[fd].ofd;
+    if (ofd->kind != POSIX_OFD_REGULAR) return -POSIX_ESPIPE;
+    if (!ofd->regular.writable) return -POSIX_EBADF;
+    if (offset > INT64_MAX - length) return -POSIX_EFBIG;
+    uint64_t end = (uint64_t)offset + (uint64_t)length;
+    uint64_t old_size = ofd->regular.file->data_capacity;
+    uint64_t limit = kernel->fsize_cur > old_size ? kernel->fsize_cur : old_size;
+    if (end > limit) {
+        (void)posix_kernel_signal_raise(kernel, POSIX_SIGXFSZ);
+        return -POSIX_EFBIG;
+    }
+    if (end > WASTE_FILE_MAX_BYTES) return -POSIX_EFBIG;
+    if (end <= ofd->regular.file->data_capacity) return 0;
+    if (!file_object_resize(ofd->regular.file, (size_t)end)) return -POSIX_ENOSPC;
+    ofd->regular.file->metadata.size = (int64_t)end;
+    metadata_set_now(kernel, &ofd->regular.file->metadata);
+    return 0;
+}
+
+int posix_kernel_fadvise(posix_kernel *kernel, int fd, int64_t offset, int64_t length, int advice) {
+    if (!kernel || offset < 0 || length < 0 || advice < 0 || advice > 5) return -POSIX_EINVAL;
+    if (!fd_valid(fd) || !kernel->fds[fd].ofd) return -POSIX_EBADF;
+    if (kernel->fds[fd].ofd->kind != POSIX_OFD_REGULAR) return -POSIX_ESPIPE;
+    /* The mount is entirely resident and has no read-ahead or eviction policy.
+     * POSIX advice may be ignored; validation still uses the real descriptor. */
     return 0;
 }
 
@@ -2725,15 +3465,25 @@ int posix_kernel_file_write_object(posix_kernel *kernel,
     uint64_t end;
     if (!kernel || !object || (!buf && count != 0) || count > INT_MAX)
         return -POSIX_EINVAL;
+    if (!count) return 0;
     if (offset > UINT64_MAX - count) return -POSIX_EINVAL;
     end = offset + count;
-    if (end > SIZE_MAX) return -POSIX_EINVAL;
+    uint64_t old_size = object->data_capacity;
+    uint64_t limit = kernel->fsize_cur > old_size ? kernel->fsize_cur : old_size;
+    if (end > limit) {
+        (void)posix_kernel_signal_raise(kernel, POSIX_SIGXFSZ);
+        if (offset >= limit) return -POSIX_EFBIG;
+        count = (size_t)(limit - offset);
+        end = offset + count;
+    }
+    if (end > WASTE_FILE_MAX_BYTES) return -POSIX_EFBIG;
     if (end > object->data_capacity) {
         if (!file_object_resize(object, (size_t)end)) return -POSIX_ENOMEM;
     }
     object->metadata.size = (int64_t)object->data_capacity;
     if (count) {
         memcpy(object->data + (size_t)offset, buf, count);
+        file_copy_views(object, offset, count, 0);
         metadata_set_now(kernel, &object->metadata);
     }
     return (int)count;
@@ -2803,18 +3553,15 @@ int posix_kernel_write(posix_kernel *kernel, int fd,
         return -POSIX_EISDIR;
     case POSIX_OFD_REGULAR: {
         if (!ofd->regular.writable) return -POSIX_EBADF;
-        size_t offset = (ofd->status->flags & POSIX_O_APPEND) ? ofd->regular.file->data_capacity :
+        uint64_t offset = (ofd->status->flags & POSIX_O_APPEND) ? ofd->regular.file->data_capacity :
             ofd->regular.offset;
-        size_t needed = offset + (size_t)count;
-        if (needed < offset) return -POSIX_ENOSPC;
-        if (needed > ofd->regular.file->data_capacity) {
-            if (!file_object_resize(ofd->regular.file, needed)) return -POSIX_ENOMEM;
-        }
-        memcpy(ofd->regular.file->data + offset, buf, (size_t)count);
-        ofd->regular.offset = offset + (size_t)count;
-        ofd->regular.file->metadata.size = (int64_t)ofd->regular.file->data_capacity;
-        metadata_set_now(kernel, &ofd->regular.file->metadata);
-        return count;
+        if (offset > INT64_MAX - (uint64_t)count ||
+            (uint64_t)count > WASTE_FILE_MAX_BYTES || offset > WASTE_FILE_MAX_BYTES - (uint64_t)count)
+            return -POSIX_EFBIG;
+        int written = posix_kernel_file_write_object(kernel, ofd->regular.file,
+                                                       offset, buf, (size_t)count);
+        if (written > 0) ofd->regular.offset = offset + (uint64_t)written;
+        return written;
     }
     }
     return -POSIX_EINVAL;
@@ -2833,15 +3580,27 @@ static int kernel_select_core(posix_kernel *kernel, int nfds,
         posix_kernel_cancel_wait(kernel);
         return -POSIX_EINVAL;
     }
-    int had_wait = kernel->wait.active;
+    int had_wait = posix_kernel_thread(kernel)->wait.active;
+
+    if (had_wait && wait_fd_identity_changed(kernel,
+                                             &posix_kernel_thread(kernel)->wait)) {
+        posix_kernel_cancel_wait(kernel);
+        if (readfds) posix_fd_zero(readfds);
+        if (writefds) posix_fd_zero(writefds);
+        if (exceptfds) posix_fd_zero(exceptfds);
+        return -POSIX_EBADF;
+    }
 
     /* pselect installs its mask before the readiness/pending-signal check. */
     if (!had_wait && temporary_mask) {
-        kernel->wait.saved_mask = kernel->signal_mask;
-        kernel->wait.temporary_mask = *temporary_mask;
-        kernel->wait.has_signal_mask = 1;
-        kernel->signal_mask = *temporary_mask;
+        posix_kernel_thread(kernel)->wait.saved_mask = posix_kernel_thread(kernel)->signal_mask;
+        posix_kernel_thread(kernel)->wait.temporary_mask = *temporary_mask;
+        normalize_signal_mask(&posix_kernel_thread(kernel)->wait.temporary_mask);
+        posix_kernel_thread(kernel)->wait.has_signal_mask = 1;
+        posix_kernel_thread(kernel)->signal_mask = posix_kernel_thread(kernel)->wait.temporary_mask;
     }
+
+    discard_ready_default_notifications(kernel);
 
     /* Fds beyond the kernel table cannot be open. */
     int scan_max = nfds < POSIX_KERNEL_FD_MAX ? nfds : POSIX_KERNEL_FD_MAX;
@@ -2854,13 +3613,12 @@ static int kernel_select_core(posix_kernel *kernel, int nfds,
         }
     }
 
-    if (kernel->wait.active) {
+    if (posix_kernel_thread(kernel)->wait.active) {
         int wait_status = posix_kernel_wait_poll(kernel);
         if (wait_status == POSIX_WAIT_SIGNAL) {
             int signal = first_unmasked_pending(kernel);
             if (signal) {
-                signal_bit_clear(&kernel->pending_signals, signal);
-                kernel->delivered_signal = signal;
+                claim_interrupted_signal(kernel, signal);
             }
             posix_kernel_cancel_wait(kernel);
             if (readfds) posix_fd_zero(readfds);
@@ -2881,9 +3639,7 @@ static int kernel_select_core(posix_kernel *kernel, int nfds,
 
     if (first_unmasked_pending(kernel)) {
         int signal = first_unmasked_pending(kernel);
-        signal_bit_clear(&kernel->pending_signals, signal);
-        kernel->delivered_signal = signal;
-        posix_kernel_cancel_wait(kernel);
+        claim_interrupted_signal(kernel, signal);
         if (readfds) posix_fd_zero(readfds);
         if (writefds) posix_fd_zero(writefds);
         if (exceptfds) posix_fd_zero(exceptfds);
@@ -2941,30 +3697,36 @@ static int kernel_select_core(posix_kernel *kernel, int nfds,
 
     /* Preserve only copied interests and a deadline.  The executor turns this
        result into EXEC_YIELD; a later invocation polls the same record. */
-    if (kernel->wait.active) {
-        has_deadline = kernel->wait.has_deadline;
-        deadline_ns = kernel->wait.deadline_ns;
+    if (posix_kernel_thread(kernel)->wait.active) {
+        has_deadline = posix_kernel_thread(kernel)->wait.has_deadline;
+        deadline_ns = posix_kernel_thread(kernel)->wait.deadline_ns;
     }
-    kernel->wait.active = 1;
+    posix_kernel_thread(kernel)->wait.active = 1;
     if (!had_wait) {
-        kernel->wait.generation++;
-        if (kernel->wait.generation == 0) kernel->wait.generation = 1;
+        posix_kernel_thread(kernel)->wait.generation++;
+        if (posix_kernel_thread(kernel)->wait.generation == 0) posix_kernel_thread(kernel)->wait.generation = 1;
+        posix_kernel_thread(kernel)->wait.nfds = nfds;
+        posix_kernel_thread(kernel)->wait.read_minimum = 0;
+        if (readfds) posix_kernel_thread(kernel)->wait.readfds = *readfds;
+        else posix_fd_zero(&posix_kernel_thread(kernel)->wait.readfds);
+        if (writefds) posix_kernel_thread(kernel)->wait.writefds = *writefds;
+        else posix_fd_zero(&posix_kernel_thread(kernel)->wait.writefds);
+        if (exceptfds) posix_kernel_thread(kernel)->wait.exceptfds = *exceptfds;
+        else posix_fd_zero(&posix_kernel_thread(kernel)->wait.exceptfds);
+        int snapshot = wait_snapshot_ofds(kernel, &posix_kernel_thread(kernel)->wait);
+        if (snapshot) {
+            posix_kernel_cancel_wait(kernel);
+            return snapshot;
+        }
     }
-    kernel->wait.nfds = nfds;
-    kernel->wait.read_minimum = 0;
-    if (readfds) kernel->wait.readfds = *readfds;
-    else posix_fd_zero(&kernel->wait.readfds);
-    if (writefds) kernel->wait.writefds = *writefds;
-    else posix_fd_zero(&kernel->wait.writefds);
-    if (exceptfds) kernel->wait.exceptfds = *exceptfds;
-    else posix_fd_zero(&kernel->wait.exceptfds);
-    kernel->wait.has_deadline = has_deadline;
-    kernel->wait.deadline_ns = deadline_ns;
-    if (!kernel->wait.has_signal_mask && temporary_mask) {
-        kernel->wait.saved_mask = kernel->signal_mask;
-        kernel->wait.temporary_mask = *temporary_mask;
-        kernel->wait.has_signal_mask = 1;
-        kernel->signal_mask = *temporary_mask;
+    posix_kernel_thread(kernel)->wait.has_deadline = has_deadline;
+    posix_kernel_thread(kernel)->wait.deadline_ns = deadline_ns;
+    if (!posix_kernel_thread(kernel)->wait.has_signal_mask && temporary_mask) {
+        posix_kernel_thread(kernel)->wait.saved_mask = posix_kernel_thread(kernel)->signal_mask;
+        posix_kernel_thread(kernel)->wait.temporary_mask = *temporary_mask;
+        normalize_signal_mask(&posix_kernel_thread(kernel)->wait.temporary_mask);
+        posix_kernel_thread(kernel)->wait.has_signal_mask = 1;
+        posix_kernel_thread(kernel)->signal_mask = posix_kernel_thread(kernel)->wait.temporary_mask;
     }
     return -POSIX_EAGAIN;
 }
@@ -3031,4 +3793,659 @@ int posix_kernel_pselect(posix_kernel *kernel, int nfds,
     }
     return kernel_select_core(kernel, nfds, readfds, writefds, exceptfds,
                               is_zero, has_deadline, deadline, sigmask);
+}
+
+/* System V queues belong to a bounded sandbox IPC namespace shared by fork
+ * and exec. Queue IDs never recycle; a removed queue remains alive only for
+ * existing waiters, which must observe EIDRM rather than a replacement. */
+static posix_message_namespace *message_namespace_create(void) {
+    posix_message_namespace *space = calloc(1, sizeof(*space));
+    if (space) { space->refs = 1; space->next_id = 1; }
+    return space;
+}
+static void message_queue_release(posix_message_queue *queue) {
+    if (!queue || --queue->refs) return;
+    while (queue->head) {
+        posix_message *next = queue->head->next;
+        free(queue->head); queue->head = next;
+    }
+    free(queue);
+}
+static void message_namespace_release(posix_message_namespace *space) {
+    if (!space || --space->refs) return;
+    for (unsigned i = 0; i < WASTE_MESSAGE_QUEUE_MAX; i++)
+        message_queue_release(space->queues[i]);
+    for (unsigned i = 0; i < WASTE_MQ_MAX; i++)
+        mqueue_queue_release(space->named[i]);
+    free(space);
+}
+static posix_message_queue *message_find(const posix_kernel *kernel, int id) {
+    if (!kernel || !kernel->messages || id <= 0) return NULL;
+    for (unsigned i = 0; i < WASTE_MESSAGE_QUEUE_MAX; i++) {
+        posix_message_queue *queue = kernel->messages->queues[i];
+        if (queue && queue->id == id) return queue;
+    }
+    return NULL;
+}
+static int message_access(const posix_kernel *kernel, const posix_message_queue *queue, unsigned wanted) {
+    if (!kernel->uid) return 1;
+    unsigned mode = queue->info.mode;
+    mode >>= kernel->uid == queue->info.uid ? 6 : kernel_group_member(kernel, queue->info.gid) ? 3 : 0;
+    return (mode & wanted) == wanted;
+}
+static int message_owner(const posix_kernel *kernel, const posix_message_queue *queue) {
+    return !kernel->uid || kernel->uid == queue->info.uid || kernel->uid == queue->info.cuid;
+}
+int posix_kernel_msgget(posix_kernel *kernel, int32_t key, int flags) {
+    if (!kernel || !kernel->messages || (flags & ~(0777 | WASTE_IPC_CREAT | WASTE_IPC_EXCL)))
+        return -POSIX_EINVAL;
+    posix_message_namespace *space = kernel->messages;
+    unsigned slot = WASTE_MESSAGE_QUEUE_MAX;
+    for (unsigned i = 0; i < WASTE_MESSAGE_QUEUE_MAX; i++) {
+        posix_message_queue *queue = space->queues[i];
+        if (!queue) { if (slot == WASTE_MESSAGE_QUEUE_MAX) slot = i; continue; }
+        if (!key || queue->info.key != key) continue;
+        if ((flags & (WASTE_IPC_CREAT | WASTE_IPC_EXCL)) == (WASTE_IPC_CREAT | WASTE_IPC_EXCL))
+            return -POSIX_EEXIST;
+        unsigned wanted = ((unsigned)flags | (unsigned)flags >> 3 | (unsigned)flags >> 6) & 7;
+        return message_access(kernel, queue, wanted) ? queue->id : -POSIX_EACCES;
+    }
+    if (key && !(flags & WASTE_IPC_CREAT)) return -POSIX_ENOENT;
+    if (slot == WASTE_MESSAGE_QUEUE_MAX || space->next_id > INT_MAX) return -POSIX_ENOSPC;
+    posix_message_queue *queue = calloc(1, sizeof(*queue));
+    if (!queue) return -POSIX_ENOMEM;
+    queue->refs = 1;
+    queue->id = (int)space->next_id++;
+    queue->info = (posix_message_info){.key = key, .uid = kernel->uid, .gid = kernel->gid,
+        .cuid = kernel->uid, .cgid = kernel->gid, .mode = flags & 0777,
+        .capacity = WASTE_MESSAGE_QUEUE_BYTES,
+        .changed_at = posix_kernel_realtime_now(kernel) / UINT64_C(1000000000)};
+    space->queues[slot] = queue;
+    return queue->id;
+}
+int posix_kernel_msgctl(posix_kernel *kernel, int id, int command, posix_message_info *info) {
+    posix_message_queue *queue = message_find(kernel, id);
+    if (!queue) return -POSIX_EINVAL;
+    if (command == WASTE_IPC_STAT) {
+        if (!info) return -POSIX_EFAULT;
+        if (!message_access(kernel, queue, 4)) return -POSIX_EACCES;
+        *info = queue->info; return 0;
+    }
+    if (command != WASTE_IPC_SET && command != WASTE_IPC_RMID) return -POSIX_EINVAL;
+    if (!message_owner(kernel, queue)) return -POSIX_EPERM;
+    if (command == WASTE_IPC_SET) {
+        if (!info) return -POSIX_EFAULT;
+        if (info->uid == UINT32_MAX || info->gid == UINT32_MAX ||
+            info->capacity > WASTE_MESSAGE_QUEUE_BYTES_MAX) return -POSIX_EINVAL;
+        if (kernel->uid && info->capacity > WASTE_MESSAGE_QUEUE_BYTES) return -POSIX_EPERM;
+        queue->info.uid = info->uid; queue->info.gid = info->gid;
+        queue->info.mode = info->mode & 0777;
+        queue->info.capacity = info->capacity;
+        queue->info.changed_at = posix_kernel_realtime_now(kernel) / UINT64_C(1000000000);
+        return 0;
+    }
+    for (unsigned i = 0; i < WASTE_MESSAGE_QUEUE_MAX; i++) {
+        if (kernel->messages->queues[i] != queue) continue;
+        kernel->messages->queues[i] = NULL;
+        queue->removed = 1;
+        message_queue_release(queue);
+        return 0;
+    }
+    return -POSIX_EINVAL;
+}
+static posix_message *message_select(const posix_message_queue *queue, int32_t selector) {
+    posix_message *selected = NULL;
+    uint32_t limit = selector < 0 ? (uint32_t)(-(int64_t)selector) : 0;
+    for (posix_message *message = queue->head; message; message = message->next) {
+        if (!selector || (selector > 0 && message->type == selector)) return message;
+        if (selector < 0 && (uint32_t)message->type <= limit &&
+            (!selected || message->type < selected->type)) selected = message;
+    }
+    return selected;
+}
+static int message_room(const posix_message_queue *queue, uint32_t length) {
+    return queue->info.count < WASTE_MESSAGE_COUNT_MAX &&
+        queue->info.count < queue->info.capacity &&
+        queue->info.bytes <= queue->info.capacity && length <= queue->info.capacity - queue->info.bytes;
+}
+static int message_wait_ready(posix_kernel *kernel, const posix_wait_record *wait) {
+    const posix_message_queue *queue = wait->message_queue;
+    if (queue->removed || !message_access(kernel, queue, wait->message_operation == WASTE_MESSAGE_SEND ? 2 : 4)) return 1;
+    return wait->message_operation == WASTE_MESSAGE_SEND ?
+        message_room(queue, wait->message_pending->length) : message_select(queue, wait->message_selector) != NULL;
+}
+static posix_message_queue *message_for_call(posix_kernel *kernel, int id, int operation, int *error) {
+    if (!kernel) { *error = -POSIX_EINVAL; return NULL; }
+    posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+    posix_message_queue *queue = wait->active ? wait->message_queue : message_find(kernel, id);
+    if (wait->active && (!queue || queue->id != id || wait->message_operation != operation)) {
+        *error = -POSIX_EBUSY; return NULL;
+    }
+    if (queue && queue->removed) {
+        posix_kernel_cancel_wait(kernel); *error = -POSIX_EIDRM; return NULL;
+    }
+    if (!queue) { *error = -POSIX_EINVAL; return NULL; }
+    if (!message_access(kernel, queue, operation == WASTE_MESSAGE_SEND ? 2 : 4)) {
+        posix_kernel_cancel_wait(kernel); *error = -POSIX_EACCES; return NULL;
+    }
+    return queue;
+}
+static int message_wait(posix_kernel *kernel, posix_message_queue *queue, int operation,
+        int32_t selector, posix_message *pending) {
+    posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+    if (wait->active) return -POSIX_EAGAIN;
+    if (queue->refs == UINT32_MAX) return -POSIX_EOVERFLOW;
+    queue->refs++;
+    wait->message_queue = queue; wait->message_pending = pending;
+    wait->message_operation = operation; wait->message_selector = selector;
+    posix_fd_zero(&wait->readfds); posix_fd_zero(&wait->writefds); posix_fd_zero(&wait->exceptfds);
+    wait->nfds = 0; wait->has_deadline = wait->has_signal_mask = 0;
+    wait->generation++; if (!wait->generation) wait->generation = 1;
+    wait->active = 1;
+    return -POSIX_EAGAIN;
+}
+int posix_kernel_msgsnd(posix_kernel *kernel, int id, const uint8_t *data, uint32_t length,
+                       int32_t type, int flags) {
+    if ((flags & ~WASTE_IPC_NOWAIT) || length > WASTE_MESSAGE_MAX_BYTES || type <= 0) return -POSIX_EINVAL;
+    int error = 0;
+    posix_message_queue *queue = message_for_call(kernel, id, WASTE_MESSAGE_SEND, &error);
+    if (!queue) return error;
+    posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+    posix_message *pending = wait->message_pending;
+    if (pending) { length = pending->length; type = pending->type; }
+    else if (length && !data) return -POSIX_EFAULT;
+    if (!message_room(queue, length)) {
+        if (flags & WASTE_IPC_NOWAIT) { posix_kernel_cancel_wait(kernel); return -POSIX_EAGAIN; }
+        if (posix_kernel_signal_interrupt(kernel)) return -POSIX_EINTR;
+    }
+    if (!pending) {
+        pending = malloc(sizeof(*pending) + length);
+        if (!pending) return -POSIX_ENOMEM;
+        pending->next = NULL; pending->length = length; pending->type = type;
+        if (length) memcpy(pending->data, data, length);
+    }
+    if (!message_room(queue, length)) {
+        error = message_wait(kernel, queue, WASTE_MESSAGE_SEND, 0, pending);
+        if (!wait->active) free(pending);
+        return error;
+    }
+    wait->message_pending = NULL;
+    posix_kernel_cancel_wait(kernel);
+    if (queue->tail) queue->tail->next = pending;
+    else queue->head = pending;
+    queue->tail = pending;
+    queue->info.count++; queue->info.bytes += length;
+    queue->info.lspid = kernel->lock_owner->pid;
+    queue->info.sent_at = posix_kernel_realtime_now(kernel) / UINT64_C(1000000000);
+    return 0;
+}
+int posix_kernel_msgrcv_peek(posix_kernel *kernel, int id, uint32_t capacity, int32_t selector, int flags) {
+    if (flags & ~(WASTE_IPC_NOWAIT | WASTE_MSG_NOERROR)) return -POSIX_EINVAL;
+    int error = 0;
+    posix_message_queue *queue = message_for_call(kernel, id, WASTE_MESSAGE_RECEIVE, &error);
+    if (!queue) return error;
+    posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+    if (wait->active) selector = wait->message_selector;
+    posix_message *message = message_select(queue, selector);
+    if (message) {
+        if (message->length > capacity && !(flags & WASTE_MSG_NOERROR)) {
+            posix_kernel_cancel_wait(kernel); return -POSIX_E2BIG;
+        }
+        return (int)(message->length < capacity ? message->length : capacity);
+    }
+    if (flags & WASTE_IPC_NOWAIT) { posix_kernel_cancel_wait(kernel); return -POSIX_ENOMSG; }
+    if (posix_kernel_signal_interrupt(kernel)) return -POSIX_EINTR;
+    return message_wait(kernel, queue, WASTE_MESSAGE_RECEIVE, selector, NULL);
+}
+int posix_kernel_msgrcv(posix_kernel *kernel, int id, uint8_t *data, uint32_t capacity,
+                       int32_t selector, int flags, int32_t *type) {
+    int length = posix_kernel_msgrcv_peek(kernel, id, capacity, selector, flags);
+    if (length < 0) return length;
+    if (!type || (length && !data)) return -POSIX_EFAULT;
+    posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+    posix_message_queue *queue = wait->active ? wait->message_queue : message_find(kernel, id);
+    if (wait->active) selector = wait->message_selector;
+    posix_message *message = message_select(queue, selector), *previous = NULL;
+    for (posix_message *scan = queue->head; scan != message; scan = scan->next) previous = scan;
+    *type = message->type;
+    if (length) memcpy(data, message->data, (size_t)length);
+    if (previous) previous->next = message->next; else queue->head = message->next;
+    if (queue->tail == message) queue->tail = previous;
+    queue->info.count--; queue->info.bytes -= message->length;
+    queue->info.lrpid = kernel->lock_owner->pid;
+    queue->info.received_at = posix_kernel_realtime_now(kernel) / UINT64_C(1000000000);
+    free(message);
+    posix_kernel_cancel_wait(kernel);
+    return length;
+}
+
+/* POSIX named queues share the sandbox namespace but have distinct semantics:
+ * open descriptions, unlink lifetime, priority FIFO and absolute timed waits. */
+/* AIO retains the actual description, with an endpoint interest for pipes.
+ * Result records stay alive until aio_return and every enrolled wait retire. */
+static void aio_drop_transfer(posix_aio_request *request) {
+    if (request->ofd) {
+        pipe_count_dec(request->ofd);
+        ofd_release(request->ofd);
+        request->ofd = NULL;
+    }
+    free(request->bytes); request->bytes = NULL;
+}
+static void aio_release(posix_aio_request *request) {
+    if (!request || --request->refs) return;
+    aio_drop_transfer(request);
+    free(request);
+}
+void posix_kernel_aio_complete(posix_aio_request *request, int result) {
+    if (!request || request->completed) return;
+    aio_drop_transfer(request);
+    request->result = result;
+    request->completed = 1;
+}
+void posix_kernel_aio_clear(posix_kernel *kernel) {
+    if (!kernel) return;
+    for (unsigned i = 0; i < WASTE_AIO_MAX; i++) {
+        posix_aio_request *request = kernel->aio_requests[i];
+        kernel->aio_requests[i] = NULL;
+        if (!request) continue;
+        posix_kernel_aio_complete(request, -POSIX_ECANCELED);
+        aio_release(request);
+    }
+}
+static posix_aio_request *aio_find(posix_kernel *kernel, uint32_t key) {
+    if (kernel && key) for (unsigned i = 0; i < WASTE_AIO_MAX; i++)
+        if (kernel->aio_requests[i] && kernel->aio_requests[i]->key == key) return kernel->aio_requests[i];
+    return NULL;
+}
+int posix_kernel_aio_submit(posix_kernel *kernel, uint32_t key, int operation, int fd,
+        uint32_t buffer, uint32_t count, int64_t offset, const uint8_t *write_bytes) {
+    if (!kernel || !key || (operation != WASTE_AIO_READ && operation != WASTE_AIO_WRITE && operation != WASTE_AIO_FSYNC) ||
+        (operation != WASTE_AIO_FSYNC && count > WASTE_AIO_MAX_BYTES)) return -POSIX_EINVAL;
+    if (aio_find(kernel, key)) return -POSIX_EBUSY;
+    if (!fd_valid(fd) || !kernel->fds[fd].ofd) return -POSIX_EBADF;
+    posix_ofd *ofd = kernel->fds[fd].ofd;
+    if (ofd->kind == POSIX_OFD_REGULAR && operation != WASTE_AIO_FSYNC && offset < 0) return -POSIX_EINVAL;
+    int read = operation == WASTE_AIO_READ;
+    if ((ofd->kind == POSIX_OFD_REGULAR && !(read ? ofd->regular.readable : ofd->regular.writable)) ||
+        (ofd->kind == POSIX_OFD_NULL && !(read ? ofd->null_device.readable : ofd->null_device.writable)) ||
+        (ofd->kind == POSIX_OFD_PIPE_READ && !read) || (ofd->kind == POSIX_OFD_PIPE_WRITE && read)) return -POSIX_EBADF;
+    if (operation == WASTE_AIO_FSYNC && ofd->kind != POSIX_OFD_REGULAR) return -POSIX_EINVAL;
+    if (ofd->kind != POSIX_OFD_REGULAR && ofd->kind != POSIX_OFD_PIPE_READ &&
+        ofd->kind != POSIX_OFD_PIPE_WRITE && ofd->kind != POSIX_OFD_NULL) return -POSIX_EOPNOTSUPP;
+    unsigned slot;
+    for (slot = 0; slot < WASTE_AIO_MAX && kernel->aio_requests[slot]; slot++) {}
+    if (slot == WASTE_AIO_MAX || kernel->aio_sequence == UINT64_MAX || ofd->ref_count == INT_MAX ||
+        (ofd->kind == POSIX_OFD_PIPE_READ && ofd->pipe->readers == INT_MAX) ||
+        (ofd->kind == POSIX_OFD_PIPE_WRITE && ofd->pipe->writers == INT_MAX)) return -POSIX_EAGAIN;
+    if (count && operation == WASTE_AIO_WRITE && !write_bytes) return -POSIX_EFAULT;
+    posix_aio_request *request = calloc(1, sizeof(*request));
+    if (!request) return -POSIX_EAGAIN;
+    if (count && operation != WASTE_AIO_FSYNC) {
+        request->bytes = malloc(count);
+        if (!request->bytes) { free(request); return -POSIX_EAGAIN; }
+        if (operation == WASTE_AIO_WRITE) memcpy(request->bytes, write_bytes, count);
+    }
+    request->refs = 1; request->key = key; request->operation = operation;
+    request->fd = fd; request->buffer = buffer; request->count = count; request->offset = offset;
+    request->sequence = ++kernel->aio_sequence; request->ofd = ofd;
+    ofd_retain(ofd);
+    if (ofd->kind == POSIX_OFD_PIPE_READ) ofd->pipe->readers++;
+    if (ofd->kind == POSIX_OFD_PIPE_WRITE) ofd->pipe->writers++;
+    kernel->aio_requests[slot] = request;
+    return 0;
+}
+int posix_kernel_aio_error(posix_kernel *kernel, uint32_t key) {
+    posix_aio_request *request = aio_find(kernel, key);
+    return !request ? -POSIX_EINVAL : !request->completed ? POSIX_EINPROGRESS : request->result < 0 ? -request->result : 0;
+}
+int posix_kernel_aio_return(posix_kernel *kernel, uint32_t key) {
+    posix_aio_request *request = aio_find(kernel, key);
+    if (!request || !request->completed) return -POSIX_EINVAL;
+    int result = request->result;
+    for (unsigned i = 0; i < WASTE_AIO_MAX; i++) if (kernel->aio_requests[i] == request) {
+        kernel->aio_requests[i] = NULL; break;
+    }
+    aio_release(request);
+    return result;
+}
+int posix_kernel_aio_cancel(posix_kernel *kernel, int fd, uint32_t key) {
+    if (!kernel || !fd_valid(fd) || !kernel->fds[fd].ofd) return -POSIX_EBADF;
+    posix_aio_request *selected = key ? aio_find(kernel, key) : NULL;
+    if (key && (!selected || selected->fd != fd ||
+        (!selected->completed && selected->ofd != kernel->fds[fd].ofd))) return -POSIX_EINVAL;
+    int canceled = 0;
+    for (unsigned i = 0; i < WASTE_AIO_MAX; i++) {
+        posix_aio_request *request = kernel->aio_requests[i];
+        if (!request || (key && request != selected) || request->completed || request->ofd != kernel->fds[fd].ofd) continue;
+        posix_kernel_aio_complete(request, -POSIX_ECANCELED); canceled = 1;
+    }
+    return canceled ? WASTE_AIO_CANCELED : WASTE_AIO_ALLDONE;
+}
+posix_aio_request *posix_kernel_aio_next(posix_kernel *kernel, uint64_t *cursor) {
+    posix_aio_request *selected = NULL;
+    if (!kernel || !cursor) return NULL;
+    for (unsigned i = 0; i < WASTE_AIO_MAX; i++) {
+        posix_aio_request *request = kernel->aio_requests[i];
+        if (request && !request->completed && request->sequence > *cursor &&
+            (!selected || request->sequence < selected->sequence)) selected = request;
+    }
+    if (selected) *cursor = selected->sequence;
+    return selected;
+}
+int posix_kernel_aio_ready(const posix_kernel *kernel, const posix_aio_request *request) {
+    if (!kernel || !request || request->completed || !request->ofd) return -POSIX_EINVAL;
+    posix_ofd *ofd = request->ofd;
+    if (request->operation == WASTE_AIO_FSYNC) {
+        for (unsigned i = 0; i < WASTE_AIO_MAX; i++) {
+            const posix_aio_request *prior = kernel->aio_requests[i];
+            if (prior && !prior->completed && prior->sequence < request->sequence && prior->operation == WASTE_AIO_WRITE &&
+                prior->ofd->kind == POSIX_OFD_REGULAR && prior->ofd->regular.file == ofd->regular.file) return -POSIX_EINPROGRESS;
+        }
+        return 0;
+    }
+    if (!request->count) return 0;
+    if (ofd->kind == POSIX_OFD_PIPE_READ && !ofd->pipe->length && ofd->pipe->writers)
+        return (ofd->status->flags & POSIX_O_NONBLOCK) ? -POSIX_EAGAIN : -POSIX_EINPROGRESS;
+    if (ofd->kind == POSIX_OFD_PIPE_WRITE) {
+        if (!ofd->pipe->readers) return -POSIX_EPIPE;
+        uint32_t space = (uint32_t)(ofd->pipe->capacity - ofd->pipe->length);
+        if (!space || ((ofd->status->flags & POSIX_O_NONBLOCK) && request->count <= (uint32_t)ofd->pipe->capacity && request->count > space))
+            return (ofd->status->flags & POSIX_O_NONBLOCK) ? -POSIX_EAGAIN : -POSIX_EINPROGRESS;
+    }
+    if (request->operation == WASTE_AIO_READ) {
+        uint64_t available = ofd->kind == POSIX_OFD_REGULAR ?
+            ((uint64_t)request->offset < ofd->regular.file->data_capacity ? ofd->regular.file->data_capacity - (uint64_t)request->offset : 0) :
+            ofd->kind == POSIX_OFD_PIPE_READ ? (uint32_t)ofd->pipe->length : 0;
+        return (int)(available < request->count ? available : request->count);
+    }
+    return 0;
+}
+int posix_kernel_aio_transfer(posix_kernel *kernel, posix_aio_request *request) {
+    int ready = posix_kernel_aio_ready(kernel, request);
+    if (ready < 0 || request->operation == WASTE_AIO_FSYNC || !request->count) return ready;
+    posix_ofd *ofd = request->ofd;
+    if (request->operation == WASTE_AIO_READ) {
+        if (ofd->kind == POSIX_OFD_REGULAR) {
+            file_copy_views(ofd->regular.file, (uint64_t)request->offset, (size_t)ready, 1);
+            if (ready) memcpy(request->bytes, ofd->regular.file->data + (size_t)request->offset, (size_t)ready);
+        } else if (ofd->kind == POSIX_OFD_PIPE_READ) {
+            if (ready) memcpy(request->bytes, ofd->pipe->buffer, (size_t)ready);
+            ofd->pipe->length -= ready;
+            if (ofd->pipe->length) memmove(ofd->pipe->buffer, ofd->pipe->buffer + ready, (size_t)ofd->pipe->length);
+        }
+        return ready;
+    }
+    if (ofd->kind == POSIX_OFD_NULL) return (int)request->count;
+    if (ofd->kind == POSIX_OFD_PIPE_WRITE) {
+        uint32_t available = (uint32_t)(ofd->pipe->capacity - ofd->pipe->length);
+        uint32_t count = request->count < available ? request->count : available;
+        memcpy(ofd->pipe->buffer + ofd->pipe->length, request->bytes, count);
+        ofd->pipe->length += (int)count;
+        return (int)count;
+    }
+    uint64_t offset = (ofd->status->flags & POSIX_O_APPEND) ? ofd->regular.file->data_capacity : (uint64_t)request->offset;
+    if (offset > (uint64_t)INT64_MAX - request->count || offset > WASTE_FILE_MAX_BYTES || request->count > WASTE_FILE_MAX_BYTES - offset) return -POSIX_EFBIG;
+    return posix_kernel_file_write_object(kernel, ofd->regular.file, offset, request->bytes, request->count);
+}
+static int aio_wait_ready(const posix_wait_record *wait) {
+    int complete = 0;
+    for (uint32_t i = 0; i < wait->aio_count; i++) complete += wait->aio_requests[i]->completed != 0;
+    return wait->aio_all ? complete == (int)wait->aio_count : complete != 0;
+}
+int posix_kernel_aio_suspend(posix_kernel *kernel, const uint32_t *keys, uint32_t count,
+        const uint64_t *deadline, int all) {
+    if (!kernel || count > WASTE_AIO_MAX || (count && !keys)) return -POSIX_EINVAL;
+    posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+    if (wait->active && !wait->aio_count) return -POSIX_EBUSY;
+    if (!wait->active) {
+        posix_aio_request *selected[WASTE_AIO_MAX];
+        uint32_t used = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            if (!keys[i]) continue;
+            posix_aio_request *request = aio_find(kernel, keys[i]);
+            if (!request) return -POSIX_EINVAL;
+            uint32_t j;
+            for (j = 0; j < used && selected[j] != request; j++) {}
+            if (j != used) continue;
+            if (request->refs == UINT32_MAX) return -POSIX_EAGAIN;
+            selected[used++] = request;
+        }
+        if (!used) return 0;
+        for (uint32_t i = 0; i < used; i++) { wait->aio_requests[i] = selected[i]; selected[i]->refs++; }
+        wait->aio_count = used; wait->aio_all = all != 0;
+        posix_fd_zero(&wait->readfds); posix_fd_zero(&wait->writefds); posix_fd_zero(&wait->exceptfds);
+        wait->nfds = 0; wait->has_signal_mask = 0;
+        wait->has_deadline = deadline != NULL; wait->deadline_ns = deadline ? *deadline : 0;
+        wait->generation++; if (!wait->generation) wait->generation = 1;
+        wait->active = 1;
+    }
+    if (aio_wait_ready(wait)) {
+        int result = 0;
+        if (wait->aio_all) for (uint32_t i = 0; i < wait->aio_count; i++)
+            if (wait->aio_requests[i]->result < 0) result = -POSIX_EIO;
+        posix_kernel_cancel_wait(kernel); return result;
+    }
+    if (posix_kernel_signal_interrupt(kernel)) return -POSIX_EINTR;
+    if (wait->has_deadline) {
+        if (!kernel->clock_now) { posix_kernel_cancel_wait(kernel); return -POSIX_ENOSYS; }
+        if (kernel->clock_now(kernel->clock_data) >= wait->deadline_ns) {
+            posix_kernel_cancel_wait(kernel); return -POSIX_EAGAIN;
+        }
+    }
+    return -POSIX_EINPROGRESS;
+}
+
+static void mqueue_queue_release(posix_mqueue *queue) {
+    if (!queue || --queue->refs) return;
+    while (queue->head) {
+        posix_message *next = queue->head->next;
+        free(queue->head); queue->head = next;
+    }
+    free(queue);
+}
+static void mqueue_description_release(posix_mqueue_description *description) {
+    if (!description || --description->refs) return;
+    mqueue_queue_release(description->queue);
+    free(description);
+}
+static int mqueue_name(const char *name) {
+    if (!name || name[0] != '/' || !name[1]) return -POSIX_EINVAL;
+    size_t length = strlen(name);
+    if (length > WASTE_MQ_NAME_MAX) return -POSIX_ENAMETOOLONG;
+    return strchr(name + 1, '/') ? -POSIX_EACCES : 0;
+}
+int posix_kernel_mq_named(const posix_kernel *kernel, const char *name) {
+    if (!kernel || !kernel->messages || !name) return 0;
+    for (unsigned i = 0; i < WASTE_MQ_MAX; i++) {
+        const posix_mqueue *queue = kernel->messages->named[i];
+        if (queue && queue->name[0] && !strcmp(queue->name, name)) return 1;
+    }
+    return 0;
+}
+int posix_kernel_mq_open(posix_kernel *kernel, const char *name, int flags, uint32_t mode,
+                         const posix_mqueue_attr *attributes) {
+    int error = mqueue_name(name);
+    if (error) return error;
+    if (!kernel || !kernel->messages || (flags & ~(3 | POSIX_O_CREAT | POSIX_O_EXCL |
+        POSIX_O_NONBLOCK | POSIX_O_CLOEXEC)) || (flags & 3) == 3) return -POSIX_EINVAL;
+    unsigned descriptor = WASTE_MQ_MAX, slot = WASTE_MQ_MAX;
+    posix_mqueue *queue = NULL;
+    for (unsigned i = 0; i < WASTE_MQ_MAX; i++) {
+        if (!kernel->mqueue_descriptors[i] && descriptor == WASTE_MQ_MAX) descriptor = i;
+        posix_mqueue *candidate = kernel->messages->named[i];
+        if (candidate && !candidate->name[0] && candidate->refs == 1) {
+            kernel->messages->named[i] = NULL;
+            mqueue_queue_release(candidate); candidate = NULL;
+        }
+        if (!candidate && slot == WASTE_MQ_MAX) slot = i;
+        if (candidate && !strcmp(candidate->name, name)) queue = candidate;
+    }
+    if (descriptor == WASTE_MQ_MAX) return -POSIX_EMFILE;
+    int created = !queue;
+    if (queue) {
+        if ((flags & (POSIX_O_CREAT | POSIX_O_EXCL)) == (POSIX_O_CREAT | POSIX_O_EXCL)) return -POSIX_EEXIST;
+        unsigned wanted = (flags & 3) == POSIX_O_RDWR ? 6 : (flags & POSIX_O_WRONLY) ? 2 : 4;
+        unsigned permissions = queue->mode >> (kernel->uid == queue->uid ? 6 :
+            kernel_group_member(kernel, queue->gid) ? 3 : 0);
+        if (kernel->uid && (permissions & wanted) != wanted) return -POSIX_EACCES;
+        if (queue->refs == UINT32_MAX) return -POSIX_EOVERFLOW;
+    } else {
+        if (!(flags & POSIX_O_CREAT)) return -POSIX_ENOENT;
+        if (slot == WASTE_MQ_MAX) return -POSIX_ENOSPC;
+        if (attributes && (!attributes->maxmsg || attributes->maxmsg > WASTE_MQ_MESSAGE_MAX ||
+            !attributes->msgsize || attributes->msgsize > WASTE_MQ_MSGSIZE_MAX)) return -POSIX_EINVAL;
+        queue = calloc(1, sizeof(*queue));
+        if (!queue) return -POSIX_ENOMEM;
+        queue->refs = 1;
+        queue->uid = kernel->uid; queue->gid = kernel->gid;
+        queue->mode = (mode & 0777u) & ~kernel->creation_mask;
+        queue->maxmsg = attributes ? attributes->maxmsg : 10;
+        queue->msgsize = attributes ? attributes->msgsize : WASTE_MQ_MSGSIZE_MAX;
+        memcpy(queue->name, name, strlen(name) + 1);
+    }
+    posix_mqueue_description *description = calloc(1, sizeof(*description));
+    if (!description) { if (created) mqueue_queue_release(queue); return -POSIX_ENOMEM; }
+    description->refs = 1; description->flags = flags & (3 | POSIX_O_NONBLOCK);
+    description->queue = queue; queue->refs++;
+    if (created) kernel->messages->named[slot] = queue;
+    kernel->mqueue_descriptors[descriptor] = description;
+    return (int)descriptor;
+}
+int posix_kernel_mq_close(posix_kernel *kernel, int descriptor) {
+    if (!kernel || descriptor < 0 || (unsigned)descriptor >= WASTE_MQ_MAX ||
+        !kernel->mqueue_descriptors[descriptor]) return -POSIX_EBADF;
+    posix_mqueue_description *description = kernel->mqueue_descriptors[descriptor];
+    kernel->mqueue_descriptors[descriptor] = NULL;
+    mqueue_description_release(description);
+    return 0;
+}
+int posix_kernel_mq_unlink(posix_kernel *kernel, const char *name) {
+    int error = mqueue_name(name);
+    if (error) return error;
+    if (!kernel || !kernel->messages) return -POSIX_EINVAL;
+    for (unsigned i = 0; i < WASTE_MQ_MAX; i++) {
+        posix_mqueue *queue = kernel->messages->named[i];
+        if (!queue || strcmp(queue->name, name)) continue;
+        if (kernel->uid && kernel->uid != queue->uid) return -POSIX_EACCES;
+        queue->name[0] = 0;
+        if (queue->refs == 1) { kernel->messages->named[i] = NULL; mqueue_queue_release(queue); }
+        return 0;
+    }
+    return -POSIX_ENOENT;
+}
+int posix_kernel_mq_getsetattr(posix_kernel *kernel, int descriptor,
+        const posix_mqueue_attr *attributes, posix_mqueue_attr *old) {
+    if (!kernel || descriptor < 0 || (unsigned)descriptor >= WASTE_MQ_MAX ||
+        !kernel->mqueue_descriptors[descriptor]) return -POSIX_EBADF;
+    posix_mqueue_description *description = kernel->mqueue_descriptors[descriptor];
+    posix_mqueue *queue = description->queue;
+    if (attributes && (attributes->flags & ~POSIX_O_NONBLOCK)) return -POSIX_EINVAL;
+    if (old) *old = (posix_mqueue_attr){description->flags & POSIX_O_NONBLOCK,
+        queue->maxmsg, queue->msgsize, queue->count};
+    if (attributes) description->flags = (description->flags & ~POSIX_O_NONBLOCK) | attributes->flags;
+    return 0;
+}
+static int mqueue_wait_ready(posix_kernel *kernel, const posix_wait_record *wait) {
+    posix_mqueue_description *description = wait->mqueue_description;
+    if (kernel->mqueue_descriptors[wait->mqueue_descriptor] != description ||
+        (description->flags & POSIX_O_NONBLOCK)) return 1;
+    return wait->mqueue_operation == WASTE_MQ_SEND ?
+        description->queue->count < description->queue->maxmsg : description->queue->head != NULL;
+}
+static posix_mqueue_description *mqueue_for_call(posix_kernel *kernel, int descriptor, int operation, int *error) {
+    if (!kernel || descriptor < 0 || (unsigned)descriptor >= WASTE_MQ_MAX) { *error = -POSIX_EBADF; return NULL; }
+    posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+    posix_mqueue_description *description = kernel->mqueue_descriptors[descriptor];
+    if (wait->active && (!wait->mqueue_description || wait->mqueue_operation != operation ||
+        wait->mqueue_descriptor != descriptor)) { *error = -POSIX_EBUSY; return NULL; }
+    if (!description || (wait->active && description != wait->mqueue_description) ||
+        (operation == WASTE_MQ_SEND ? (description->flags & 3) == 0 :
+         (description->flags & 3) == POSIX_O_WRONLY)) {
+        posix_kernel_cancel_wait(kernel); *error = -POSIX_EBADF; return NULL;
+    }
+    return description;
+}
+static int mqueue_block(posix_kernel *kernel, posix_mqueue_description *description,
+        int descriptor, int operation, const uint64_t *deadline, posix_message *pending) {
+    posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+    if (!wait->active) {
+        if (description->refs == UINT32_MAX) return -POSIX_EOVERFLOW;
+        description->refs++;
+        wait->mqueue_description = description; wait->mqueue_pending = pending;
+        wait->mqueue_descriptor = descriptor; wait->mqueue_operation = operation;
+        posix_fd_zero(&wait->readfds); posix_fd_zero(&wait->writefds); posix_fd_zero(&wait->exceptfds);
+        wait->nfds = 0; wait->has_signal_mask = 0;
+        wait->has_deadline = deadline != NULL; wait->deadline_ns = deadline ? *deadline : 0;
+        wait->generation++; if (!wait->generation) wait->generation = 1;
+        wait->active = 1;
+    }
+    return -POSIX_EAGAIN;
+}
+static int mqueue_unavailable(posix_kernel *kernel, posix_mqueue_description *description,
+        const uint64_t *deadline) {
+    posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+    if (description->flags & POSIX_O_NONBLOCK) { posix_kernel_cancel_wait(kernel); return -POSIX_EAGAIN; }
+    if (posix_kernel_signal_interrupt(kernel)) return -POSIX_EINTR;
+    if (wait->active) deadline = wait->has_deadline ? &wait->deadline_ns : NULL;
+    if (deadline) {
+        if (!kernel->clock_now) { posix_kernel_cancel_wait(kernel); return -POSIX_ENOSYS; }
+        if (kernel->clock_now(kernel->clock_data) >= *deadline) {
+            posix_kernel_cancel_wait(kernel); return -POSIX_ETIMEDOUT;
+        }
+    }
+    return 0;
+}
+int posix_kernel_mq_send(posix_kernel *kernel, int descriptor, const uint8_t *bytes,
+        uint32_t length, uint32_t priority, const uint64_t *deadline) {
+    int error = 0;
+    posix_mqueue_description *description = mqueue_for_call(kernel, descriptor, WASTE_MQ_SEND, &error);
+    if (!description) return error;
+    posix_mqueue *queue = description->queue;
+    posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+    posix_message *message = wait->mqueue_pending;
+    if (message) { length = message->length; priority = (uint32_t)message->type; }
+    if (priority >= WASTE_MQ_PRIO_MAX) return -POSIX_EINVAL;
+    if (length > queue->msgsize) return -POSIX_EMSGSIZE;
+    if (queue->count == queue->maxmsg && (error = mqueue_unavailable(kernel, description, deadline))) return error;
+    if (!message) {
+        if (length && !bytes) return -POSIX_EFAULT;
+        message = malloc(sizeof(*message) + length);
+        if (!message) return -POSIX_ENOMEM;
+        message->length = length; message->type = (int32_t)priority; message->next = NULL;
+        if (length) memcpy(message->data, bytes, length);
+    }
+    if (queue->count == queue->maxmsg) {
+        error = mqueue_block(kernel, description, descriptor, WASTE_MQ_SEND, deadline, message);
+        if (!wait->active) free(message);
+        return error;
+    }
+    wait->mqueue_pending = NULL;
+    posix_kernel_cancel_wait(kernel);
+    posix_message **at = &queue->head;
+    while (*at && (*at)->type >= message->type) at = &(*at)->next;
+    message->next = *at; *at = message; queue->count++;
+    return 0;
+}
+int posix_kernel_mq_receive_peek(posix_kernel *kernel, int descriptor, uint32_t capacity,
+        const uint64_t *deadline) {
+    int error = 0;
+    posix_mqueue_description *description = mqueue_for_call(kernel, descriptor, WASTE_MQ_RECEIVE, &error);
+    if (!description) return error;
+    if (capacity < description->queue->msgsize) { posix_kernel_cancel_wait(kernel); return -POSIX_EMSGSIZE; }
+    if (description->queue->head) return (int)description->queue->head->length;
+    if ((error = mqueue_unavailable(kernel, description, deadline))) return error;
+    return mqueue_block(kernel, description, descriptor, WASTE_MQ_RECEIVE, deadline, NULL);
+}
+int posix_kernel_mq_receive(posix_kernel *kernel, int descriptor, uint8_t *bytes,
+        uint32_t capacity, uint32_t *priority, const uint64_t *deadline) {
+    int length = posix_kernel_mq_receive_peek(kernel, descriptor, capacity, deadline);
+    if (length < 0) return length;
+    if (length && !bytes) { posix_kernel_cancel_wait(kernel); return -POSIX_EFAULT; }
+    posix_mqueue *queue = kernel->mqueue_descriptors[descriptor]->queue;
+    posix_message *message = queue->head;
+    if (length) memcpy(bytes, message->data, (size_t)length);
+    if (priority) *priority = (uint32_t)message->type;
+    queue->head = message->next; queue->count--; free(message);
+    posix_kernel_cancel_wait(kernel);
+    return length;
 }

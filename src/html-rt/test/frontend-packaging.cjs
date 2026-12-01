@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 "use strict";
-const {config, withConfig} = require("./runtime-config.cjs");
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -70,11 +69,11 @@ assert(archive.html.includes("is_staging: false"));
 logStep("BASH ASSERT app sources are not inlined into HTML");
 for (const name of ["app.js", "worker.js", "test-suite.js", "style.css",
   "terminal/model.js", "terminal/glf.js", "terminal/renderer.js", "terminal/render-test.js"]) {
-  assert(!archive.html.includes(fs.readFileSync(path.join(frontend, name), "utf8")));
-  assertBytesEqual(archive.read("root/app/" + name),
-    Buffer.from(["worker.js", "test-suite.js"].includes(name)
-      ? withConfig(fs.readFileSync(path.join(frontend, name), "utf8"))
-      : fs.readFileSync(path.join(frontend, name))), `bash VFS app ${name}`);
+  // Packaging consumes the current VFS, including local edits. Template
+  // publication is an explicit install; a packaging check must not require it.
+  const installed = fs.readFileSync(path.join(root, "src/vfs/root/app", name));
+  assert(!archive.html.includes(installed.toString("utf8")));
+  assertBytesEqual(archive.read("root/app/" + name), installed, `bash VFS app ${name}`);
 }
 logStep("PAGE ASSERT engine bytes target=bash file=waste-wast.wasm");
 assertBytesEqual(archive.read("waste-wast.wasm"),

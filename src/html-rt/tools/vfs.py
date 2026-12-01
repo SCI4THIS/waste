@@ -20,6 +20,7 @@ import tarfile
 import tempfile
 
 from runtime_config import read_config, frontend_bytes
+from wasm_signatures import inspect as inspect_wasm
 import test_distribution
 
 REPO = Path(__file__).resolve().parents[3]
@@ -36,7 +37,7 @@ COREUTILS = "true false pwd echo printf basename dirname cat chmod wc ls date sl
 COMMANDS = COREUTILS + ["dot", "m4", "awk", "bash", "openssl", "vim", "clang", "wasm-ld", "lld-link", "rogue", "ldd", "upload", "download", "clipboard", "waste-probe"]
 OPTIONAL_COMMANDS = ["waste-test"]
 BIN_COMMANDS = {"waste-probe", "waste-test"}
-COMPONENTS = COMMANDS + OPTIONAL_COMMANDS + ["libncurses", "libc", "libcrypto", "launch", "app"]
+COMPONENTS = COMMANDS + OPTIONAL_COMMANDS + ["libncurses", "libc", "libcrypto", "launch", "app", "java"]
 APP_FILES = {name: name for name in (
     "app.js", "worker.js", "test-suite.js", "style.css", "terminal/model.js",
     "terminal/glf.js", "terminal/renderer.js", "terminal/render-test.js")}
@@ -134,7 +135,14 @@ def load(root):
             if path not in BLESSED_SYMLINKS:
                 raise ValueError(f"unsupported VFS node: {path}")
             target = (REPO / BLESSED_SYMLINKS[path]).resolve()
-            if p.resolve() != target:
+            link_target = Path(os.readlink(p))
+            canonical = ROOT / path.lstrip("/")
+            if root.resolve() == ROOT.resolve():
+                expected_link = os.path.relpath(target, canonical.parent)
+                wrong_target = os.readlink(p) != expected_link
+            else:
+                wrong_target = link_target.is_absolute() or (p.parent / link_target).resolve() != target
+            if wrong_target:
                 raise ValueError(f"blessed symlink wrong target: {path}")
             if not target.is_dir():
                 print(f"INFO: wasm-spec submodule missing for {path}; "
@@ -283,6 +291,11 @@ def publish(root, changes, remove=()):
                 raise ValueError(f"refusing to write into blessed symlink tree: {path}")
             destination = local(stage, path)
             destination.parent.mkdir(parents=True, exist_ok=True)
+            # A previously installed package may preserve read-only source
+            # modes. Replace the staged file so publication does not depend
+            # on its old write bit; the live VFS remains untouched until the
+            # complete stage has passed audit.
+            destination.unlink(missing_ok=True)
             destination.write_bytes(data)
             destination.chmod(mode)
         for vfs_path, link_target in saved_links.items():
@@ -311,27 +324,59 @@ def publish(root, changes, remove=()):
             shutil.rmtree(stage)
 
 
-def install(root, legacy=None, component=None, source=None):
+def install(root, legacy=None, component=None, source=None, libc_profile="legacy"):
     if legacy:
         raise ValueError("legacy distribution migration is retired; copy files or use --component")
     if not component or not source or len(component) != len(source) or len(set(component)) != len(component):
         raise ValueError("matching unique --component and --source options are required")
+    if libc_profile != "legacy" and component != ["libc"]:
+        raise ValueError("--libc-profile applies only to one libc component")
     changes = []
+    remove = []
     for name, src in zip(component, source):
         if name == "app":
             for guest_name, source_name in APP_FILES.items():
                 changes.append(("/root/app/" + guest_name, frontend_bytes(src / source_name), 0o644))
+        elif name == "java":
+            if not src.is_dir():
+                raise ValueError(f"Java package root is not a directory: {src}")
+            # A profile can replace a full runtime with a smaller linked image.
+            # Remove the component-owned image before publishing its new files
+            # so files omitted by the selected profile cannot remain mounted.
+            remove.append("/usr/lib/jvm/waste-openjdk-21")
+            java_paths = []
+            for item in sorted(src.rglob("*")):
+                if item.is_symlink():
+                    raise ValueError(f"Java package contains an unsupported symlink: {item}")
+                if item.is_dir():
+                    continue
+                if not item.is_file():
+                    raise ValueError(f"Java package contains a non-regular file: {item}")
+                relative = item.relative_to(src).as_posix()
+                path = guest_path("/" + relative)
+                mode = item.stat().st_mode & 0o777
+                changes.append((path, item.read_bytes(), mode))
+                java_paths.append(path)
+            if "/usr/bin/java" not in java_paths:
+                raise ValueError("Java package is missing /usr/bin/java")
         else:
             if not src.is_file():
                 raise ValueError(f"missing compiler result: {src}")
             if name != "launch":
                 wasm_contract(src, name if name in ("libc", "libncurses", "libcrypto") else False)
+            if name == "libc":
+                memories = inspect_wasm(src)["memories"]
+                if len(memories) != 1 or memories[0]["module"] != "env" or memories[0]["name"] != "memory" or memories[0]["flags"] & 4 or (
+                        bool(memories[0]["flags"] & 2) != (libc_profile == "shared-v1")):
+                    raise ValueError("libc memory import does not match its install profile")
             paths = (["/lib/" + name + ".so.wasm", "/usr/lib/" + name + ".so.wasm"]
                      if name in ("libc", "libncurses", "libcrypto") else ["/usr/share/waste/launch.wast"]
                      if name == "launch" else [command_path(name)])
+            if name == "libc" and libc_profile == "shared-v1":
+                paths = ["/lib/waste/shared-v1/libc.so.wasm", "/usr/lib/waste/shared-v1/libc.so.wasm"]
             changes.extend((path, src.read_bytes(), 0o644 if name in ("libc", "libncurses", "libcrypto", "launch") else 0o755)
                            for path in paths)
-    publish(root, changes)
+    publish(root, changes, remove=remove)
 
 
 def install_sdk(root, source, sdk, library=None):
@@ -427,12 +472,14 @@ def main():
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--component", choices=COMPONENTS, action="append")
     parser.add_argument("--source", type=Path, action="append")
+    parser.add_argument("--libc-profile", choices=("legacy", "shared-v1"), default="legacy")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--archive", type=Path)
     args = parser.parse_args()
     try:
         if args.action == "install":
-            install(args.root.resolve(), component=args.component, source=args.source)
+            install(args.root.resolve(), component=args.component, source=args.source,
+                    libc_profile=args.libc_profile)
         elif args.action == "archive-audit":
             archive_audit(args.archive)
         elif args.action == "package":

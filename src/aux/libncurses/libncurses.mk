@@ -20,7 +20,8 @@ NCURSES_CFLAGS := --target=wasm32 -std=c11 -ffreestanding -fno-builtin \
 	-isystem "$(SDK_ROOT)/usr/include" -isystem "$(SDK_ROOT)/usr/lib/waste/cc/include" \
 	-Wno-unused-parameter -Wno-sign-compare \
 	-Wno-implicit-function-declaration -Wno-int-conversion
-NCURSES_LDFLAGS := --shared --import-memory --import-table --export-all --allow-undefined --no-entry
+NCURSES_LDFLAGS := --shared --import-memory --import-table --export-all --allow-undefined --no-entry \
+	--export=__wasm_call_ctors --export=__wasm_call_dtors
 NCURSES_OPTIONS := --host=wasm32-unknown-none --prefix=/usr --without-shared \
 	--without-cxx --without-cxx-binding --without-ada --without-manpages \
 	--without-progs --without-tack --without-tests --without-dlsym \
@@ -100,8 +101,8 @@ $(NCURSES_BUILD)/objects/shared-stdio.o: $(NCURSES_DIR)/shared-stdio.c $(SDK_HEA
 	mkdir -p "$(@D)"
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WASM_CFLAGS) -MMD -MP -c "$<" -o "$@"
 
-$(NCURSES_BUILD)/libncurses.so.wasm: $(NCURSES_OBJECTS) $(NCURSES_DIR)/libncurses.mk $(LIBC_REVIEW) $(SDK_ROOT)/lib/libc.so.wasm
-	$(WASM_LD) $(LDFLAGS) $(NCURSES_LDFLAGS) -o "$(NCURSES_BUILD)/libncurses-raw.wasm" $(foreach object,$(NCURSES_OBJECTS),"$(object)")
+$(NCURSES_BUILD)/libncurses.so.wasm: $(NCURSES_OBJECTS) $(DSO_CRT_OBJECT) $(NCURSES_DIR)/libncurses.mk $(LIBC_REVIEW) $(SDK_ROOT)/lib/libc.so.wasm
+	$(WASM_LD) $(LDFLAGS) $(NCURSES_LDFLAGS) -o "$(NCURSES_BUILD)/libncurses-raw.wasm" $(foreach object,$(NCURSES_OBJECTS),"$(object)") "$(DSO_CRT_OBJECT)"
 	$(PYTHON) "$(LIBC_REVIEW)" --provider "$(SDK_ROOT)/lib/libc.so.wasm" \
 		--rewrite "$(NCURSES_BUILD)/libncurses-raw.wasm" --output "$@"
 

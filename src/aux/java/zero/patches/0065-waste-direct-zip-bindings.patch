@@ -1,0 +1,56 @@
+--- a/src/hotspot/share/classfile/classLoader.cpp
++++ b/src/hotspot/share/classfile/classLoader.cpp
+@@ -109,1 +109,11 @@
+-static ZipOpen_t         ZipOpen            = nullptr;
++#ifdef WASTE
++extern "C" {
++jzfile *ZIP_Open(const char *name, char **pmsg);
++void ZIP_Close(jzfile *zip);
++jzentry *ZIP_FindEntry(jzfile *zip, const char *name, jint *sizeP, jint *nameLenP);
++jboolean ZIP_ReadEntry(jzfile *zip, jzentry *entry, unsigned char *buf, char *namebuf);
++jint ZIP_CRC32(jint crc, const jbyte *buf, jint len);
++}
++#endif
++
++static ZipOpen_t         ZipOpen            = nullptr;
+@@ -300,1 +309,5 @@ ClassPathZipEntry::~ClassPathZipEntry() {
+-  (*ZipClose)(_zip);
++#ifdef WASTE
++  ZIP_Close(_zip);
++#else
++  (*ZipClose)(_zip);
++#endif
+@@ -314,1 +327,5 @@ u1* ClassPathZipEntry::open_entry(JavaThread* current, const char* name, jint* filesize, bool nul_terminate) {
+-  jzentry* entry = (*FindEntry)(_zip, name, filesize, &name_len);
++#ifdef WASTE
++  jzentry* entry = ZIP_FindEntry(_zip, name, filesize, &name_len);
++#else
++  jzentry* entry = (*FindEntry)(_zip, name, filesize, &name_len);
++#endif
+@@ -334,1 +351,5 @@ u1* ClassPathZipEntry::open_entry(JavaThread* current, const char* name, jint* filesize, bool nul_terminate) {
+-  if (!(*ReadEntry)(_zip, entry, buffer, filename)) return nullptr;
++#ifdef WASTE
++  if (!ZIP_ReadEntry(_zip, entry, buffer, filename)) return nullptr;
++#else
++  if (!(*ReadEntry)(_zip, entry, buffer, filename)) return nullptr;
++#endif
+@@ -739,1 +760,5 @@ jzfile* ClassLoader::open_zip_file(const char* canonical_path, char** error_msg, JavaThread* thread) {
+-  return (*ZipOpen)(canonical_path, error_msg);
++#ifdef WASTE
++  return ZIP_Open(canonical_path, error_msg);
++#else
++  return (*ZipOpen)(canonical_path, error_msg);
++#endif
+@@ -960,2 +985,5 @@ void ClassLoader::load_zip_library() {
+   assert(ZipOpen == nullptr, "should not load zip library twice");
++#ifdef WASTE
++  return;
++#endif
+   char path[JVM_MAXPATHLEN];
+@@ -1020,1 +1048,5 @@ int ClassLoader::crc32(int crc, const char* buf, int len) {
+-  return (*Crc32)(crc, (const jbyte*)buf, len);
++#ifdef WASTE
++  return ZIP_CRC32(crc, (const jbyte*)buf, len);
++#else
++  return (*Crc32)(crc, (const jbyte*)buf, len);
++#endif

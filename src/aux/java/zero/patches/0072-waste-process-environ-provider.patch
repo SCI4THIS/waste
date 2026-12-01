@@ -1,0 +1,7 @@
+--- a/src/java.base/unix/native/libjava/ProcessEnvironment_md.c
++++ b/src/java.base/unix/native/libjava/ProcessEnvironment_md.c
+@@ -46 +46,2 @@
+-extern char **environ;
++#include <waste/environment.h>
++#define environ (*waste_environ_location())
+ #endif

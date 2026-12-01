@@ -144,3 +144,31 @@ diff --git a/gnulib/lib/strerror.c b/gnulib/lib/strerror.c
    return buf;
  }
 +#endif
+
+diff --git a/gnulib/lib/backupfile.c b/gnulib/lib/backupfile.c
+--- a/gnulib/lib/backupfile.c
++++ b/gnulib/lib/backupfile.c
+@@ -44,6 +44,9 @@
+ #if ! (HAVE_PATHCONF && defined _PC_NAME_MAX)
+ # define pathconf(file, option) (errno = -1)
++#endif
++
++#if ! (HAVE_FPATHCONF && defined _PC_NAME_MAX)
+ # define fpathconf(fd, option) (errno = -1)
+ #endif
+ 
+ #ifndef _POSIX_NAME_MAX
+
+diff --git a/gnulib/lib/error.c b/gnulib/lib/error.c
+--- a/gnulib/lib/error.c
++++ b/gnulib/lib/error.c
+@@ -112,7 +112,9 @@
+ # endif
+ 
+ /* The gnulib override of fcntl is not needed in this file.  */
++# ifndef WASTE_WASM /* Preserve the SDK's large-file provider redirection. */
+ # undef fcntl
++# endif
+ 
+ # if !(GNULIB_STRERROR_R_POSIX || HAVE_DECL_STRERROR_R)
+ #  ifndef HAVE_DECL_STRERROR_R

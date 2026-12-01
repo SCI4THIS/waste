@@ -6,6 +6,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+static void invalidate_atomic_waits(exec_memory *memory, uint64_t first, uint64_t count) {
+    exec_execution_control *control = memory ? memory->atomic_control : NULL;
+    if (control && control->atomic_memory_invalidated)
+        control->atomic_memory_invalidated(control->atomic_context, memory,
+            first * (uint64_t)EXEC_PAGE_SIZE, count > UINT64_MAX / EXEC_PAGE_SIZE ?
+                UINT64_MAX : count * (uint64_t)EXEC_PAGE_SIZE);
+}
+
+static void invalidate_mapping_interests(exec_memory *memory, uint64_t first, uint64_t count) {
+    invalidate_atomic_waits(memory, first, count);
+    exec_execution_control *control = memory ? memory->atomic_control : NULL;
+    if (control && control->scalar_result_invalidated)
+        control->scalar_result_invalidated(control->atomic_context, memory,
+            first * (uint64_t)EXEC_PAGE_SIZE, count > UINT64_MAX / EXEC_PAGE_SIZE ?
+                UINT64_MAX : count * (uint64_t)EXEC_PAGE_SIZE);
+}
+
 exec_memory_page *exec_memory_page_allocate(waste_resource_budget *resources) {
     if (!waste_resource_reserve(resources, WASTE_RESOURCE_MEMORY, 1)) return NULL;
     exec_memory_page *page = calloc(1, sizeof(*page));
@@ -31,6 +48,8 @@ void exec_memory_page_release(exec_memory_page *page) {
         waste_resource_release(page->resources, WASTE_RESOURCE_MEMORY, 1);
         free(page->bytes);
         free(page);
+    } else if (page->refs == 1 && page->on_idle) {
+        page->on_idle(page, page->idle_context);
     }
 }
 
@@ -47,7 +66,7 @@ static exec_status detach_memory_page(exec_memory *memory, uint64_t page,
     if (!copy) return exec_fail(error, EXEC_ERROR_RESOURCE,
                                 "memory page allocation failed");
     memcpy(copy->bytes, old->bytes, EXEC_PAGE_SIZE);
-    old->refs--;
+    exec_memory_page_release(old);
     memory->page_data[page] = copy;
     return EXEC_OK;
 }
@@ -200,6 +219,49 @@ exec_status exec_memory_read_backing(const exec_memory *memory,
     return EXEC_OK;
 }
 
+uint64_t exec_memory_mapped_page_count(const exec_memory *memory) {
+    uint64_t total = 0;
+    if (!memory) return 0;
+    for (uint32_t i = 0; i < memory->mapping_count; i++)
+        total += memory->mappings[i].page_count;
+    return total;
+}
+
+uint64_t exec_memory_resident_page_count(const exec_memory *memory) {
+    uint64_t total = 0;
+    if (!memory || !memory->page_data) return 0;
+    for (uint64_t i = 0; i < memory->pages; i++)
+        if (memory->page_data[i]) total++;
+    return total;
+}
+
+int exec_memory_check_resource_limits(const exec_memory *memory,
+                                      uint64_t new_linear_pages,
+                                      uint64_t added_virtual_pages,
+                                      uint64_t added_resident_pages) {
+    if (!memory || !memory->limit_check) return 0;
+    return memory->limit_check(memory, new_linear_pages, added_virtual_pages,
+                               added_resident_pages,
+                               memory->limit_check_context);
+}
+
+static exec_status check_missing_resident_pages(const exec_memory *memory,
+                                                uint64_t address,
+                                                size_t length,
+                                                exec_error *error) {
+    if (!length || !memory || !memory->limit_check) return EXEC_OK;
+    uint64_t first = address / EXEC_PAGE_SIZE;
+    uint64_t last = (address + (uint64_t)length - 1) / EXEC_PAGE_SIZE;
+    uint64_t missing = 0;
+    for (uint64_t page = first; page <= last; page++)
+        if (!memory->page_data[page]) missing++;
+    if (missing &&
+        exec_memory_check_resource_limits(memory, 0, 0, missing) != 0)
+        return exec_fail(error, EXEC_ERROR_RESOURCE,
+                         "resident set size limit exceeded");
+    return EXEC_OK;
+}
+
 exec_status exec_memory_prepare_write(exec_memory *memory, uint64_t offset,
                                       size_t length, exec_error *error) {
     exec_status status = memory_range(memory, offset, length, NULL, error);
@@ -213,6 +275,8 @@ exec_status exec_memory_prepare_write(exec_memory *memory, uint64_t offset,
     status = memory_permissions(memory, offset, length, EXEC_MEMORY_PROT_WRITE,
                                 error);
     if (status != EXEC_OK || !length) return status;
+    status = check_missing_resident_pages(memory, offset, length, error);
+    if (status != EXEC_OK) return status;
     uint64_t first = offset / EXEC_PAGE_SIZE;
     uint64_t last = (offset + length - 1) / EXEC_PAGE_SIZE;
     for (uint64_t page = first; page <= last; page++) {
@@ -247,6 +311,8 @@ exec_status exec_memory_write(exec_memory *memory, uint64_t offset,
         return exec_fail(error, EXEC_ERROR_FORMAT,
                          "null memory write source");
     if (length) {
+        status = check_missing_resident_pages(memory, address, length, error);
+        if (status != EXEC_OK) return status;
         const uint8_t *in = (const uint8_t *)source;
         while (length) {
             uint64_t page = (uint64_t)address / EXEC_PAGE_SIZE;
@@ -322,6 +388,10 @@ exec_status exec_memory_fill(exec_memory *memory, uint64_t offset,
     size_t address = 0;
     exec_status status = memory_range(memory, offset, length, &address, error);
     if (status != EXEC_OK) return status;
+    if (value != 0) {
+        status = check_missing_resident_pages(memory, address, length, error);
+        if (status != EXEC_OK) return status;
+    }
     while (length) {
         uint64_t page = (uint64_t)address / EXEC_PAGE_SIZE;
         size_t in_page = address % EXEC_PAGE_SIZE;
@@ -349,6 +419,7 @@ exec_status exec_memory_fill(exec_memory *memory, uint64_t offset,
 }
 
 void exec_memory_release(exec_memory *memory) {
+    invalidate_mapping_interests(memory, 0, UINT64_MAX);
     if (!memory) return;
     if (memory->page_data)
         for (uint64_t i = 0; i < memory->pages; i++)
@@ -379,6 +450,10 @@ exec_status exec_memory_resize_pages(exec_memory *memory, uint64_t pages,
                 return exec_fail(error, EXEC_ERROR_TRAP,
                                  "linear growth overlaps a virtual mapping");
     }
+    if (exec_memory_check_resource_limits(
+            memory, pages, pages - memory->linear_pages, 0) != 0)
+        return exec_fail(error, EXEC_ERROR_RESOURCE,
+                         "memory resource limit exceeded");
     if (pages <= memory->pages) {
         if (exec_memory_map_pages(memory, memory->linear_pages,
                                   pages - memory->linear_pages,
@@ -588,6 +663,7 @@ exec_status exec_memory_share_pages(exec_memory *destination,
         exec_memory_page_release(destination->page_data[destination_first + i]);
         destination->page_data[destination_first + i] = pages[i];
     }
+    invalidate_mapping_interests(destination, destination_first, page_count);
     free(pages);
     return EXEC_OK;
 mapping_fail:
@@ -606,6 +682,8 @@ exec_status exec_memory_bind_shared_page(exec_memory *memory,
                          "shared memory page binding invalid");
     exec_memory_page_retain(page);
     page->shared = 1;
+    if (memory->page_data[page_index] != page)
+        invalidate_mapping_interests(memory, page_index, 1);
     exec_memory_page_release(memory->page_data[page_index]);
     memory->page_data[page_index] = page;
     return EXEC_OK;
@@ -687,6 +765,131 @@ exec_status exec_memory_unmap_pages(exec_memory *memory, uint64_t first_page,
         memory->page_data[page] = NULL;
     }
     memset(memory->page_protection + first_page, 0, (size_t)page_count);
+    invalidate_mapping_interests(memory, first_page, page_count);
+    free(memory->mappings);
+    memory->mappings = replacement;
+    memory->mapping_count = replacement_count;
+    memory->mapping_capacity = replacement_count;
+    return EXEC_OK;
+}
+
+static exec_status memory_map_backing_pages(exec_memory *memory, uint64_t first_page,
+                                  uint64_t page_count, uint8_t protection,
+                                  uint8_t flags, exec_memory_page **backing, int allow_growth,
+                                  exec_memory_map_commit_hook hook, void *hook_context,
+                                  exec_error *error) {
+    exec_memory_mapping *replacement;
+    uint64_t end_page;
+    uint32_t replacement_count = 0;
+    uint32_t i;
+    int replacing = (flags & EXEC_MEMORY_MAPPING_REPLACE) != 0;
+    uint64_t allowed_pages = memory ? (allow_growth ?
+        (memory->virtual_max_pages ? memory->virtual_max_pages :
+         (memory->has_max ? memory->max_pages :
+          (memory->is_64 ? EXEC_MEM64_MAX_PAGES : EXEC_MEM32_MAX_PAGES))) : memory->pages) : 0;
+    if (!memory || (memory->pages &&
+                    (!memory->page_data || !memory->page_protection)) ||
+        (protection & ~(EXEC_MEMORY_PROT_READ |
+                        EXEC_MEMORY_PROT_WRITE |
+                        EXEC_MEMORY_PROT_EXEC)) ||
+        (flags & ~(EXEC_MEMORY_MAPPING_SHARED |
+                   EXEC_MEMORY_MAPPING_FIXED_NOREPLACE |
+                   EXEC_MEMORY_MAPPING_REPLACE |
+                   EXEC_MEMORY_MAPPING_NORESERVE)) ||
+        (replacing && (flags & EXEC_MEMORY_MAPPING_FIXED_NOREPLACE)) ||
+        first_page > allowed_pages ||
+        page_count > allowed_pages - first_page)
+        return exec_fail(error, EXEC_ERROR_TRAP,
+                         "memory map range invalid");
+    if (!page_count) return EXEC_OK;
+    end_page = first_page + page_count;
+    for (uint64_t page = first_page; page < end_page && page < memory->pages; page++)
+        if (!replacing && exec_memory_page_is_mapped(memory, page))
+            return exec_fail(error, EXEC_ERROR_TRAP,
+                             "memory map range is already mapped");
+    if (backing) {
+        if (page_count > SIZE_MAX / sizeof(*backing))
+            return exec_fail(error, EXEC_ERROR_RESOURCE, "backing table size overflow");
+        for (uint64_t page = 0; page < page_count; page++)
+            if (backing[page] && (!backing[page]->refs || !backing[page]->bytes ||
+                !!backing[page]->shared != !!(flags & EXEC_MEMORY_MAPPING_SHARED)))
+                return exec_fail(error, EXEC_ERROR_TRAP, "prepared backing page invalid");
+    }
+    uint64_t capacity = (uint64_t)memory->mapping_count * 2 + 1;
+    if (capacity > UINT32_MAX || capacity > SIZE_MAX / sizeof(*replacement))
+        return exec_fail(error, EXEC_ERROR_TRAP,
+                         "memory mapping metadata limit exceeded");
+    replacement = calloc((size_t)memory->mapping_count * 2 + 1,
+                         sizeof(*replacement));
+    if (!replacement)
+        return exec_fail(error, EXEC_ERROR_RESOURCE,
+                         "memory mapping metadata allocation failed");
+    int inserted = 0;
+    for (i = 0; i < memory->mapping_count; i++) {
+        exec_memory_mapping old = memory->mappings[i];
+        uint64_t old_end = old.first_page + old.page_count;
+        if (old_end <= first_page) {
+            replacement[replacement_count++] = old;
+            continue;
+        }
+        if (old.first_page < first_page)
+            replacement[replacement_count++] = (exec_memory_mapping){
+                old.first_page, first_page - old.first_page, old.protection, old.flags};
+        if (!inserted) {
+            replacement[replacement_count++] = (exec_memory_mapping){
+                first_page, page_count, protection, flags};
+            inserted = 1;
+        }
+        if (old.first_page >= end_page)
+            replacement[replacement_count++] = old;
+        else if (old_end > end_page)
+            replacement[replacement_count++] = (exec_memory_mapping){
+                end_page, old_end - end_page, old.protection, old.flags};
+    }
+    if (!inserted)
+        replacement[replacement_count++] = (exec_memory_mapping){
+            first_page, page_count, protection, flags};
+    exec_memory_page **grown = NULL;
+    uint8_t *grown_protection = NULL;
+    if (end_page > memory->pages) {
+        if (end_page <= SIZE_MAX / sizeof(*grown)) {
+            grown = calloc((size_t)end_page, sizeof(*grown));
+            grown_protection = calloc((size_t)end_page, 1);
+        }
+        if (!grown || !grown_protection) {
+            free(grown); free(grown_protection); free(replacement);
+            return exec_fail(error, EXEC_ERROR_RESOURCE, "prepared virtual tables allocation failed");
+        }
+        if (memory->pages) {
+            memcpy(grown, memory->page_data, (size_t)memory->pages * sizeof(*grown));
+            memcpy(grown_protection, memory->page_protection, (size_t)memory->pages);
+        }
+    }
+    /* No allocation or guest scheduling remains. Invalidate interests while
+     * their old bytes and metadata are still live, then transfer ownership. */
+    if (hook) {
+        exec_status status = hook(hook_context, error);
+        if (status != EXEC_OK) {
+            free(grown); free(grown_protection); free(replacement);
+            return status;
+        }
+    }
+    if (replacing) invalidate_mapping_interests(memory, first_page, page_count);
+    exec_memory_page **target = grown ? grown : memory->page_data;
+    if (replacing || backing) {
+        for (uint64_t page = first_page; page < end_page; page++) {
+            exec_memory_page_release(target[page]);
+            target[page] = backing ? backing[page - first_page] : NULL;
+            if (backing) backing[page - first_page] = NULL;
+        }
+    }
+    if (grown) {
+        free(memory->page_data); free(memory->page_protection);
+        memory->page_data = grown;
+        memory->page_protection = grown_protection;
+        memory->pages = end_page;
+    }
+    memset(memory->page_protection + first_page, protection, (size_t)page_count);
     free(memory->mappings);
     memory->mappings = replacement;
     memory->mapping_count = replacement_count;
@@ -697,52 +900,16 @@ exec_status exec_memory_unmap_pages(exec_memory *memory, uint64_t first_page,
 exec_status exec_memory_map_pages(exec_memory *memory, uint64_t first_page,
                                   uint64_t page_count, uint8_t protection,
                                   uint8_t flags, exec_error *error) {
-    exec_memory_mapping *replacement;
-    uint64_t end_page;
-    uint32_t replacement_count = 0;
-    uint32_t i;
-    if (!memory || (memory->pages &&
-                    (!memory->page_data || !memory->page_protection)) ||
-        (protection & ~(EXEC_MEMORY_PROT_READ |
-                        EXEC_MEMORY_PROT_WRITE |
-                        EXEC_MEMORY_PROT_EXEC)) ||
-        (flags & ~(EXEC_MEMORY_MAPPING_SHARED |
-                   EXEC_MEMORY_MAPPING_FIXED_NOREPLACE)) ||
-        first_page > memory->pages ||
-        page_count > memory->pages - first_page)
-        return exec_fail(error, EXEC_ERROR_TRAP,
-                         "memory map range invalid");
-    if (!page_count) return EXEC_OK;
-    end_page = first_page + page_count;
-    for (uint64_t page = first_page; page < end_page; page++)
-        if (exec_memory_page_is_mapped(memory, page))
-            return exec_fail(error, EXEC_ERROR_TRAP,
-                             "memory map range is already mapped");
-    if (memory->mapping_count == UINT32_MAX)
-        return exec_fail(error, EXEC_ERROR_TRAP,
-                         "memory mapping metadata limit exceeded");
-    replacement = calloc((size_t)memory->mapping_count + 1,
-                         sizeof(*replacement));
-    if (!replacement)
-        return exec_fail(error, EXEC_ERROR_RESOURCE,
-                         "memory mapping metadata allocation failed");
-    for (i = 0; i < memory->mapping_count; i++) {
-        if (replacement_count == i &&
-            memory->mappings[i].first_page > first_page)
-            replacement[replacement_count++] = (exec_memory_mapping){
-                first_page, page_count, protection, flags};
-        replacement[replacement_count++] = memory->mappings[i];
-    }
-    if (replacement_count == memory->mapping_count)
-        replacement[replacement_count++] = (exec_memory_mapping){
-            first_page, page_count, protection, flags};
-    memset(memory->page_protection + first_page, protection,
-           (size_t)page_count);
-    free(memory->mappings);
-    memory->mappings = replacement;
-    memory->mapping_count = replacement_count;
-    memory->mapping_capacity = replacement_count;
-    return EXEC_OK;
+    return memory_map_backing_pages(memory, first_page, page_count, protection,
+        flags, NULL, 0, NULL, NULL, error);
+}
+
+exec_status exec_memory_map_backing_pages(exec_memory *memory, uint64_t first_page,
+    uint64_t page_count, uint8_t protection, uint8_t flags,
+    exec_memory_page **backing, exec_memory_map_commit_hook hook, void *hook_context,
+    exec_error *error) {
+    return memory_map_backing_pages(memory, first_page, page_count, protection,
+        flags, backing, 1, hook, hook_context, error);
 }
 
 int exec_memory_page_is_mapped(const exec_memory *memory, uint64_t page) {
@@ -810,6 +977,8 @@ exec_status exec_memory_set_protection(exec_memory *memory, uint64_t first_page,
     if (page_count)
         memset(memory->page_protection + first_page, protection,
                (size_t)page_count);
+    if (!(protection & EXEC_MEMORY_PROT_READ))
+        invalidate_atomic_waits(memory, first_page, page_count);
     free(memory->mappings);
     memory->mappings = replacement;
     memory->mapping_count = replacement_count;
@@ -1071,4 +1240,111 @@ exec_status exec_memory_bulk(waste_exec_context *context,
                          "data segment index out of range");
     eng->data_dropped[instr->u32_imm] = 1;
     return EXEC_OK;
+}
+
+/* Each complete instruction runs between scheduler safepoints. Read/modify/
+ * write uses the same bounded, protected page accessors as ordinary memory;
+ * no host call or evaluator yield can split the operation. A future concurrent
+ * backend must serialize these with every shared-memory access and growth. */
+exec_status exec_atomic_instruction(waste_exec_context *context,
+        const exec_instr *instr, exec_error *error) {
+    wasm_atomic_info info;
+    if (!wasm_atomic_get_info(instr->simd_op, &info))
+        return exec_fail(error, EXEC_ERROR_TRAP, "invalid atomic opcode");
+    if (info.kind == WASM_ATOMIC_FENCE) return EXEC_OK;
+    uint32_t width = info.width;
+    if (!width || width > 8 || (width & (width - 1u)))
+        return exec_fail(error, EXEC_ERROR_TRAP, "invalid atomic access width");
+    waste_exec_engine *engine = context->engine;
+    exec_stack *stack = context->operand_stack;
+    if (instr->memory_index >= engine->memory_count)
+        return exec_fail(error, EXEC_ERROR_TRAP, "unknown atomic memory");
+    exec_memory *memory = engine->memories[instr->memory_index];
+    wasm_value base, value = {0}, expected = {0}, timeout = {0};
+    if (info.kind == WASM_ATOMIC_WAIT &&
+        (!stack_pop(stack, &timeout) || timeout.type != WASM_VALTYPE_I64))
+        return exec_fail(error, EXEC_ERROR_TRAP, "atomic timeout missing");
+    if (info.kind == WASM_ATOMIC_CMPXCHG &&
+        (!stack_pop(stack, &value) || value.type != info.value_type))
+        return exec_fail(error, EXEC_ERROR_TRAP, "atomic replacement missing");
+    if (info.kind != WASM_ATOMIC_LOAD &&
+        (!stack_pop(stack, &expected) || expected.type != info.value_type))
+        return exec_fail(error, EXEC_ERROR_TRAP, "atomic operand missing");
+    if (!stack_pop(stack, &base)) return exec_fail(error, EXEC_ERROR_TRAP, "atomic address missing");
+    uint64_t address;
+    if (!address_value(&base, memory->is_64, &address))
+        return exec_fail(error, EXEC_ERROR_TRAP, "atomic address type mismatch");
+    if (info.kind == WASM_ATOMIC_WAIT && !memory->is_shared)
+        return exec_fail(error, EXEC_ERROR_TRAP, "atomic wait on unshared memory");
+    if ((address + instr->u64_imm) & (width - 1u))
+        return exec_fail(error, EXEC_ERROR_TRAP, "unaligned atomic memory access");
+    size_t effective = 0;
+    exec_status status = memory_address(memory, address, instr->u64_imm, width, &effective, error);
+    if (status != EXEC_OK) return status;
+    uint64_t operand = info.value_type == WASM_VALTYPE_I32 ?
+        (uint64_t)(uint32_t)expected.i32 : (uint64_t)expected.i64;
+    uint8_t bytes[8];
+    uint64_t old = 0, next = operand;
+    int write = info.kind != WASM_ATOMIC_LOAD && info.kind != WASM_ATOMIC_WAIT &&
+                info.kind != WASM_ATOMIC_NOTIFY;
+    if (info.kind != WASM_ATOMIC_STORE) {
+        status = exec_memory_read(memory, effective, bytes, width, error);
+        if (status != EXEC_OK) return status;
+        old = load_le(bytes, 0, width);
+    }
+    uint32_t result = 0;
+    exec_execution_control *control = engine->execution_control;
+    if (info.kind == WASM_ATOMIC_WAIT) {
+        /* A scheduler callback owns retry/completion state. It must process a
+         * registered completion before rechecking a possibly changed word. */
+        if (control && control->atomic_wait) {
+            status = control->atomic_wait(control->atomic_context, engine, memory,
+                effective, operand, width, timeout.i64, &result, error);
+            if (status == EXEC_YIELD) {
+                if (!stack_push(stack, base) || !stack_push(stack, expected) || !stack_push(stack, timeout))
+                    return exec_fail(error, EXEC_ERROR_TRAP, "atomic retry stack overflow");
+                return status;
+            }
+            if (status != EXEC_OK) return status;
+        } else if (old != operand) result = 1;
+        else if (!timeout.i64) result = 2;
+        else return exec_fail(error, EXEC_ERROR_UNSUPPORTED, "atomic wait requires a scheduler");
+    } else if (info.kind == WASM_ATOMIC_NOTIFY) {
+        if (memory->is_shared && control && control->atomic_notify) {
+            status = control->atomic_notify(control->atomic_context, memory, effective,
+                (uint32_t)operand, &result, error);
+            if (status != EXEC_OK) return status;
+        }
+    } else {
+        switch (info.kind) {
+        case WASM_ATOMIC_ADD: next = old + operand; break;
+        case WASM_ATOMIC_SUB: next = old - operand; break;
+        case WASM_ATOMIC_AND: next = old & operand; break;
+        case WASM_ATOMIC_OR: next = old | operand; break;
+        case WASM_ATOMIC_XOR: next = old ^ operand; break;
+        case WASM_ATOMIC_CMPXCHG: {
+            uint64_t mask = width == 8 ? UINT64_MAX :
+                (UINT64_C(1) << (8 * width)) - 1;
+            write = old == (operand & mask);
+            next = info.value_type == WASM_VALTYPE_I32 ?
+                (uint64_t)(uint32_t)value.i32 : (uint64_t)value.i64;
+            break;
+        }
+        default: break;
+        }
+        if (write) {
+            store_le(bytes, 0, next, width);
+            status = exec_memory_write(memory, effective, bytes, width, error);
+            if (status != EXEC_OK) return status;
+        }
+    }
+    if (info.kind == WASM_ATOMIC_STORE) return EXEC_OK;
+    wasm_value output = {0};
+    output.type = info.kind == WASM_ATOMIC_WAIT || info.kind == WASM_ATOMIC_NOTIFY ?
+        WASM_VALTYPE_I32 : info.value_type;
+    if (info.kind == WASM_ATOMIC_WAIT || info.kind == WASM_ATOMIC_NOTIFY) output.i32 = (int32_t)result;
+    else if (output.type == WASM_VALTYPE_I32) output.i32 = (int32_t)old;
+    else output.i64 = (int64_t)old;
+    return stack_push(stack, output) ? EXEC_OK :
+        exec_fail(error, EXEC_ERROR_TRAP, "atomic result stack overflow");
 }

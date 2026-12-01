@@ -260,3 +260,5 @@
 -|0xfc|fc_prefix|CUSTOM|validate_op_fc|execute_op_fc
 # ---- SIMD prefix (0xfd) - single entry, internal dispatch ----
 -|0xfd|simd_prefix|CUSTOM|validate_op_simd|execute_op_simd
+# ---- Sequentially consistent atomic prefix ----
+-|0xfe|atomic_prefix|CUSTOM|validate_op_atomic|execute_op_atomic

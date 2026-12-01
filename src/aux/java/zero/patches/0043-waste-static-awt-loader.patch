@@ -1,0 +1,26 @@
+--- a/src/java.desktop/unix/native/libawt/awt/awt_LoadLibrary.c
++++ b/src/java.desktop/unix/native/libawt/awt/awt_LoadLibrary.c
+@@ -116,7 +116,7 @@
+     }
+ 
+     jvm = vm;
+-#ifndef STATIC_BUILD
++#if !defined(STATIC_BUILD) && !defined(WASTE)
+     /* Get address of this library and the directory containing it. */
+     dladdr((void *)AWT_OnLoad, &dlinfo);
+     realpath((char *)dlinfo.dli_fname, buf);
+@@ -140,12 +140,12 @@
+     }
+ #endif
+ 
+-#ifndef STATIC_BUILD
++#if !defined(STATIC_BUILD) && !defined(WASTE)
+     /* Calculate library name to load */
+     strncpy(p, tk, MAXPATHLEN-len-1);
+ #endif
+ 
+-#ifndef STATIC_BUILD
++#if !defined(STATIC_BUILD) && !defined(WASTE)
+     jstring jbuf = JNU_NewStringPlatform(env, buf);
+     CHECK_EXCEPTION_FATAL(env, "Could not allocate library name");
+     JNU_CallStaticMethodByName(env, NULL, "java/lang/System", "load",

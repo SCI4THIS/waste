@@ -2,6 +2,7 @@
 """Snapshot/policy/provenance and fail-before-publish tests for the mounted corpus."""
 import copy
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -37,7 +38,8 @@ def main():
         for path, target in vfs.BLESSED_SYMLINKS.items():
             link = destination / path.lstrip("/")
             link.unlink()
-            link.symlink_to((REPO / target).resolve())
+            source = (REPO / target).resolve()
+            link.symlink_to(os.path.relpath(source, link.parent))
 
     for mutation in (
         lambda m: m["tests"].append(copy.deepcopy(m["tests"][0])),

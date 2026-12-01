@@ -1,0 +1,177 @@
+{
+  "asynchronous-io": {
+    "imports": ["waste_kernel:aio_v1"],
+    "clone_rule": "Requests and copied suspend interests are process-private and never inherited by fork. The parent retains its actual file-description pins and copied write payloads; an empty child registry cannot consume or return its parent's request. Read output addresses belong only to the submitting process's primary C memory. Rejected exec preserves requests; committed exec, process exit and kernel destruction clear them and all pins without later output. Canceling a pthread suspend retires only its copied wait references, not the underlying I/O."
+  },
+  "message-queues": {
+    "imports": ["waste_kernel:message_v1", "waste_kernel:mqueue_v1"],
+    "clone_rule": "Retain the engine-owned sandbox IPC namespace across fork/exec, including future names and monotonic System V queue IDs. POSIX queue descriptions and mutable flags are shared across fork; descriptor tables are private and close across successful exec. Unlink preserves open descriptions and their old queue identity. Child wait records are empty; only the original wait owns its copied pending send payload and queue/description pin. Removal wakes System V waiters with EIDRM; independent sandbox kernels never share a namespace. No guest pointers are retained."
+  },
+  "mutation-once": {
+    "imports": [
+      "waste_kernel:mutation_enter_v1",
+      "waste_kernel:mutation_leave_v1",
+      "waste_kernel:once_begin_v1",
+      "waste_kernel:once_wait_v1",
+      "waste_kernel:once_end_v1",
+      "waste_kernel:once_owned_v1"
+    ],
+    "clone_rule": "Reject active mutation scopes; drain once owners before admission. Child has no peer scopes or wait registrations."
+  },
+  "credentials": {
+    "imports": [
+      "waste_kernel:credentials_v1",
+      "waste_kernel:groups_get_v1",
+      "waste_kernel:groups_set_v1"
+    ],
+    "clone_rule": "Copy the process credential tuple and groups privately in the kernel clone; no guest internal publication crosses a host return."
+  },
+  "terminal": {
+    "imports": [
+      "waste_kernel:tcgetattr_v1",
+      "waste_kernel:tcsetattr_v1",
+      "waste_kernel:isatty_v1",
+      "waste_kernel:ioctl_v1",
+      "waste_kernel:tcgetpgrp_v1"
+    ],
+    "clone_rule": "Retain terminal/open-description identity and shared device state; copy descriptor membership and close-on-exec flags. Unsupported device operations retain their error."
+  },
+  "filesystem": {
+    "imports": [
+      "env:fstat",
+      "env:readdir_v1",
+      "env:read",
+      "env:write",
+      "waste_kernel:open_v1",
+      "waste_kernel:openat_v1",
+      "env:close",
+      "env:unlink",
+      "env:rmdir",
+      "waste_kernel:fsync_v1",
+      "waste_kernel:ftruncate_v1",
+      "waste_kernel:chdir",
+      "waste_kernel:getcwd",
+      "waste_kernel:fcntl_v1",
+      "waste_kernel:fcntl64_v1",
+      "waste_kernel:seek_v1",
+      "waste_kernel:pread_v1",
+      "waste_kernel:pwrite_v1",
+      "waste_kernel:pipe_v1",
+      "waste_kernel:linkat_v1",
+      "waste_kernel:fchdir_v1",
+      "waste_kernel:fchmodat_v1",
+      "waste_kernel:fadvise_v1",
+      "waste_kernel:fallocate_v1",
+      "waste_kernel:readlink_v1",
+      "waste_kernel:symlinkat_v1",
+      "waste_kernel:path_access_v1",
+      "waste_kernel:fstatat_v2",
+      "waste_kernel:realpath_v1",
+      "waste_kernel:io_result_v1"
+    ],
+    "clone_rule": "Kernel mutations finish before returning/yielding, and io_result_v1 publishes receipt completion in the same host call as its descriptor effect without retaining borrowed storage across scheduling. Clone pathname metadata and descriptor tables privately; retain inode data, status flags and pipe/terminal descriptions, rebase regular/directory wrappers. Regular/directory cursors currently copy privately across fork; dup aliases within a process share them. Clear child I/O waits. Caller-owned output buffers follow process COW memory."
+  },
+  "process": {
+    "imports": [
+      "env:_exit",
+      "env:fork",
+      "env:execve",
+      "env:waitpid",
+      "env:getpid",
+      "waste_kernel:getsid_v1",
+      "waste_kernel:getpgid_v1",
+      "waste_kernel:setsid_v1",
+      "waste_kernel:waitpid_until_v1",
+      "waste_kernel:waitid_v1",
+      "waste_kernel:exec_limits_v1",
+      "waste_kernel:spawn_v1",
+      "waste_kernel:abort_v1"
+    ],
+    "clone_rule": "Fork creates one caller and a private process graph with inherited process/group/session state and no child wait registration. Exec/spawn use explicit request ownership and transactional image publication; termination retires process resources. PID/task admission precedes snapshot publication."
+  },
+  "signals": {
+    "imports": [
+      "waste_kernel:sigaction_v1",
+      "waste_kernel:alarm_v1",
+      "waste_kernel:thread_sigmask_v1",
+      "waste_kernel:thread_kill_v1",
+      "waste_kernel:thread_sigwait_v1",
+      "waste_kernel:thread_sigwaitinfo_v1",
+      "waste_kernel:select_v1",
+      "waste_kernel:pselect_v1"
+    ],
+    "clone_rule": "Copy dispositions and calling-thread masks; clear process/thread pending queues, delivered-signal and kernel waits. Fork cancels only the child alarm. No vanished peer signal context migrates."
+  },
+  "memory": {
+    "imports": [
+      "env:msync",
+      "waste_kernel:shm_open_v1",
+      "waste_kernel:posix_madvise_v1",
+      "waste_kernel:probe_read32_v1",
+      "waste_kernel:memory_budget_v1"
+    ],
+    "clone_rule": "Clone private mappings through COW and retain explicit shared backing identity. Retain shared-memory namespace and file objects; copy mapping/region ownership and budgets. Checked probes retain no borrowed guest address across scheduling."
+  },
+  "clock-entropy-limits": {
+    "imports": [
+      "waste_kernel:realtime_v1",
+      "waste_kernel:clock_gettime_v1",
+      "waste_kernel:getrandom_v1",
+      "waste_kernel:getrlimit_v1",
+      "waste_kernel:setrlimit_v1",
+      "waste_kernel:setdtablesize_v1"
+    ],
+    "clone_rule": "Read host capabilities without guest-global scratch; copy process limits privately while retaining sandbox resource accounting. Clock/deadline waits do not migrate to the child. Unsupported capabilities keep explicit errors; remaining resource classes belong to R."
+  },
+  "callbacks": {
+    "imports": [
+      "waste_kernel:callback_retain_v1",
+      "waste_kernel:callback_retain_exit_v1",
+      "waste_kernel:callback_retain_dso_v1",
+      "waste_kernel:callback_publish_exit_v1",
+      "waste_kernel:callback_claim_exit_v1",
+      "waste_kernel:callback_release_v1",
+      "waste_kernel:thread_set_finalizer_v2"
+    ],
+    "clone_rule": "Copy stable code/home pin identities and rebind process engines. Guest admission serializes publication against fork; child repair drops vanished peer callback borrows before public close. Preserve caller dispatcher/version/reason and its active callbacks."
+  },
+  "threads": {
+    "imports": [
+      "waste_kernel:thread_create_v1",
+      "waste_kernel:thread_testcancel_v1",
+      "waste_kernel:thread_join_v1",
+      "waste_kernel:thread_detach_v1",
+      "waste_kernel:thread_self_v1",
+      "waste_kernel:thread_cancel_v1",
+      "waste_kernel:thread_cancel_state_v1",
+      "waste_kernel:thread_cancel_wait_v1",
+      "waste_kernel:thread_exit_v1",
+      "waste_kernel:thread_info_v1",
+      "waste_kernel:sched_yield_v1",
+      "waste_kernel:wait_word_v1",
+      "waste_kernel:wake_word_v1"
+    ],
+    "clone_rule": "Clone only selected caller execution, TLS/storage, cancellation state and committed termination reason; new kernel/atomic/join waits start empty. Peer storage/leases are excluded or repaired by their owner. Application synchronization objects retain caller obligations."
+  },
+  "loader": {
+    "imports": [
+      "waste_kernel:dlopen_v1",
+      "waste_kernel:dlsym_v2",
+      "waste_kernel:dlclose_v1"
+    ],
+    "clone_rule": "Refuse in-flight plans, hooks and teardown journals before fork: EAGAIN for foreign/abandoned work, EDEADLK for own active hook. Clone committed graph references and visibility privately, rebinding provider engines and TLS arenas."
+  },
+  "scalar": {
+    "imports": [
+      "waste_kernel:call_scalar_v1"
+    ],
+    "clone_rule": "Clone only caller-owned explicit scalar continuations and rebind their graph owners. No host C stack or JavaScript reference enters the child snapshot."
+  },
+  "bootstrap": {
+    "imports": [
+      "waste_kernel:startup_v1",
+      "waste_kernel:executable_path_v1"
+    ],
+    "clone_rule": "Bootstrap completes before thread publication; executable path and immutable image metadata follow the selected process namespace. Exec replaces that image transactionally."
+  }
+}

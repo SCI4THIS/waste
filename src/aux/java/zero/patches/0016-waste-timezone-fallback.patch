@@ -1,0 +1,14 @@
+--- a/src/java.base/unix/native/libjava/TimeZone_md.c
++++ b/src/java.base/unix/native/libjava/TimeZone_md.c
+@@ -340,6 +340,12 @@
+     free((void *) buf);
+     return tz;
+ }
++
++#elif defined(WASTE)
++static char *getPlatformTimeZoneID() {
++    /* WASTE has no host /etc/localtime; honor TZ or use deterministic GMT. */
++    return strdup("GMT");
++}
+ 
+ #elif defined(_AIX)

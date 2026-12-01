@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 "use strict";
-const {config, withConfig} = require("../runtime-config.cjs");
+const {config} = require("../runtime-config.cjs");
 const {treeVfs, packageVfs, stageVfs} = require("../vfs-package.cjs");
 // The production worker consumes exactly the native/export-probe contract.
 const assert = require("node:assert/strict");
@@ -26,8 +26,8 @@ let transitionEvidence = "";
 const suiteContext = vm.createContext({setTimeout, clearTimeout, performance,
   TextDecoder, TextEncoder, Uint8Array, DataView});
 const suiteSource = page.read("root/app/test-suite.js").toString();
-assert.equal(suiteSource, withConfig(fs.readFileSync("src/html-rt/src/test-suite.js", "utf8")),
-  "package contains the production suite controller");
+assert.equal(suiteSource, fs.readFileSync("src/vfs/root/app/test-suite.js", "utf8"),
+  "package contains the current VFS suite controller");
 vm.runInContext(suiteSource, suiteContext);
 const workerSource = page.read("root/app/worker.js").toString();
 const suite = new suiteContext.WasteTestSuite({wasmBytes:page.read("waste-wast.wasm"),
@@ -109,8 +109,8 @@ const wait = async predicate => {
   for (const event of scenario.events) {
     await wait(() => ready > previous && output.indexOf(event.after || "", consumed) >= 0 &&
       (event.pid === undefined || pid === event.pid) &&
-      (event.duringBatch ? [5] : [1, 2]).includes(waitKind));
-    assert((event.duringBatch ? [5] : [1, 2]).includes(waitKind));
+      (event.duringBatch ? [5] : [1, 2, 12]).includes(waitKind));
+    assert((event.duringBatch ? [5] : [1, 2, 12]).includes(waitKind));
     if (event.screen) screen.check(event.screen);
     if (event.pid !== undefined) assert.equal(pid, event.pid, output.slice(-4000));
     if (event.waitKind !== undefined) assert.equal(waitKind, event.waitKind);

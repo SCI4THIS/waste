@@ -1,0 +1,32 @@
+--- a/src/java.base/unix/native/libjava/ProcessImpl_md.c
++++ b/src/java.base/unix/native/libjava/ProcessImpl_md.c
+@@ -485,6 +485,7 @@
+ #ifdef __attribute_noinline__  /* See: sys/cdefs.h */
+ __attribute_noinline__
+ #endif
++#ifndef WASTE
+ 
+ /* vfork(2) is deprecated on Darwin */
+ #ifndef __APPLE__
+@@ -509,6 +510,7 @@
+     return resultPid;
+ }
+ #endif
++#endif /* !WASTE */
+ 
+ static pid_t
+ forkChild(ChildStuff *c) {
+@@ -655,8 +657,13 @@
+     switch (c->mode) {
+ /* vfork(2) is deprecated on Darwin*/
+       #ifndef __APPLE__
++      #ifdef WASTE
++      case MODE_VFORK:
++        return forkChild(c);
++      #else
+       case MODE_VFORK:
+         return vforkChild(c);
++      #endif
+       #endif
+       case MODE_FORK:
+         return forkChild(c);

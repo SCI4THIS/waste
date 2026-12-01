@@ -1,0 +1,20 @@
+--- a/make/common/modules/LauncherCommon.gmk
++++ b/make/common/modules/LauncherCommon.gmk
+@@ -125,6 +125,17 @@
+     endif
+   endif
+ 
++  # A WASTE executable embeds the VM and native JDK libraries. The module
++  # archives follow the upstream macOS static-launcher composition, without
++  # its platform frameworks.
++  ifeq ($(call isTargetOs, waste), true)
++    ifeq ($(STATIC_BUILD), true)
++      $1_LIBS += $$(shell $$(FIND) $$(SUPPORT_OUTPUTDIR)/modules_libs/java.base $$(SUPPORT_OUTPUTDIR)/modules_libs/java.desktop -name "*.a") \
++          $$(SUPPORT_OUTPUTDIR)/modules_libs/jdk.jdwp.agent/libdt_socket.a \
++          $$(SUPPORT_OUTPUTDIR)/modules_libs/jdk.jdwp.agent/libjdwp.a
++    endif
++  endif
++
+   ifeq ($(USE_EXTERNAL_LIBZ), true)
+     $1_LIBS += -lz
+   endif

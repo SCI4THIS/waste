@@ -1,0 +1,22 @@
+--- a/src/java.base/share/classes/jdk/internal/util/PlatformProps.java.template
++++ b/src/java.base/share/classes/jdk/internal/util/PlatformProps.java.template
+@@ -38 +38 @@
+-    static final boolean TARGET_OS_IS_LINUX   = "@@OPENJDK_TARGET_OS@@" == "linux";
++    static final boolean TARGET_OS_IS_LINUX   = "@@OPENJDK_TARGET_OS@@" == "linux" || "@@OPENJDK_TARGET_OS@@" == "waste";
+--- a/src/java.base/share/classes/jdk/internal/util/OperatingSystem.java
++++ b/src/java.base/share/classes/jdk/internal/util/OperatingSystem.java
+@@ -134 +134,4 @@
+-        return OperatingSystem.valueOf(PlatformProps.CURRENT_OS_STRING.toUpperCase(Locale.ROOT));
++        String os = PlatformProps.CURRENT_OS_STRING;
++        // WASTE provides the POSIX/Linux Java runtime personality.
++        if (os.equalsIgnoreCase("waste")) return LINUX;
++        return OperatingSystem.valueOf(os.toUpperCase(Locale.ROOT));
+--- a/src/java.base/unix/native/libjava/java_props_md.c
++++ b/src/java.base/unix/native/libjava/java_props_md.c
+@@ -414 +414,5 @@
+-        sprops.os_name = strdup(name.sysname);
++#ifdef WASTE
++        sprops.os_name = strdup("Linux");
++#else
++        sprops.os_name = strdup(name.sysname);
++#endif

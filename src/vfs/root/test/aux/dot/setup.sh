@@ -41,3 +41,11 @@ printf '%s\n' "$?" > /tmp/dot-format-status
 printf '%s\n' "$?" > /tmp/dot-missing-status
 /usr/bin/dot -V > /tmp/dot-version-out 2> /tmp/dot-version
 printf '%s\n' "$?" > /tmp/dot-version-status
+cat > /tmp/dot-html-input <<'GRAPH'
+digraph html_label {
+  node [shape=plaintext];
+  item [label=<<TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0"><TR><TD>PlantUML</TD><TD>Java &amp; Wasm</TD></TR></TABLE>>];
+}
+GRAPH
+/usr/bin/dot -Tsvg /tmp/dot-html-input > /tmp/dot-html-svg 2> /tmp/dot-html-error
+printf '%s\n' "$?" > /tmp/dot-html-status

@@ -1,0 +1,24 @@
+--- a/src/hotspot/share/classfile/classLoader.cpp
++++ b/src/hotspot/share/classfile/classLoader.cpp
+@@ -967,6 +967,13 @@
+ 
+ void ClassLoader::load_jimage_library() {
+   assert(JImageOpen == nullptr, "should not load jimage library twice");
++#ifdef WASTE
++  // The launcher statically links libjimage; bind its real entry points.
++  JImageOpen = JIMAGE_Open;
++  JImageClose = JIMAGE_Close;
++  JImageFindResource = JIMAGE_FindResource;
++  JImageGetResource = JIMAGE_GetResource;
++#else
+   char path[JVM_MAXPATHLEN];
+   char ebuf[1024];
+   void* handle = nullptr;
+@@ -981,6 +988,7 @@
+   JImageClose = CAST_TO_FN_PTR(JImageClose_t, dll_lookup(handle, "JIMAGE_Close", path));
+   JImageFindResource = CAST_TO_FN_PTR(JImageFindResource_t, dll_lookup(handle, "JIMAGE_FindResource", path));
+   JImageGetResource = CAST_TO_FN_PTR(JImageGetResource_t, dll_lookup(handle, "JIMAGE_GetResource", path));
++#endif
+ }
+ 
+ int ClassLoader::crc32(int crc, const char* buf, int len) {

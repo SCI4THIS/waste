@@ -44,6 +44,7 @@ static const char *resource_message(const waste_session *session) {
         case WASTE_RESOURCE_FILESYSTEM: return "guest filesystem byte limit exceeded";
         case WASTE_RESOURCE_PROCESSES: return "guest process slot limit exceeded";
         case WASTE_RESOURCE_INSTRUCTIONS: return "guest instruction limit exceeded";
+        case WASTE_RESOURCE_THREADS: return "guest thread slot limit exceeded";
         default: return "session output limit exceeded";
     }
 }
@@ -113,8 +114,12 @@ static int32_t capture(void *opaque, int32_t fd, const void *bytes, uint32_t siz
 
 static int32_t random_bytes(void *opaque, void *bytes, uint32_t length) {
     waste_session *session = opaque;
-    return session->options.random_bytes ? session->options.random_bytes(
-        session->options.host_context, bytes, length) : -POSIX_ENOSYS;
+    if (!session->options.random_bytes) return -POSIX_ENOSYS;
+    int32_t status = session->options.random_bytes(
+        session->options.host_context, bytes, length);
+    /* Public services return status; the internal POSIX platform returns a
+     * byte count. A successful zero must not become a spurious guest EIO. */
+    return status < 0 ? status : status == 0 ? (int32_t)length : -POSIX_EIO;
 }
 
 static const guest_posix_platform session_platform = {
@@ -170,9 +175,12 @@ static void complete(waste_session *session, uint32_t state, const char *message
     session->result.wait_ns = UINT64_MAX;
     snprintf(session->result.message, sizeof(session->result.message), "%s", message);
     /* Keep kernel contents available, but no process may run after completion. */
-    for (int i = 0; i < NATIVE_PROCESS_MAX; i++)
-        if (session->store.processes[i].used)
-            session->store.processes[i].capsule.state = NATIVE_PROCESS_EXITED;
+    for (int i = 0; i < NATIVE_PROCESS_MAX; i++) {
+        native_process *process = &session->store.processes[i];
+        if (!process->used) continue;
+        native_process_capsule_stop_threads(&process->capsule);
+        posix_kernel_cancel_all_waits(process->kernel);
+    }
 }
 
 void waste_session_options_init(waste_session_options *options) {
@@ -186,7 +194,7 @@ void waste_session_options_init(waste_session_options *options) {
     options->quantum_ms = EXECUTION_DEFAULT_PUMP_QUANTUM_MS;
     options->max_memory_pages = 2048;
     options->max_processes = NATIVE_PROCESS_MAX;
-    options->max_filesystem_bytes = VFS_MAX_BYTES;
+    options->max_filesystem_bytes = SESSION_DEFAULT_FILESYSTEM_BYTES;
 }
 
 exec_status waste_session_adapter_create(waste_session **out, exec_error *error) {
@@ -204,6 +212,31 @@ exec_status waste_session_adapter_create(waste_session **out, exec_error *error)
         return exec_fail(error, EXEC_ERROR_RESOURCE, "cannot initialize command session");
     }
     *out = session;
+    return EXEC_OK;
+}
+
+exec_status waste_session_adapter_set_memory_budget(waste_session *session,
+    uint32_t pages, exec_error *error) {
+    if (!session || !pages || pages > 32768 || session->store.execution_control.resources ||
+        session->driver.image_active)
+        return exec_fail(error, EXEC_ERROR_FORMAT, "invalid adapter memory budget");
+    session->resources.memory_limit = pages;
+    session->resources.file_limit = UINT64_MAX;
+    session->resources.process_limit = NATIVE_PROCESS_MAX;
+    session->resources.process_peak = 1;
+    session->store.execution_control.resources = &session->resources;
+    if (native_store_attach_thread_resources(&session->store))
+        return exec_fail(error, EXEC_ERROR_RESOURCE, "cannot account adapter thread resources");
+    session->store.spectest_memory.resources = &session->resources;
+    for (uint64_t i = 0; i < session->store.spectest_memory.pages; i++) {
+        exec_memory_page *page = session->store.spectest_memory.page_data ?
+            session->store.spectest_memory.page_data[i] : NULL;
+        if (!page) continue;
+        if (!waste_resource_reserve(&session->resources, WASTE_RESOURCE_MEMORY, 1))
+            return exec_fail(error, EXEC_ERROR_RESOURCE, "adapter memory budget is too small");
+        page->resources = &session->resources;
+    }
+    root_kernel(session)->resources = &session->resources;
     return EXEC_OK;
 }
 
@@ -233,7 +266,8 @@ waste_status waste_session_create(const waste_session_options *options,
     if (!options || options->record_size != sizeof(*options) ||
         options->abi_major != WASTE_SESSION_ABI_MAJOR ||
         options->abi_minor > WASTE_SESSION_ABI_MINOR ||
-        (options->required_features & ~WASTE_SESSION_FEATURES))
+        (options->required_features & ~(options->abi_minor >= 2 ? WASTE_SESSION_FEATURES :
+            options->abi_minor == 1 ? 31u : 15u)))
         return report(error, WASTE_ERROR_UNSUPPORTED, "incompatible session ABI or features");
     if (!options->monotonic_ns || !options->max_input_bytes ||
         options->max_input_bytes > NATIVE_SESSION_SOURCE_MAX_BYTES ||
@@ -253,8 +287,10 @@ waste_status waste_session_create(const waste_session_options *options,
     session->resources.file_limit = options->max_filesystem_bytes;
     session->resources.process_limit = options->max_processes;
     session->resources.process_peak = 1;
+    session->resources.thread_limit = NATIVE_PROCESS_MAX * POSIX_KERNEL_THREAD_MAX;
     session->resources.instruction_limit = options->max_instructions;
     session->store.execution_control.resources = &session->resources;
+    if (native_store_attach_thread_resources(&session->store)) goto failed;
     session->store.spectest_memory.resources = &session->resources;
     for (uint64_t i = 0; i < session->store.spectest_memory.pages; i++) {
         exec_memory_page *page = session->store.spectest_memory.page_data ?
@@ -464,6 +500,7 @@ waste_status waste_session_step(waste_session *session, waste_error *error) {
         int timed = native_process_driver_wait_timeout(&session->store, &deadline);
         session->result.state = WASTE_SESSION_WAITING;
         session->result.wait = execution.yield_reason == EXEC_YIELD_PUMP ? WASTE_SESSION_WAIT_PUMP :
+            execution.yield_reason == EXEC_YIELD_PARK ? WASTE_SESSION_WAIT_PARK :
             timed ? WASTE_SESSION_WAIT_TIMER : WASTE_SESSION_WAIT_INPUT;
         session->result.wait_ns = deadline;
         if (session->options.timeout_ms) {
@@ -474,6 +511,8 @@ waste_status waste_session_step(waste_session *session, waste_error *error) {
         }
         if (execution.yield_reason == EXEC_YIELD_HOST_IO) {
             complete(session, WASTE_SESSION_FAILED, "host operation is unavailable in command sessions");
+        } else if (execution.yield_reason == EXEC_YIELD_PARK && session->options.abi_minor < 2) {
+            complete(session, WASTE_SESSION_FAILED, "synchronization parking requires session ABI 1.2");
         }
     } else if (status == EXEC_ERROR_RESOURCE ||
                (status == EXEC_ERROR_EXIT && session->driver.completion_status == EXEC_ERROR_RESOURCE)) {
@@ -486,6 +525,10 @@ waste_status waste_session_step(waste_session *session, waste_error *error) {
         session->result.signal = (uint32_t)execution.signal;
         if (!execution.signal) session->result.exit_code = status == EXEC_OK ? 0 : execution.exit_code;
     } else complete(session, WASTE_SESSION_TRAPPED, execution.message);
+    /* A structured memory fault remains a trap, with its guest signal
+     * available to the embedding caller just as for signal termination. */
+    if (session->result.state == WASTE_SESSION_TRAPPED)
+        session->result.signal = (uint32_t)execution.signal;
     return report(error, WASTE_OK, "");
 }
 
@@ -505,6 +548,30 @@ waste_status waste_session_inspect(const waste_session *session, waste_session_r
     result->filesystem_bytes_peak = (uint32_t)session->resources.file_peak;
     result->processes_peak = session->resources.process_peak;
     result->instructions = session->resources.instructions;
+    return WASTE_OK;
+}
+
+waste_status waste_session_set_thread_limit(waste_session *session, uint32_t limit,
+        waste_error *error) {
+    if (!session || !limit || limit > NATIVE_PROCESS_MAX * POSIX_KERNEL_THREAD_MAX)
+        return report(error, WASTE_ERROR_MALFORMED, "invalid session thread limit");
+    if (session->result.state != WASTE_SESSION_CONFIGURING ||
+        session->store.execution_control.resources != &session->resources)
+        return report(error, WASTE_ERROR_UNSUPPORTED, "thread limit requires a configuring session");
+    if (limit < session->resources.thread_records)
+        return report(error, WASTE_ERROR_MALFORMED, "thread limit is below retained records");
+    session->resources.thread_limit = limit;
+    return report(error, WASTE_OK, "");
+}
+
+waste_status waste_session_thread_usage(const waste_session *session, uint32_t *retained,
+        uint32_t *peak, uint32_t *limit) {
+    if (!session || !retained || !peak || !limit) return WASTE_ERROR_MALFORMED;
+    if (session->store.execution_control.resources != &session->resources)
+        return WASTE_ERROR_UNSUPPORTED;
+    *retained = (uint32_t)session->resources.thread_records;
+    *peak = (uint32_t)session->resources.thread_peak;
+    *limit = (uint32_t)session->resources.thread_limit;
     return WASTE_OK;
 }
 

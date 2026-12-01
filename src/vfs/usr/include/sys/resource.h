@@ -5,7 +5,7 @@
 #include <sys/time.h>
 #include <waste/abi/resource.h>
 
-typedef long long rlim_t;
+typedef unsigned long long rlim_t;
 #define RLIM_INFINITY ((rlim_t)-1)
 struct rlimit { rlim_t rlim_cur; rlim_t rlim_max; };
 /* Wasm32 time64 timestamps and 32-bit counters; never a host struct rusage. */
@@ -16,20 +16,26 @@ struct rusage {
   long ru_msgsnd, ru_msgrcv, ru_nsignals, ru_nvcsw, ru_nivcsw;
 };
 
-#define RLIMIT_CPU 0
-#define RLIMIT_FSIZE 1
-#define RLIMIT_DATA 2
-#define RLIMIT_STACK 3
-#define RLIMIT_CORE 4
-#define RLIMIT_RSS 5
-#define RLIMIT_NOFILE 7
-#define RLIMIT_AS 9
+#define RLIMIT_CPU WASTE_RLIMIT_CPU
+#define RLIMIT_FSIZE WASTE_RLIMIT_FSIZE
+#define RLIMIT_DATA WASTE_RLIMIT_DATA
+#define RLIMIT_STACK WASTE_RLIMIT_STACK
+#define RLIMIT_CORE WASTE_RLIMIT_CORE
+#define RLIMIT_RSS WASTE_RLIMIT_RSS
+#define RLIMIT_NPROC WASTE_RLIMIT_NPROC
+#define RLIMIT_NOFILE WASTE_RLIMIT_NOFILE
+#define RLIMIT_AS WASTE_RLIMIT_AS
 #define RUSAGE_SELF WASTE_RUSAGE_SELF
 #define RUSAGE_CHILDREN WASTE_RUSAGE_CHILDREN
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* NOFILE, NPROC, STACK, FSIZE, DATA, AS, RSS and CORE are enforced
+ * process-owned limits: CORE defaults to 0/0 because core files are never
+ * produced and raising its maximum fails EPERM. CPU returns ENOSYS because
+ * guest CPU accounting is unavailable; unknown selectors return EINVAL
+ * without accessing the buffer. */
 int getrlimit(int, struct rlimit *);
 int setrlimit(int, const struct rlimit *);
 /* CPU accounting is unavailable: valid selectors return -1/ENOSYS without

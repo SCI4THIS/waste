@@ -1,0 +1,16 @@
+--- a/make/common/NativeCompilation.gmk
++++ b/make/common/NativeCompilation.gmk
+@@ -54,6 +54,12 @@ define GetSymbols
+   else \
++    if [ "$(OPENJDK_TARGET_OS)" = "waste" ]; then \
++      $(ECHO) "Getting Wasm symbols from nm"; \
++      $(NM) $(NMFLAGS) -g --defined-only $$($1_TARGET) | \
++          $(AWK) 'NF >= 2 { print $$NF }' > $$(@D)/$$(basename $$(@F)).symbols; \
++    else \
+     $(ECHO) "Getting symbols from nm"; \
+     $(NM) $(NMFLAGS) -m $$($1_TARGET) | $(GREP)  "__TEXT" | \
+         $(EGREP) -v "non-external|private extern|__TEXT,__eh_frame" | \
+         $(SED) -e  's/.* //' > $$(@D)/$$(basename $$(@F)).symbols; \
++    fi; \
+   fi
+ endef

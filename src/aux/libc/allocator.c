@@ -11,13 +11,27 @@
  */
 
 #include "include/helper.h"
+#include "include/mutation.h"
+#include "include/environment.h"
+#ifdef WASTE_SHARED_MEMORY_V1
+#include <pthread.h>
+#include <waste/wait.h>
+static pthread_mutex_t heap_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 void waste_exit_reset(void);
+void waste_stdio_reset(void);
+void waste_locale_reset(void);
+void waste_identity_reset(void);
 
 /* ---- internal state --------------------------------------------------- */
 
 static i32 initialized;
+#ifdef WASTE_SHARED_MEMORY_V1
+static _Thread_local i32 thread_errno;
+#else
 static i32 errno_address;
+#endif
 static i32 heap_base;
 static i32 program_break;
 static i32 free_head;
@@ -30,12 +44,50 @@ static inline i32 align16(i32 value) {
 }
 
 static void set_errno(i32 value) {
-    if (!errno_address) return;
-    *(i32 *)(u32)errno_address = value;
+    i32 *location = __errno_location();
+    if (location) *location = value;
+}
+
+static int heap_enter(void) {
+#ifdef WASTE_SHARED_MEMORY_V1
+    if (!initialized) { set_errno(22); return 0; }
+    for (;;) {
+        int status = waste_kernel_mutation_enter_v1();
+        if (status < 0) { set_errno(-status); return 0; }
+        status = pthread_mutex_trylock(&heap_mutex);
+        if (!status) return 1;
+        if (waste_kernel_mutation_leave_v1()) __builtin_trap();
+        if (status != EBUSY) { set_errno(status); return 0; }
+        /* Register waits outside the mutation scope. Entering before trylock
+         * closes the lock-publication window against caught signal handlers. */
+        status = waste_wait_word(&heap_mutex._state, 1, WASTE_WAIT_CLOCK_NONE, 0);
+        if (status && status != -EAGAIN && status != -EINTR) { set_errno(-status); return 0; }
+    }
+#else
+    return 1;
+#endif
+}
+
+#ifdef WASTE_SHARED_MEMORY_V1
+void __waste_mutex_after_fork(pthread_mutex_t *, pthread_t)
+    __attribute__((visibility("hidden")));
+void __waste_allocator_after_fork(pthread_t survivor) {
+    __waste_mutex_after_fork(&heap_mutex, survivor);
+}
+#endif
+
+static void heap_leave(void) {
+#ifdef WASTE_SHARED_MEMORY_V1
+    if (pthread_mutex_unlock(&heap_mutex) || waste_kernel_mutation_leave_v1()) __builtin_trap();
+#endif
 }
 
 i32 *__errno_location(void) {
+#ifdef WASTE_SHARED_MEMORY_V1
+    return &thread_errno;
+#else
     return (i32 *)(u32)errno_address;
+#endif
 }
 
 /* Read a 32-bit value at address a. */
@@ -50,7 +102,7 @@ static i32 ensure_capacity(i32 end) {
         u64 bound = (u64)(u32)__builtin_wasm_memory_size(0) * 65536ULL;
         if (bound >= (u64)(u32)end)
             return 1;
-        if (__builtin_wasm_memory_grow(0, 1) == -1) {
+        if (__builtin_wasm_memory_grow(0, 1) == (size_t)-1) {
             set_errno(12); /* ENOMEM */
             return 0;
         }
@@ -59,23 +111,34 @@ static i32 ensure_capacity(i32 end) {
 }
 
 i32 waste_allocator_init(i32 base) {
+#ifdef WASTE_SHARED_MEMORY_V1
+    /* Startup is serialized before constructors/worker entry. Never reset a
+     * live shared heap through a repeated bootstrap call. */
+    if (initialized) { set_errno(22); return 0; }
+#endif
     i32 err = (base + 3) & ~3;
     i32 first = align16(err + 4);
     if (first < base) return 0;
     if (!ensure_capacity(first)) return 0;
+#ifndef WASTE_SHARED_MEMORY_V1
     errno_address = err;
+#endif
     heap_base = first;
     program_break = first;
     free_head = 0;
     grow_calls = 0;
-    st32(errno_address, 0);
+    *__errno_location() = 0;
     initialized = 1;
     waste_exit_reset();
+    waste_stdio_reset();
+    waste_environment_reset();
+    waste_locale_reset();
+    waste_identity_reset();
     return 1;
 }
 
 /* sbrk — returns the previous break or -1 on failure. */
-i32 sbrk(i32 increment) {
+static i32 sbrk_unlocked(i32 increment) {
     if (!initialized) {
         set_errno(22); /* EINVAL */
         return -1;
@@ -165,7 +228,7 @@ static void release_block(i32 block) {
 
 /* ---- public API ------------------------------------------------------- */
 
-void *malloc(size_t requested_sz) {
+static void *malloc_unlocked(size_t requested_sz) {
     if (!initialized) { set_errno(22); return (void *)0; }
     /* Round before narrowing: SIZE_MAX-near requests must not wrap to a
      * small successful allocation or enter signed block-size arithmetic. */
@@ -198,7 +261,7 @@ void *malloc(size_t requested_sz) {
         return (void *)0;
     }
     i32 aligned_break = align16(program_break);
-    i32 old_break = sbrk(aligned_break - program_break + total);
+    i32 old_break = sbrk_unlocked(aligned_break - program_break + total);
     if (old_break == -1) return (void *)0;
     write_block(aligned_break, total, 1);
     return (void *)(u32)(aligned_break + 16);
@@ -208,13 +271,13 @@ void *malloc(size_t requested_sz) {
  * padding into reusable boundary-tag blocks instead of hiding a base pointer
  * in user bytes; free, realloc and coalescing then use their usual paths. */
 static void *allocate_aligned(size_t alignment, size_t size) {
-    if (alignment <= 16) return malloc(size);
+    if (alignment <= 16) return malloc_unlocked(size);
     u64 reserve = (u64)size + alignment + 32;
     if (reserve > 0x7ffffff0ULL - 35) {
         set_errno(12);
         return (void *)0;
     }
-    void *raw = malloc((size_t)reserve);
+    void *raw = malloc_unlocked((size_t)reserve);
     if (!raw) return (void *)0;
     i32 block = (i32)(u32)raw - 16;
     i32 original_size = ld32(block) & ~1;
@@ -245,21 +308,26 @@ void *aligned_alloc(size_t alignment, size_t size) {
         set_errno(22);
         return (void *)0;
     }
-    return allocate_aligned(alignment, size);
+    if (!heap_enter()) return (void *)0;
+    void *result = allocate_aligned(alignment, size);
+    heap_leave();
+    return result;
 }
 
 int posix_memalign(void **result, size_t alignment, size_t size) {
     if (!result || alignment < sizeof(void *) || (alignment & (alignment - 1)))
         return 22;
-    i32 saved_errno = errno_address ? ld32(errno_address) : 0;
-    void *memory = allocate_aligned(alignment, size);
+    i32 saved_errno = __errno_location() ? *__errno_location() : 0;
+    int entered = heap_enter();
+    void *memory = entered ? allocate_aligned(alignment, size) : (void *)0;
+    if (entered) heap_leave();
     set_errno(saved_errno);
     if (!memory) return 12;
     *result = memory;
     return 0;
 }
 
-void free(void *ptr) {
+static void free_unlocked(void *ptr) {
     if (!ptr) return;
     i32 pointer = (i32)(u32)ptr;
     i32 block = pointer - 16;
@@ -277,27 +345,69 @@ void *calloc(size_t count, size_t size) {
     return ptr;
 }
 
-void *realloc(void *ptr, size_t requested_sz) {
+static void *realloc_unlocked(void *ptr, size_t requested_sz) {
     i32 requested = (i32)requested_sz;
-    if (!ptr) return malloc(requested_sz);
-    if (requested == 0) { free(ptr); return (void *)0; }
+    if (!ptr) return malloc_unlocked(requested_sz);
+    if (requested == 0) { free_unlocked(ptr); return (void *)0; }
     i32 pointer = (i32)(u32)ptr;
     i32 block = pointer - 16;
     i32 old_capacity = (ld32(block) & ~1) - 20;
-    void *replacement = malloc(requested_sz);
+    void *replacement = malloc_unlocked(requested_sz);
     if (!replacement) return (void *)0;
     i32 copy_size = old_capacity < requested ? old_capacity : requested;
     __builtin_memcpy(replacement, ptr, (size_t)copy_size);
-    free(ptr);
+    free_unlocked(ptr);
     return replacement;
 }
 
 i32 waste_malloc_usable_size(i32 pointer) {
     if (!pointer) return 0;
-    return (ld32(pointer - 16) & ~1) - 20;
+    if (!heap_enter()) return 0;
+    i32 result = (ld32(pointer - 16) & ~1) - 20;
+    heap_leave();
+    return result;
 }
 
-i32 waste_heap_base(void) { return heap_base; }
-i32 waste_heap_end(void) { return program_break; }
+i32 sbrk(i32 increment) {
+    if (!heap_enter()) return -1;
+    i32 result = sbrk_unlocked(increment);
+    heap_leave();
+    return result;
+}
+void *malloc(size_t size) {
+    if (!heap_enter()) return (void *)0;
+    void *result = malloc_unlocked(size);
+    heap_leave();
+    return result;
+}
+void free(void *pointer) {
+    if (!pointer || !heap_enter()) return;
+    free_unlocked(pointer);
+    heap_leave();
+}
+void *realloc(void *pointer, size_t size) {
+    if (!heap_enter()) return (void *)0;
+    void *result = realloc_unlocked(pointer, size);
+    heap_leave();
+    return result;
+}
+
+i32 waste_heap_base(void) {
+    if (!heap_enter()) return 0;
+    i32 result = heap_base;
+    heap_leave();
+    return result;
+}
+i32 waste_heap_end(void) {
+    if (!heap_enter()) return 0;
+    i32 result = program_break;
+    heap_leave();
+    return result;
+}
 i32 waste_memory_pages(void) { return __builtin_wasm_memory_size(0); }
-i32 waste_memory_grow_calls(void) { return grow_calls; }
+i32 waste_memory_grow_calls(void) {
+    if (!heap_enter()) return 0;
+    i32 result = grow_calls;
+    heap_leave();
+    return result;
+}

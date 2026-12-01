@@ -1,0 +1,5 @@
+--- a/make/modules/java.base/Lib.gmk
++++ b/make/modules/java.base/Lib.gmk
+@@ -178,1 +178,1 @@
+-      $(SUPPORT_OUTPUTDIR)/modules_libs/java.base/server/$(LIBRARY_PREFIX)jvm.symbols \
++      $(SUPPORT_OUTPUTDIR)/modules_libs/java.base/$(JVM_VARIANT_MAIN)/$(LIBRARY_PREFIX)jvm.symbols \

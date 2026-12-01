@@ -188,7 +188,7 @@ static void test_handler_mask_round_trip(void) {
     posix_sigset decoded;
     CHECK(posix_kernel_signal_get_action_mask(kernel, 2, &decoded) == 0 &&
           mask_has(&decoded, 15), "handler mask round trip failed");
-    CHECK(posix_kernel_signal_enter_handler(kernel, 2, &saved) == 0,
+    CHECK(posix_kernel_signal_enter_handler(kernel, 2, NULL, &saved) == 0,
           "enter handler failed");
     posix_kernel_get_signal_mask(kernel, &current);
     CHECK(mask_has(&current, 2) && mask_has(&current, 15),

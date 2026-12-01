@@ -22,6 +22,24 @@ typedef struct {
 int wast_simd_lookup(const char *name, wast_simd_info *info);
 int wast_simd_get_info(uint32_t opcode, wast_simd_info *info);
 
+typedef enum {
+    WASM_ATOMIC_NOTIFY, WASM_ATOMIC_WAIT, WASM_ATOMIC_FENCE,
+    WASM_ATOMIC_LOAD, WASM_ATOMIC_STORE, WASM_ATOMIC_ADD, WASM_ATOMIC_SUB,
+    WASM_ATOMIC_AND, WASM_ATOMIC_OR, WASM_ATOMIC_XOR, WASM_ATOMIC_XCHG,
+    WASM_ATOMIC_CMPXCHG
+} wasm_atomic_kind;
+
+typedef struct {
+    uint32_t opcode;
+    wasm_atomic_kind kind;
+    uint8_t value_type;
+    uint8_t width;
+    uint8_t natural_alignment;
+} wasm_atomic_info;
+
+int wast_atomic_lookup(const char *name, wasm_atomic_info *info);
+int wasm_atomic_get_info(uint32_t opcode, wasm_atomic_info *info);
+
 /* ---- Unified opcode metadata ---- */
 
 typedef enum {

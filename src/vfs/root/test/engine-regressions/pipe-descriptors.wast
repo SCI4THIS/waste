@@ -1,6 +1,6 @@
 ;; Guest counterparts of the pipe/descriptor checks in posix-kernel.c.
 ;; Descriptor selectors: 0 reader, 1 writer, 2 duplicate, 3 target fd 10,
-;; 4 last closed reader, 5 closed fd 50, 6 invalid -1, 7 out-of-range 64.
+;; 4 last closed reader, 5 closed fd 50, 6 invalid -1, 7 out-of-range 256.
 ;; Raw HUP/ERR flags, OFD ownership and deterministic capacity remain C gates.
 ;; Pipes default to blocking. Only explicitly nonblocking I/O returns EAGAIN;
 ;; blocking waits require the full process driver, tested in scheduling WAST.
@@ -34,7 +34,7 @@
     (if (i32.eq (local.get $which) (i32.const 4)) (then (return (global.get $reader))))
     (if (i32.eq (local.get $which) (i32.const 5)) (then (return (i32.const 50))))
     (if (i32.eq (local.get $which) (i32.const 6)) (then (return (i32.const -1))))
-    (i32.const 64))
+    (i32.const 256))
   (func (export "pipe") (result i32) (local $result i32)
     (local.set $result (call $pipe (i32.const 16)))
     (global.set $reader (i32.load (i32.const 16)))

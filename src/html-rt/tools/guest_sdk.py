@@ -94,8 +94,9 @@ def prepare(repo, output, library=None, ncurses_build=None):
                                                        "push_macro/pop_macro", "GNU attributes",
                                                        "enforced unavailable declarations", "__builtin_trap"]),
                     abi=dict(pointer=4, int=4, long=4, long_long=8, time_t=8, off_t=4,
+                             off64_t=8, off_t_largefile=8, flock_largefile=32, path_max=256,
                              stat=128, dirent=280, termios=60, timespec=16,
-                             FILE="opaque", mmap_offset="signed i64 import (not off_t)"),
+                             FILE="opaque", mmap_offset="signed i64 import, independent of off_t profile"),
                     ncurses=dict(revision=revision, boolean="unsigned, 4 bytes",
                                  configuration_sha256=sha(ncurses / "ncurses_cfg.h"),
                                  library_sha256=sha(library or repo / "src/vfs/lib/libncurses.so.wasm")),
@@ -110,7 +111,7 @@ def prepare(repo, output, library=None, ncurses_build=None):
     # Check declarations against the current providers during this explicit
     # SDK operation; the report is a build artifact, not a freshness ledger.
     from guest_providers import inspect_sdk
-    report = inspect_sdk(repo, output, manifest, library)
+    report = inspect_sdk(repo, output, manifest, library, provider_root=repo / "src/vfs")
     (output / "provider-report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     manifest["status"] = "guest ABI checked at generation; current compatibility is tested explicitly"
     manifest["scope"] = "Target assumptions and header origins; not full ISO C/POSIX conformance."
@@ -135,4 +136,6 @@ def audit(root):
             entry_role = "sdk-ncurses" if relative.removeprefix("usr/include/") in GENERATED_PUBLIC else role
             headers.append(dict(path="/" + relative, role=entry_role))
     manifest["headers"] = headers
+    manifest["abi"].update(off64_t=8, off_t_largefile=8, flock_largefile=32, path_max=256,
+                           mmap_offset="signed i64 import, independent of off_t profile")
     return manifest

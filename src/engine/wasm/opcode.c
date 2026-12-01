@@ -474,7 +474,7 @@ static const wasm_opcode_info wasm_opcode_table[256] = {
     /* 0xfb GC prefix     */ { C, 0, 0, 0, 0, 0 },
     /* 0xfc misc prefix   */ { C, 0, 0, 0, 0, 0 },
     /* 0xfd SIMD prefix   */ { C, 0, 0, 0, 0, 0 },
-    /* 0xfe              */ { X, 0, 0, 0, 0, 0 },
+    /* 0xfe              */ { C, 0, 0, 0, 0, 0 },
     /* 0xff              */ { X, 0, 0, 0, 0, 0 },
 };
 
@@ -512,4 +512,95 @@ const wasm_opcode_info *wasm_opcode_get_info(uint32_t opcode) {
 const wasm_opcode_info *wasm_opcode_fc_get_info(uint32_t sub_opcode) {
     if (sub_opcode > 7) return NULL;
     return &wasm_opcode_fc_table[sub_opcode];
+}
+
+/* Standard 0xfe sequentially consistent atomics. One table owns spelling,
+ * opcode, packed width and operand shape for text, binary and execution. */
+static const struct {
+    const char *name;
+    wasm_atomic_info info;
+} atomic_names[] = {
+    {"memory.atomic.notify", {0x00, WASM_ATOMIC_NOTIFY, WASM_VALTYPE_I32, 4, 2}},
+    {"memory.atomic.wait32", {0x01, WASM_ATOMIC_WAIT, WASM_VALTYPE_I32, 4, 2}},
+    {"memory.atomic.wait64", {0x02, WASM_ATOMIC_WAIT, WASM_VALTYPE_I64, 8, 3}},
+    {"atomic.fence", {0x03, WASM_ATOMIC_FENCE, WASM_VALTYPE_I32, 0, 0}},
+    {"i32.atomic.load", {0x10, WASM_ATOMIC_LOAD, WASM_VALTYPE_I32, 4, 2}},
+    {"i64.atomic.load", {0x11, WASM_ATOMIC_LOAD, WASM_VALTYPE_I64, 8, 3}},
+    {"i32.atomic.load8_u", {0x12, WASM_ATOMIC_LOAD, WASM_VALTYPE_I32, 1, 0}},
+    {"i32.atomic.load16_u", {0x13, WASM_ATOMIC_LOAD, WASM_VALTYPE_I32, 2, 1}},
+    {"i64.atomic.load8_u", {0x14, WASM_ATOMIC_LOAD, WASM_VALTYPE_I64, 1, 0}},
+    {"i64.atomic.load16_u", {0x15, WASM_ATOMIC_LOAD, WASM_VALTYPE_I64, 2, 1}},
+    {"i64.atomic.load32_u", {0x16, WASM_ATOMIC_LOAD, WASM_VALTYPE_I64, 4, 2}},
+    {"i32.atomic.store", {0x17, WASM_ATOMIC_STORE, WASM_VALTYPE_I32, 4, 2}},
+    {"i64.atomic.store", {0x18, WASM_ATOMIC_STORE, WASM_VALTYPE_I64, 8, 3}},
+    {"i32.atomic.store8", {0x19, WASM_ATOMIC_STORE, WASM_VALTYPE_I32, 1, 0}},
+    {"i32.atomic.store16", {0x1a, WASM_ATOMIC_STORE, WASM_VALTYPE_I32, 2, 1}},
+    {"i64.atomic.store8", {0x1b, WASM_ATOMIC_STORE, WASM_VALTYPE_I64, 1, 0}},
+    {"i64.atomic.store16", {0x1c, WASM_ATOMIC_STORE, WASM_VALTYPE_I64, 2, 1}},
+    {"i64.atomic.store32", {0x1d, WASM_ATOMIC_STORE, WASM_VALTYPE_I64, 4, 2}},
+    {"i32.atomic.rmw.add", {0x1e, WASM_ATOMIC_ADD, WASM_VALTYPE_I32, 4, 2}},
+    {"i64.atomic.rmw.add", {0x1f, WASM_ATOMIC_ADD, WASM_VALTYPE_I64, 8, 3}},
+    {"i32.atomic.rmw8.add_u", {0x20, WASM_ATOMIC_ADD, WASM_VALTYPE_I32, 1, 0}},
+    {"i32.atomic.rmw16.add_u", {0x21, WASM_ATOMIC_ADD, WASM_VALTYPE_I32, 2, 1}},
+    {"i64.atomic.rmw8.add_u", {0x22, WASM_ATOMIC_ADD, WASM_VALTYPE_I64, 1, 0}},
+    {"i64.atomic.rmw16.add_u", {0x23, WASM_ATOMIC_ADD, WASM_VALTYPE_I64, 2, 1}},
+    {"i64.atomic.rmw32.add_u", {0x24, WASM_ATOMIC_ADD, WASM_VALTYPE_I64, 4, 2}},
+    {"i32.atomic.rmw.sub", {0x25, WASM_ATOMIC_SUB, WASM_VALTYPE_I32, 4, 2}},
+    {"i64.atomic.rmw.sub", {0x26, WASM_ATOMIC_SUB, WASM_VALTYPE_I64, 8, 3}},
+    {"i32.atomic.rmw8.sub_u", {0x27, WASM_ATOMIC_SUB, WASM_VALTYPE_I32, 1, 0}},
+    {"i32.atomic.rmw16.sub_u", {0x28, WASM_ATOMIC_SUB, WASM_VALTYPE_I32, 2, 1}},
+    {"i64.atomic.rmw8.sub_u", {0x29, WASM_ATOMIC_SUB, WASM_VALTYPE_I64, 1, 0}},
+    {"i64.atomic.rmw16.sub_u", {0x2a, WASM_ATOMIC_SUB, WASM_VALTYPE_I64, 2, 1}},
+    {"i64.atomic.rmw32.sub_u", {0x2b, WASM_ATOMIC_SUB, WASM_VALTYPE_I64, 4, 2}},
+    {"i32.atomic.rmw.and", {0x2c, WASM_ATOMIC_AND, WASM_VALTYPE_I32, 4, 2}},
+    {"i64.atomic.rmw.and", {0x2d, WASM_ATOMIC_AND, WASM_VALTYPE_I64, 8, 3}},
+    {"i32.atomic.rmw8.and_u", {0x2e, WASM_ATOMIC_AND, WASM_VALTYPE_I32, 1, 0}},
+    {"i32.atomic.rmw16.and_u", {0x2f, WASM_ATOMIC_AND, WASM_VALTYPE_I32, 2, 1}},
+    {"i64.atomic.rmw8.and_u", {0x30, WASM_ATOMIC_AND, WASM_VALTYPE_I64, 1, 0}},
+    {"i64.atomic.rmw16.and_u", {0x31, WASM_ATOMIC_AND, WASM_VALTYPE_I64, 2, 1}},
+    {"i64.atomic.rmw32.and_u", {0x32, WASM_ATOMIC_AND, WASM_VALTYPE_I64, 4, 2}},
+    {"i32.atomic.rmw.or", {0x33, WASM_ATOMIC_OR, WASM_VALTYPE_I32, 4, 2}},
+    {"i64.atomic.rmw.or", {0x34, WASM_ATOMIC_OR, WASM_VALTYPE_I64, 8, 3}},
+    {"i32.atomic.rmw8.or_u", {0x35, WASM_ATOMIC_OR, WASM_VALTYPE_I32, 1, 0}},
+    {"i32.atomic.rmw16.or_u", {0x36, WASM_ATOMIC_OR, WASM_VALTYPE_I32, 2, 1}},
+    {"i64.atomic.rmw8.or_u", {0x37, WASM_ATOMIC_OR, WASM_VALTYPE_I64, 1, 0}},
+    {"i64.atomic.rmw16.or_u", {0x38, WASM_ATOMIC_OR, WASM_VALTYPE_I64, 2, 1}},
+    {"i64.atomic.rmw32.or_u", {0x39, WASM_ATOMIC_OR, WASM_VALTYPE_I64, 4, 2}},
+    {"i32.atomic.rmw.xor", {0x3a, WASM_ATOMIC_XOR, WASM_VALTYPE_I32, 4, 2}},
+    {"i64.atomic.rmw.xor", {0x3b, WASM_ATOMIC_XOR, WASM_VALTYPE_I64, 8, 3}},
+    {"i32.atomic.rmw8.xor_u", {0x3c, WASM_ATOMIC_XOR, WASM_VALTYPE_I32, 1, 0}},
+    {"i32.atomic.rmw16.xor_u", {0x3d, WASM_ATOMIC_XOR, WASM_VALTYPE_I32, 2, 1}},
+    {"i64.atomic.rmw8.xor_u", {0x3e, WASM_ATOMIC_XOR, WASM_VALTYPE_I64, 1, 0}},
+    {"i64.atomic.rmw16.xor_u", {0x3f, WASM_ATOMIC_XOR, WASM_VALTYPE_I64, 2, 1}},
+    {"i64.atomic.rmw32.xor_u", {0x40, WASM_ATOMIC_XOR, WASM_VALTYPE_I64, 4, 2}},
+    {"i32.atomic.rmw.xchg", {0x41, WASM_ATOMIC_XCHG, WASM_VALTYPE_I32, 4, 2}},
+    {"i64.atomic.rmw.xchg", {0x42, WASM_ATOMIC_XCHG, WASM_VALTYPE_I64, 8, 3}},
+    {"i32.atomic.rmw8.xchg_u", {0x43, WASM_ATOMIC_XCHG, WASM_VALTYPE_I32, 1, 0}},
+    {"i32.atomic.rmw16.xchg_u", {0x44, WASM_ATOMIC_XCHG, WASM_VALTYPE_I32, 2, 1}},
+    {"i64.atomic.rmw8.xchg_u", {0x45, WASM_ATOMIC_XCHG, WASM_VALTYPE_I64, 1, 0}},
+    {"i64.atomic.rmw16.xchg_u", {0x46, WASM_ATOMIC_XCHG, WASM_VALTYPE_I64, 2, 1}},
+    {"i64.atomic.rmw32.xchg_u", {0x47, WASM_ATOMIC_XCHG, WASM_VALTYPE_I64, 4, 2}},
+    {"i32.atomic.rmw.cmpxchg", {0x48, WASM_ATOMIC_CMPXCHG, WASM_VALTYPE_I32, 4, 2}},
+    {"i64.atomic.rmw.cmpxchg", {0x49, WASM_ATOMIC_CMPXCHG, WASM_VALTYPE_I64, 8, 3}},
+    {"i32.atomic.rmw8.cmpxchg_u", {0x4a, WASM_ATOMIC_CMPXCHG, WASM_VALTYPE_I32, 1, 0}},
+    {"i32.atomic.rmw16.cmpxchg_u", {0x4b, WASM_ATOMIC_CMPXCHG, WASM_VALTYPE_I32, 2, 1}},
+    {"i64.atomic.rmw8.cmpxchg_u", {0x4c, WASM_ATOMIC_CMPXCHG, WASM_VALTYPE_I64, 1, 0}},
+    {"i64.atomic.rmw16.cmpxchg_u", {0x4d, WASM_ATOMIC_CMPXCHG, WASM_VALTYPE_I64, 2, 1}},
+    {"i64.atomic.rmw32.cmpxchg_u", {0x4e, WASM_ATOMIC_CMPXCHG, WASM_VALTYPE_I64, 4, 2}},
+};
+
+int wasm_atomic_get_info(uint32_t opcode, wasm_atomic_info *info) {
+    if (opcode > 3 && (opcode < 0x10 || opcode > 0x4e)) return 0;
+    uint32_t index = opcode <= 3 ? opcode : opcode - 12;
+    if (info) *info = atomic_names[index].info;
+    return 1;
+}
+
+int wast_atomic_lookup(const char *name, wasm_atomic_info *info) {
+    for (size_t i = 0; i < sizeof(atomic_names) / sizeof(*atomic_names); i++)
+        if (!strcmp(atomic_names[i].name, name)) {
+            if (info) *info = atomic_names[i].info;
+            return 1;
+        }
+    return 0;
 }

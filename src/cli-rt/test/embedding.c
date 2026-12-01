@@ -184,9 +184,32 @@ static void trap(void) {
     waste_session *session = create(0);
     CHECK(waste_session_put_file(session, "/work/trap.wasm", module, sizeof(module), 0755, &error) == WASTE_OK);
     CHECK(waste_session_start(session, "/work/trap.wasm", NULL, 0, NULL, 0, &error) == WASTE_OK);
-    CHECK(run(session).state == WASTE_SESSION_TRAPPED);
+    waste_session_result result = run(session);
+    CHECK(result.state == WASTE_SESSION_TRAPPED && !result.signal);
     uint32_t copied;
     CHECK(waste_session_copy_output(session, 1, UINT32_MAX, NULL, 0, &copied, &error) == WASTE_ERROR_MALFORMED);
+    waste_session_delete(&session);
+}
+static void file_memory_fault(void) {
+    /* _start opens /work/empty, maps its empty page shared, then loads a byte.
+     * Imports are env.open(i32,i32,i32)->i32 and
+     * env.mmap(i32,i32,i32,i32,i32,i64)->i32. No libc or parser is involved. */
+    const uint8_t module[] = {
+        0,97,115,109,1,0,0,0,1,21,3,96,3,127,127,127,1,127,96,6,127,
+        127,127,127,127,126,1,127,96,0,0,2,23,2,3,101,110,118,4,111,
+        112,101,110,0,0,3,101,110,118,4,109,109,97,112,0,1,3,2,1,2,
+        5,3,1,0,1,7,10,1,6,95,115,116,97,114,116,0,2,10,33,1,31,0,
+        65,0,65,128,128,4,65,1,65,1,65,128,8,65,194,0,65,128,3,16,
+        0,66,0,16,1,45,0,0,26,11,11,19,1,0,65,128,8,11,12,47,119,
+        111,114,107,47,101,109,112,116,121,0
+    };
+    waste_session *session = create(0);
+    CHECK(waste_session_put_file(session, "/work/file-fault.wasm", module, sizeof(module), 0755, &error) == WASTE_OK);
+    CHECK(waste_session_start(session, "/work/file-fault.wasm", NULL, 0, NULL, 0, &error) == WASTE_OK);
+    waste_session_result result = run(session);
+    CHECK(result.state == WASTE_SESSION_TRAPPED);
+    CHECK(strstr(result.message, "past end of file mapping") != NULL);
+    CHECK(result.signal == 7); /* Guest SIGBUS, independent of host numbering. */
     waste_session_delete(&session);
 }
 static void cancellation(void) {
@@ -306,6 +329,111 @@ static void process_outcomes(void) {
     waste_session_delete(&session);
 }
 
+/* (module (memory 1 1 shared) (func (export "_start")
+ *   i32.const 0 i32.const 0 i64.const -1 memory.atomic.wait32 drop)) */
+static const uint8_t parked_command[] = {
+    0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 5,4,1,3,1,1,
+    7,10,1,6,'_','s','t','a','r','t',0,0,
+    10,15,1,13,0,65,0,65,0,66,127,254,1,2,0,26,11
+};
+static uint64_t controlled_now(void *context) { return *(uint64_t *)context; }
+
+static void parking(void) {
+    waste_session_options options;
+    waste_session_options_init(&options);
+    uint64_t now = 1000000000;
+    options.monotonic_ns = controlled_now;
+    options.host_context = &now;
+    options.required_features = WASTE_SESSION_FEATURE_PARK;
+    waste_session *session = NULL;
+    options.abi_minor = 1;
+    CHECK(waste_session_create(&options, &session, &error) == WASTE_ERROR_UNSUPPORTED && !session);
+    for (unsigned scenario = 0; scenario < 5; scenario++) {
+        options.abi_minor = scenario >= 3 ? scenario - 3 : 2;
+        options.required_features = scenario >= 3 ? 0 : WASTE_SESSION_FEATURE_PARK;
+        options.timeout_ms = scenario == 1 ? 10 : 0;
+        CHECK(waste_session_create(&options, &session, &error) == WASTE_OK);
+        CHECK(waste_session_put_file(session, "/work/park", parked_command,
+            sizeof(parked_command), 0755, &error) == WASTE_OK);
+        CHECK(waste_session_input(session, (const uint8_t *)"queued", 6, 1, &error) == WASTE_OK);
+        CHECK(waste_session_start(session, "/work/park", NULL, 0, NULL, 0, &error) == WASTE_OK);
+        CHECK(waste_session_step(session, &error) == WASTE_OK);
+        waste_session_result result = inspect(session);
+        if (scenario >= 3) {
+            CHECK(result.state == WASTE_SESSION_FAILED && strstr(result.message, "ABI 1.2"));
+        } else {
+            CHECK(result.state == WASTE_SESSION_WAITING && result.wait == WASTE_SESSION_WAIT_PARK);
+            CHECK(result.wait_ns == (scenario == 1 ? 10000000 : UINT64_MAX));
+            for (unsigned i = 0; i < 3; i++) {
+                CHECK(waste_session_step(session, &error) == WASTE_OK);
+                result = inspect(session);
+                CHECK(result.state == WASTE_SESSION_WAITING && result.wait == WASTE_SESSION_WAIT_PARK);
+            }
+            if (scenario == 1) now += 10000000;
+            else if (scenario == 0) waste_session_cancel(session);
+            if (scenario != 2) {
+                CHECK(waste_session_step(session, &error) == WASTE_OK);
+                CHECK(inspect(session).state == (scenario == 1 ?
+                    WASTE_SESSION_TIMED_OUT : WASTE_SESSION_CANCELLED));
+            }
+        }
+        /* Includes destruction while parked, then reuse with a fresh store. */
+        waste_session_delete(&session);
+        CHECK(session == NULL);
+    }
+}
+
+static void thread_quotas(void) {
+    waste_session_options options;
+    waste_session_options_init(&options);
+    options.monotonic_ns = clock_now;
+    options.abi_minor = 0; /* The original C options/result layouts still work. */
+    waste_session *session = NULL;
+    options.required_features = WASTE_SESSION_FEATURE_THREAD_LIMITS;
+    CHECK(waste_session_create(&options, &session, &error) == WASTE_ERROR_UNSUPPORTED && !session);
+    options.required_features = 0;
+    CHECK(waste_session_create(&options, &session, &error) == WASTE_OK);
+    uint32_t retained = 999, peak = 999, limit = 999;
+    CHECK(waste_session_thread_usage(session, &retained, &peak, &limit) == WASTE_OK);
+    CHECK(retained == 1 && peak == 1 && limit == 1024);
+    CHECK(waste_session_set_thread_limit(session, 0, &error) == WASTE_ERROR_MALFORMED);
+    CHECK(waste_session_set_thread_limit(session, 1025, &error) == WASTE_ERROR_MALFORMED);
+    CHECK(waste_session_thread_usage(session, NULL, &peak, &limit) == WASTE_ERROR_MALFORMED);
+    CHECK(waste_session_thread_usage(session, &retained, &peak, &limit) == WASTE_OK && limit == 1024);
+    CHECK(waste_session_set_thread_limit(session, 1, &error) == WASTE_OK);
+    CHECK(waste_session_start(session, "/usr/bin/missing", NULL, 0, NULL, 0, &error) == WASTE_ERROR_MALFORMED);
+    CHECK(waste_session_thread_usage(session, &retained, &peak, &limit) == WASTE_OK);
+    CHECK(retained == 1 && peak == 1 && limit == 1);
+    CHECK(waste_session_set_thread_limit(session, 2, &error) == WASTE_ERROR_UNSUPPORTED);
+    waste_session_delete(&session);
+
+    options.abi_minor = WASTE_SESSION_ABI_MINOR;
+    options.required_features = WASTE_SESSION_FEATURE_THREAD_LIMITS;
+    options.max_processes = 2;
+    options.quantum_ms = 1;
+    for (uint32_t slots = 1; slots <= 2; slots++) {
+        CHECK(waste_session_create(&options, &session, &error) == WASTE_OK);
+        CHECK(waste_session_set_thread_limit(session, slots, &error) == WASTE_OK);
+        stage(session, "/lib/libc.so.wasm", "src/vfs/lib/libc.so.wasm");
+        stage(session, "/usr/bin/awk", "src/vfs/usr/bin/awk");
+        stage(session, "/usr/bin/bash", "src/vfs/usr/bin/bash");
+        const char *forks[] = {"BEGIN { system(\"printf child\") }"};
+        CHECK(waste_session_start(session, "/usr/bin/awk", forks, 1, NULL, 0, &error) == WASTE_OK);
+        CHECK(waste_session_set_thread_limit(session, slots, &error) == WASTE_ERROR_UNSUPPORTED);
+        waste_session_result result = run(session);
+        CHECK(waste_session_thread_usage(session, &retained, &peak, &limit) == WASTE_OK);
+        CHECK(retained == 1 && peak == slots && limit == slots);
+        if (slots == 1) {
+            CHECK(result.state == WASTE_SESSION_LIMIT && strstr(result.message, "thread"));
+            CHECK(result.processes_peak == 1);
+        } else {
+            CHECK(result.state == WASTE_SESSION_EXITED && result.exit_code == 0);
+            CHECK(result.processes_peak == 2);
+        }
+        waste_session_delete(&session);
+    }
+}
+
 int main(int argc, char **argv) {
     CHECK(argc <= 2);
     if (argc == 2) svg_report = argv[1];
@@ -315,9 +443,12 @@ int main(int argc, char **argv) {
     command("m4", "define(`name', `WASTE')name\n", "WASTE\n");
     dot();
     trap();
+    file_memory_fault();
     cancellation();
     process_outcomes();
     quotas();
+    thread_quotas();
+    parking();
     printf("embedding C API: %u checks passed\n", checks);
     return 0;
 }

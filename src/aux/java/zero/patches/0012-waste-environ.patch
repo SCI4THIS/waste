@@ -1,0 +1,18 @@
+--- a/src/hotspot/os/posix/os_posix.cpp
++++ b/src/hotspot/os/posix/os_posix.cpp
+@@ -1935,6 +1935,7 @@
+ }
+ 
+ // Darwin has no "environ" in a dynamic library.
++#ifndef WASTE
+ #ifdef __APPLE__
+   #define environ (*_NSGetEnviron())
+ #else
+@@ -1942,6 +1943,7 @@
+ #endif
+ 
+ char** os::get_environ() { return environ; }
++#endif
+ 
+ // Run the specified command in a separate process. Return its exit value,
+ // or -1 on failure (e.g. can't fork a new process).

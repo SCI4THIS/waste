@@ -5,6 +5,7 @@
  * subset handled by the WasteTerminalModel in the browser frontend. */
 
 #include "include/helper.h"
+#include "include/thread-local.h"
 
 /* Traditional termcap data symbols, resolved through the process GOT. */
 char *BC = "\b", *UP = "\033[A";
@@ -116,7 +117,7 @@ char *tgetstr(const char *id, char **area) {
 /* --- Cursor addressing --- */
 
 char *tgoto(const char *cap, i32 col, i32 row) {
-    static char buf[64];
+    static WASTE_LIBC_THREAD_LOCAL char buf[64];
     if (!cap) { buf[0] = '\0'; return buf; }
 
     char *out = buf;

@@ -1,0 +1,10 @@
+@startuml
+start
+:Validate "Café Ω Журнал 💣" & <input>;
+if (valid?) then (yes)
+  :Render & review;
+else (no)
+  :Reject;
+endif
+stop
+@enduml

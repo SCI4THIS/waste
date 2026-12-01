@@ -1,0 +1,11 @@
+--- a/src/hotspot/cpu/zero/entry_zero.hpp
++++ b/src/hotspot/cpu/zero/entry_zero.hpp
+@@ -60,1 +60,7 @@
+-      ((NormalEntryFunc) entry_point())(method, (intptr_t) this, THREAD),
++#ifdef WASTE
++      method->is_native()
++          ? ZeroInterpreter::native_entry(method, 0, THREAD)
++          : ZeroInterpreter::normal_entry(method, 0, THREAD),
++#else
++      ((NormalEntryFunc) entry_point())(method, (intptr_t) this, THREAD),
++#endif

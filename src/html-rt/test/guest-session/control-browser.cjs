@@ -24,11 +24,11 @@ const bytes = value => value.buffer.slice(value.byteOffset, value.byteOffset + v
     new Uint8Array(exp.memory.buffer, p, data.length).set(data);
     return p;
   };
-  function run(source, timeout, cancel) {
+  function run(source, timeout, cancel, expected = 0) {
     stageVfs(exp, vfs);
     assert.equal(exp.waste_wast_set_execution_limits(timeout, cancel), 0);
     const s = allocate(source);
-    try { assert.equal(exp.waste_wast_run_script(s, source.length), 0); }
+    try { assert.equal(exp.waste_wast_run_script(s, source.length), expected); }
     finally { exp.waste_wast_free(s); }
   }
   for (const fixture of fixtures) {
@@ -44,27 +44,43 @@ const bytes = value => value.buffer.slice(value.byteOffset, value.byteOffset + v
       // into a later isolated session.
       run(fs.readFileSync("src/vfs/root/test/guest-session/linked-fork.wast"), 0, 0);
       assert.equal(exp.waste_wast_execution_stop_reason(), 0);
-      assert.equal(exp.waste_wast_results_passed(), 3);
+      assert.equal(exp.waste_wast_results_passed(), 5);
     }
   }
   assert.equal(exp.waste_wast_set_execution_limits(config.EXECUTION_MAX_TIMEOUT_MS + 1, 0), -1);
-  console.log("PASS browser execution controls: 12 interrupts, expected-trap/invalid rejection, fresh-store recovery");
+  for (const reason of [1, 2]) {
+    run(fs.readFileSync("src/vfs/root/test/guest-session/control-park.wast"),
+      reason === 1 ? 1000 : 2000, reason === 2 ? 1000 : 0, 1);
+    assert.equal(exp.waste_wast_wait_kind(), 12);
+    assert.equal(exp.waste_wast_wait_timeout_ms(), 16);
+    assert.equal(exp.waste_wast_resume(), 1);
+    assert.equal(exp.waste_wast_wait_kind(), 12);
+    clock += 1000;
+    assert.equal(exp.waste_wast_resume(), 0);
+    assert.equal(exp.waste_wast_execution_stop_reason(), reason);
+    assert.equal(exp.waste_wast_results_passed(), 0);
+    assert.equal(exp.waste_wast_results_total(), 1);
+  }
+  console.log("PASS browser execution controls: 14 interrupts, parked policy polling, expected-trap/invalid rejection, fresh-store recovery");
 
   if (!process.argv[4]) return;
   const page = readOfflinePackage(process.argv[4]);
-  for (const fixture of ["loop", "io"]) {
+  for (const fixture of ["loop", "io", "park"]) {
     for (const reason of [1, 2]) {
       // The I/O fixture must finish three runnable assertions before it parks
       // on stdin. Give its setup a wider budget than the pure-loop probe.
-      const budget = fixture === "io" ? 1000 : 100;
-      let done;
-      const self = {postMessage(message) { if (message.type === "done") done = message; }};
+      const budget = fixture === "loop" ? 100 : 1000;
+      let done, parked = false;
+      const self = {postMessage(message) {
+        if (message.type === "done") done = message;
+        if (message.waitKind === 12) parked = true;
+      }};
       vm.runInContext(page.read("root/app/worker.js").toString(), vm.createContext({self,
         WebAssembly, Uint8Array, DataView, TextDecoder, TextEncoder, Promise, Math,
         Number, String, Date, Error, setTimeout, clearTimeout, console,
         atob: value => Buffer.from(value, "base64").toString("binary")}));
       const source = fs.readFileSync(fixture === "io" ? "src/vfs/root/test/guest-session/io.wast" :
-        "src/vfs/root/test/guest-session/control-loop.wast").toString();
+        `src/vfs/root/test/guest-session/control-${fixture}.wast`).toString();
       self.onmessage({data: {type:"start", wasmBytes:bytes(page.read("waste-wast.wasm")),
         source, vfs:packageVfs(page),
         executionLimits:{timeoutMs:reason === 1 ? budget : 1000,
@@ -78,7 +94,8 @@ const bytes = value => value.buffer.slice(value.byteOffset, value.byteOffset + v
       assert.equal(done.exited, false);
       assert.equal(done.passed, fixture === "io" ? 3 : 0);
       assert.equal(done.total, fixture === "io" ? 4 : 1);
+      if (fixture === "park") assert(parked, "worker was interrupted before reaching synchronization parking");
     }
   }
-  console.log("PASS production worker controls: runnable and blocked deadline/cancellation");
+  console.log("PASS production worker controls: runnable, input and parked deadline/cancellation");
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,0 +1,43 @@
+--- a/src/java.base/unix/native/libjava/ProcessHandleImpl_unix.c
++++ b/src/java.base/unix/native/libjava/ProcessHandleImpl_unix.c
+@@ -46,6 +46,40 @@
+ #include <sys/wait.h>
+ 
+ #include <pwd.h>
++
++#if defined(WASTE)
++void os_initNative(JNIEnv *env, jclass clazz) {
++    (void)env;
++    (void)clazz;
++}
++
++jint os_getChildren(JNIEnv *env, jlong pid, jlongArray children,
++                    jlongArray parents, jlongArray start_times) {
++    (void)env;
++    (void)pid;
++    (void)children;
++    (void)parents;
++    (void)start_times;
++    errno = ENOTSUP;
++    return -1;
++}
++
++pid_t os_getParentPidAndTimings(JNIEnv *env, pid_t pid,
++                                jlong *total, jlong *start) {
++    (void)env;
++    (void)pid;
++    (void)total;
++    (void)start;
++    errno = ENOTSUP;
++    return (pid_t)-1;
++}
++
++void os_getCmdlineAndUserInfo(JNIEnv *env, jobject info, pid_t pid) {
++    (void)env;
++    (void)info;
++    (void)pid;
++}
++#endif
+ 
+ #if defined(_AIX)
+   #include <sys/procfs.h>

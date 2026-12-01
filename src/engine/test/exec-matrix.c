@@ -242,6 +242,49 @@ int main(int argc, char **argv) {
     if (image) native_process_image_release(image);
 
     {
+        posix_kernel *original = store.kernel;
+        uint32_t ids[] = {original->real_uid, original->uid, original->saved_uid,
+                          original->real_gid, original->gid, original->saved_gid};
+        uint64_t limits[]={original->nofile_cur,original->nofile_max};
+        original->nofile_cur=9;original->nofile_max=15;
+        original->real_uid=17;original->uid=23;original->saved_uid=29;
+        original->real_gid=31;original->gid=37;original->saved_gid=41;
+        for (int valid=0;valid<2;valid++) {
+            native_exec_request candidate;
+            native_exec_request_init(&candidate);
+            candidate.active=1;candidate.pid=1;
+            strcpy(candidate.path,valid?"/bin/matrix":"/bin/missing");
+            CHECK(native_store_prepare_process_exec(&store,&candidate)==0,
+                  "prepare saved-credential exec transaction");
+            native_process_image *replacement=NULL;
+            memset(&error,0,sizeof(error));
+            exec_status prepared=native_store_instantiate_replacement(&store,&candidate,&replacement,&error);
+            CHECK(valid?prepared==EXEC_OK&&replacement&&replacement->preparation:
+                        prepared==EXEC_ERROR_NOT_FOUND&&!replacement,
+                  "saved-credential candidate status %d: %s",prepared,error.message);
+            CHECK(store.kernel==original&&original->real_uid==17&&original->uid==23&&original->saved_uid==29&&
+                  original->real_gid==31&&original->gid==37&&original->saved_gid==41,
+                  "candidate preparation leaves caller credential tuple unchanged");
+            CHECK(original->nofile_cur==9&&original->nofile_max==15,
+                  "candidate preparation preserves caller resource limits");
+            if (replacement&&replacement->preparation) {
+                posix_kernel *next=replacement->preparation->kernel;
+                CHECK(next!=original&&next->real_uid==17&&next->uid==23&&next->saved_uid==23&&
+                      next->real_gid==31&&next->gid==37&&next->saved_gid==37,
+                      "replacement saves effective IDs in its private candidate kernel");
+                CHECK(next->nofile_cur==9&&next->nofile_max==15,
+                      "replacement inherits resource limits");
+            }
+            native_process_image_release(replacement);
+            native_store_abort_process_exec(&store);
+            native_exec_request_destroy(&candidate);
+        }
+        original->real_uid=ids[0];original->uid=ids[1];original->saved_uid=ids[2];
+        original->real_gid=ids[3];original->gid=ids[4];original->saved_gid=ids[5];
+        original->nofile_cur=limits[0];original->nofile_max=limits[1];
+    }
+
+    {
         native_process_image *pinned_image = calloc(1, sizeof(*pinned_image));
         CHECK(pinned_image != NULL, "continuation image pin allocates");
         if (pinned_image) {
@@ -401,15 +444,15 @@ int main(int argc, char **argv) {
             queued_request.handler_bytes = (uint8_t *)malloc(3);
             if (queued_request.handler_bytes)
                 memcpy(queued_request.handler_bytes, "wst", 3);
-            native_store_active_capsule(&store)->pending_result = 42;
-            native_store_active_capsule(&store)->pending_result_valid = 1;
+            native_store_active_capsule(&store)->initial_thread.pending_result = 42;
+            native_store_active_capsule(&store)->initial_thread.pending_result_valid = 1;
             CHECK(native_store_prepare_process_exec(&store, &queued_request) ==
                       -POSIX_EBUSY &&
                   queued_request.handler_bytes != NULL &&
-                  native_store_active_capsule(&store)->pending_result == 42 &&
+                  native_store_active_capsule(&store)->initial_thread.pending_result == 42 &&
                   native_store_active_capsule(&store)->image == prior_image,
                   "queued wake blocks handler preparation atomically");
-            native_store_active_capsule(&store)->pending_result_valid = 0;
+            native_store_active_capsule(&store)->initial_thread.pending_result_valid = 0;
             native_exec_request_destroy(&queued_request);
         }
 
@@ -500,7 +543,7 @@ int main(int argc, char **argv) {
         parent_engine.func_count = 7;
         parent_engine.import_func_count = 3;
         parent_capsule->engine = &parent_engine;
-        parent_capsule->root_func_idx = 0;
+        parent_capsule->initial_thread.root_func_idx = 0;
         CHECK(native_store_fork_process(&store, &graph_child) == 0 &&
               native_store_set_active_process(&store, graph_child) == 0,
               "fork creates an executable process graph child");

@@ -1,0 +1,9 @@
+{
+  "fixture": "src/vfs/root/test/system/word-waits/word-waits.wast",
+  "assertions": 22,
+  "clockMonotonicNs": 1,
+  "output": "",
+  "exited": false,
+  "exitStatus": 0,
+  "events": [{"pid": 1, "waitKind": 2, "monotonicNs": 1000}]
+}

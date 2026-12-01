@@ -1,0 +1,11 @@
+--- a/make/common/modules/LauncherCommon.gmk
++++ b/make/common/modules/LauncherCommon.gmk
+@@ -210,6 +210,8 @@
+       $$(BUILD_LAUNCHER_$1): $$(shell $(FIND) $(SUPPORT_OUTPUTDIR)/modules_libs/java.base $(SUPPORT_OUTPUTDIR)/modules_libs/java.desktop -name "*.a") \
+           $(SUPPORT_OUTPUTDIR)/modules_libs/jdk.jdwp.agent/libdt_socket.a \
+           $(SUPPORT_OUTPUTDIR)/modules_libs/jdk.jdwp.agent/libjdwp.a
++      $$(BUILD_LAUNCHER_$1): $$(WASTE_CXX_LIB_DIR)/libc++.a \
++          $$(WASTE_CXX_LIB_DIR)/libc++abi.a
+     endif
+   endif
+ 

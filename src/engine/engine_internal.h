@@ -10,6 +10,7 @@
 typedef struct waste_exec_engine waste_exec_engine;
 typedef struct exec_error exec_error;
 typedef struct exec_tag exec_tag;
+typedef struct exec_memory exec_memory;
 typedef struct exec_clone_binding {
     const waste_exec_engine *source;
     waste_exec_engine *clone;
@@ -71,7 +72,31 @@ typedef struct {
     uint64_t (*pump_clock_now)(void *);
     void *pump_clock_context;
     waste_resource_budget *resources;
+    /* Compare/enqueue and wake operations use the engine-owned scheduler. */
+    exec_status (*atomic_wait)(void *, const waste_exec_engine *, exec_memory *,
+        uint64_t, uint64_t, uint32_t, int64_t, uint32_t *, exec_error *);
+    exec_status (*atomic_notify)(void *, exec_memory *, uint64_t, uint32_t,
+        uint32_t *, exec_error *);
+    void (*atomic_memory_invalidated)(void *, exec_memory *, uint64_t, uint64_t);
+    void (*scalar_result_invalidated)(void *, exec_memory *, uint64_t, uint64_t);
+    void *atomic_context;
+    exec_status (*stack_check)(void *, const waste_exec_engine *, uint32_t, exec_error *);
+    void *stack_context;
+    /* Libc mutation scopes defer peer threads and caught handlers, while
+     * ordinary pump/cancellation/resource checks remain enabled. */
+    int (*mutation_active)(void *);
+    void *mutation_context;
+    int (*engine_valid)(void *, const waste_exec_engine *, const waste_exec_engine *);
+    void *engine_context;
+    /* Sandbox-owned exception IDs never rewind on unload, fork or checkpoint.
+     * A recycled engine allocation must not revive an escaped stale exnref. */
+    uint32_t exception_reference_cursor;
 } exec_execution_control;
+
+static inline int exec_mutation_active(exec_execution_control *control) {
+    return control && control->mutation_active &&
+        control->mutation_active(control->mutation_context);
+}
 
 
 typedef enum {
@@ -79,7 +104,8 @@ typedef enum {
     EXEC_MEMORY_FAULT_OUT_OF_RANGE,
     EXEC_MEMORY_FAULT_UNMAPPED,
     EXEC_MEMORY_FAULT_PROTECTION,
-    EXEC_MEMORY_FAULT_FILE_TRUNCATED
+    EXEC_MEMORY_FAULT_FILE_TRUNCATED,
+    EXEC_MEMORY_FAULT_STACK
 } exec_memory_fault_kind;
 
 typedef enum {
@@ -97,13 +123,25 @@ typedef enum {
      * download dialog).  The worker inspects the pending request, messages
      * the main thread, and resumes once the user completes or cancels. */
     EXEC_YIELD_HOST_IO,
-    /* Cooperative pump yield emitted at the dispatch-loop safepoint when the
-     * wall-clock pump quantum elapses.  Lets the embedder drain its event
+    /* Cooperative pump yield emitted at a dispatch-loop safepoint or an
+     * admitted guest scheduler yield. Lets the embedder drain its event
      * loop (process cancel messages, user input) and resume via the normal
-     * yield_frames path.  Never set by guest syscalls. */
+     * yield_frames path. The selected guest thread remains runnable. */
     EXEC_YIELD_PUMP,
     /* Engine scheduler wait; never exposed as platform I/O. */
     EXEC_YIELD_WAITPID,
+    /* Internal thread lifecycle transitions, consumed by the shared driver. */
+    EXEC_YIELD_THREAD_JOIN,
+    EXEC_YIELD_THREAD_EXIT,
+    EXEC_YIELD_ATOMIC_WAIT,
+    EXEC_YIELD_THREAD_CREATE,
+    /* No guest timer or external descriptor can make progress. Retain the
+     * continuations while the host waits for control/signal/cancellation. */
+    EXEC_YIELD_PARK,
+    /* Internal once/fork admission barrier, mapped to PARK/SELECT by driver. */
+    EXEC_YIELD_ONCE,
+    /* Owned spawn request; the driver prepares a fresh child after C returns. */
+    EXEC_YIELD_SPAWN,
 } exec_yield_reason;
 
 struct exec_error {
@@ -113,6 +151,7 @@ struct exec_error {
      * tag identity and payload here so it can cross ordinary and imported
      * calls until a surrounding try_table handles it. */
     const exec_tag *exception_tag;
+    uint32_t exception_tag_identity;
     wasm_value exception_payload[WAST_MAX_PARAMS];
     int exception_payload_count;
     waste_exec_engine *exception_owner;
@@ -143,7 +182,20 @@ typedef enum {
     EXEC_HOST_CONTROL_SIGSETJMP,
     EXEC_HOST_CONTROL_SIGLONGJMP,
     EXEC_HOST_CONTROL_EXIT,
+    EXEC_HOST_CONTROL_GUEST_CALL,
+    EXEC_HOST_CONTROL_MUTATION_SAFE,
+    /* A yielding import with engine-owned request state keyed by activation. */
+    EXEC_HOST_CONTROL_STATEFUL_CALL,
+    /* A successful () -> i32 zero result yields once before returning it. */
+    EXEC_HOST_CONTROL_YIELD,
 } exec_host_control;
+
+/* Optional immutable scalar ABI contract for an engine-owned host import.
+ * Indexed reference types require an owning Wasm type instead. */
+typedef struct {
+    const wasm_valtype *params, *results;
+    uint32_t param_count, result_count;
+} exec_scalar_signature;
 
 typedef struct {
     const char *module;
@@ -154,6 +206,7 @@ typedef struct {
     uint32_t type_index;
     uint8_t has_wasm_type;
     exec_host_control control;
+    const exec_scalar_signature *scalar_signature;
 } exec_host_import;
 
 typedef struct {
@@ -168,12 +221,20 @@ typedef struct exec_memory_page {
     uint8_t shared;
     uint8_t dirty;
     waste_resource_budget *resources;
+    /* The remaining owner may retire its backing when external users leave.
+     * Called after a release leaves one reference; it may free this page. */
+    void (*on_idle)(void *, void *);
+    void *idle_context;
 } exec_memory_page;
 
-typedef struct exec_memory exec_memory;
 typedef int (*exec_memory_access_check)(
     const exec_memory *memory, uint64_t offset, size_t length,
     uint8_t access, void *context, void *error);
+
+typedef int (*exec_memory_limit_check)(
+    const exec_memory *memory, uint64_t new_linear_pages,
+    uint64_t added_virtual_pages, uint64_t added_resident_pages,
+    void *context);
 
 typedef struct {
     uint64_t first_page;
@@ -183,6 +244,7 @@ typedef struct {
 } exec_memory_mapping;
 
 struct exec_memory {
+    exec_execution_control *atomic_control;
     waste_resource_budget *resources;
     /* A NULL page is an in-bounds, zero-filled page until first write. */
     exec_memory_page **page_data;
@@ -196,9 +258,12 @@ struct exec_memory {
     uint64_t virtual_max_pages;
     uint8_t has_max;
     uint8_t is_64;
+    uint8_t is_shared;
     uint8_t process_virtual_memory;
     exec_memory_access_check access_check;
     void *access_check_context;
+    exec_memory_limit_check limit_check;
+    void *limit_check_context;
 };
 
 /* A single slot in a table: tracks the owning engine and its local function index.
@@ -223,6 +288,7 @@ typedef struct {
 struct exec_tag {
     const waste_exec_engine *type_owner;
     uint32_t type_index;
+    uint32_t identity;
 };
 
 typedef struct {
@@ -261,6 +327,12 @@ typedef struct {
     const exec_tag_import *tags;
     size_t tag_count;
     exec_execution_control *execution_control;
+    /* The DSO loader owns start execution after linking and registration. */
+    uint8_t defer_start;
+    /* Record undo state before active segments change borrowed objects. */
+    void *segment_context;
+    exec_status (*before_data)(void *, exec_memory *, uint64_t, size_t, exec_error *);
+    exec_status (*before_elements)(void *, exec_table *, exec_error *);
 } exec_imports;
 
 /*
@@ -302,6 +374,11 @@ exec_status exec_measure_module(const wasm_module *module,
 exec_status exec_validate_functions_streamed(const wasm_module *module,
                                            exec_module_footprint *footprint,
                                            exec_error *error);
+/* Run a caller's declaration checks against the analysis instance before its
+ * private objects are discarded. The inspector must not retain the instance. */
+exec_status exec_validate_module_streamed(const wasm_module *module,
+        exec_status (*inspect)(const waste_exec_engine *, exec_error *),
+        exec_error *error);
 
 /*
  * Exported extern pointers are stable for the lifetime of their owning engine.
@@ -312,6 +389,7 @@ exec_status exec_validate_functions_streamed(const wasm_module *module,
 exec_status exec_fail(exec_error *error, exec_status status,
                       const char *message);
 void exec_free(waste_exec_engine *engine);
+int exec_retain(waste_exec_engine *engine);
 
 /* Find an exported function by name -> function index */
 exec_status exec_find_export(const waste_exec_engine *engine,

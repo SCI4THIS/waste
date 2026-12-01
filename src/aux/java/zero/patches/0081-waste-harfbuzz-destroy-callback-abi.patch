@@ -1,0 +1,7 @@
+--- a/src/java.desktop/share/native/libfontmanager/hb-jdk-font.cc
++++ b/src/java.desktop/share/native/libfontmanager/hb-jdk-font.cc
+@@ -301,2 +301,3 @@
+-static void _do_nothing(void) {
++static void _do_nothing(void *data) {
++    (void)data;
+ }

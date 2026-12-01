@@ -72,6 +72,9 @@ Engine (C):
 
 Legacy / advanced:
   --build-libc     build the production libc.so.wasm
+  --java-audit     audit Java source pins, boot JDK, toolchain and VFS limits
+  --java-install   build and install the WASTE OpenJDK Zero runtime
+  --java-test      run installed Java version, class, resource and file-I/O probes
   --c-engine-tests build C engine and run relaxed-SIMD spec tests
   --c-engine-bash-html
                    alias for --html-bash
@@ -322,6 +325,66 @@ build_waste_libc() {
     show_message "Guest libc build complete" \
       "The PIC shared library was built.\n\nShared library: $LIBC_OUTPUT\nLog: $LIBC_LOG"
   fi
+}
+
+run_java_target() {
+  local target="$1"
+  local label="$2"
+  local log="$LOG_DIR/java-${target}.log"
+  : >"$log"
+  if ! run_logged_step "$label" "$log" \
+      make -C "$REPO_ROOT/src/aux" "BUILD_DIR=$REPO_ROOT/build/aux" "$target"; then
+    show_message "Java $target failed" "See $log. Run ./start.sh --java-audit to inspect the host JDK and toolchain."
+    return 1
+  fi
+  show_message "Java $target complete" "Log: $log"
+}
+
+install_java_runtime() {
+  local log="$LOG_DIR/java-install.log"
+  : >"$log"
+  if ! run_logged_step "Build and install OpenJDK Zero" "$log" \
+      make -C "$REPO_ROOT/src/aux" BUILD_DIR="$REPO_ROOT/build/aux" install-java; then
+    show_message "Java installation failed" \
+      "See $log. Install a complete host JDK 21 and run ./start.sh --java-audit; set WASTE_JAVA_BOOT_JDK if the JDK is outside PATH."
+    return 1
+  fi
+  show_message "Java runtime installed" \
+    "Installed /usr/bin/java and /usr/lib/jvm/waste-openjdk-21 into src/vfs. Log: $log"
+}
+
+test_java_runtime() {
+  local log="$LOG_DIR/java-test.log"
+  : >"$log"
+  if ! run_logged_step "Test installed Java runtime" "$log" \
+      make -C "$REPO_ROOT/src/aux" BUILD_DIR="$REPO_ROOT/build/aux" \
+      WASM_RUNNER="$CLI_BUILD/wasm" test-java; then
+    show_message "Java runtime checks failed" "See $log"
+    return 1
+  fi
+  show_message "Java runtime checks passed" "Log: $log"
+}
+
+java_menu() {
+  if ! have_command whiptail || [[ ! -t 0 || ! -t 1 ]]; then
+    run_java_target java-audit "Audit Java build prerequisites"
+    return
+  fi
+  while true; do
+    local choice
+    choice="$(whiptail --title "Java runtime" --menu \
+      "Build and install the experimental OpenJDK Zero guest" 16 78 5 \
+      audit "Audit source pins and host JDK" \
+      install "Build and install /usr/bin/java" \
+      test "Run installed Java acceptance probes" \
+      back "Return to main menu" 3>&1 1>&2 2>&3)" || return 0
+    case "$choice" in
+      audit) run_java_target java-audit "Audit Java build prerequisites" || true ;;
+      install) install_java_runtime || true ;;
+      test) test_java_runtime || true ;;
+      back) return 0 ;;
+    esac
+  done
 }
 
 run_logged_test() {
@@ -1067,6 +1130,7 @@ main_menu() {
       html-bash   "Build engine and package current VFS into static HTML" \
       html-check  "Run focused C-engine Bash worker checks" \
       embedding   "Build the embeddable command runtime and offline example" \
+      java        "Audit, build or install OpenJDK Zero" \
       aux         "Build auxiliary Wasm utilities" \
       -----   "────────────────────────────────────────────" \
       quit    "Exit" 3>&1 1>&2 2>&3)" || return 0
@@ -1078,6 +1142,7 @@ main_menu() {
       html-bash) generate_c_engine_bash_html || true ;;
       html-check) check_c_engine_bash || true ;;
       embedding) build_embedding || true ;;
+      java) java_menu || true ;;
       aux) aux_menu ;;
       quit) return 0 ;;
     esac
@@ -1108,6 +1173,9 @@ main() {
     --cli-compile) compile_cli_engine ;;
     --cli-test) run_cli_tests ;;
     --build-libc) build_waste_libc ;;
+    --java-audit) run_java_target java-audit "Audit Java build prerequisites" ;;
+    --java-install) install_java_runtime ;;
+    --java-test) test_java_runtime ;;
     --build-aux) build_all_aux ;;
     --c-engine-tests)
       : >"$TEST_LOG"

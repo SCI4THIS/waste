@@ -143,9 +143,11 @@ static int decode_name(wasm_reader *reader,
 }
 
 static int decode_limits(wasm_reader *reader, wasm_import_limits *limits) {
-    if (!wasm_reader_read_u32(reader, &limits->flags) ||
+    uint8_t flags;
+    if (!wasm_reader_read_u8(reader, &flags) || (flags & ~7u) ||
         !wasm_reader_read_u64(reader, &limits->minimum))
         return 0;
+    limits->flags = flags;
     limits->maximum = 0;
     return !(limits->flags & 1u) ||
            wasm_reader_read_u64(reader, &limits->maximum);

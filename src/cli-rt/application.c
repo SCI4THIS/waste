@@ -46,6 +46,7 @@ int native_application_main(int argc, char **argv, native_exec_format format) {
                 "  --entry EXPORT        invoke a () -> () export (default _start)\n"
                 "  --env NAME=VALUE      replace/add a bounded guest environment value\n"
                 "  --timeout-ms N        opt-in execution/wait deadline\n"
+                "  --max-memory-pages N  resident guest limit in 64 KiB pages (1..32768)\n"
                 "  --result-file JSON    opt-in harness evidence (new file only)\n"
                 "  --trace-process       print process transitions to stderr\n"
                 "  --trace-waits         print explicit input/select waits to stderr\n"
@@ -83,6 +84,12 @@ int native_application_main(int argc, char **argv, native_exec_format format) {
             unsigned long timeout = strtoul(value, &end, 10);
             if (errno || !value[0] || *end || !timeout || timeout > EXECUTION_MAX_TIMEOUT_MS) goto usage;
             options.timeout_ms = (unsigned)timeout;
+        } else if (!strcmp(option, "--max-memory-pages")) {
+            char *end;
+            errno = 0;
+            unsigned long pages = strtoul(value, &end, 10);
+            if (errno || !value[0] || *end || !pages || pages > 32768) goto usage;
+            options.max_memory_pages = (unsigned)pages;
         } else goto usage;
     }
     if (!file_index || argc - file_index >= NATIVE_EXEC_ARG_MAX) goto usage;

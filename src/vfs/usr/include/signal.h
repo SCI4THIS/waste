@@ -4,6 +4,10 @@
 #include <waste/abi/availability.h>
 
 #include <sys/select.h>
+#include <sys/siginfo.h>
+#include <sys/sigevent.h>
+
+struct timespec;
 
 typedef void (*sighandler_t)(int);
 typedef int sig_atomic_t;
@@ -30,6 +34,7 @@ struct sigaction {
 #define SIGALRM 14
 #define SIGTERM 15
 #define SIGCHLD 17
+#define SIGXFSZ 25
 #define SIGCONT 18
 #define SIGSTOP 19
 #define SIGTSTP 20
@@ -52,6 +57,7 @@ sighandler_t signal(int, sighandler_t);
 int raise(int);
 int kill(pid_t, int);
 int sigaction(int, const struct sigaction *, struct sigaction *);
+int sigsuspend(const sigset_t *);
 int sigemptyset(sigset_t *);
 int sigfillset(sigset_t *);
 int sigaddset(sigset_t *, int);
@@ -59,6 +65,17 @@ int sigdelset(sigset_t *, int);
 int sigismember(const sigset_t *, int);
 int sigprocmask(int, const sigset_t *, sigset_t *);
 int sigpending(sigset_t *);
+#ifdef WASTE_SHARED_MEMORY_V1
+#define WASTE_THREAD_SIGNAL
+#else
+#define WASTE_THREAD_SIGNAL WASTE_UNAVAILABLE("Pthread lifecycle requires the shared-v1 guest profile")
+#endif
+int pthread_kill(pthread_t, int) WASTE_THREAD_SIGNAL;
+int pthread_sigmask(int, const sigset_t *, sigset_t *) WASTE_THREAD_SIGNAL;
+int sigwait(const sigset_t *, int *) WASTE_THREAD_SIGNAL;
+int sigwaitinfo(const sigset_t *, siginfo_t *) WASTE_THREAD_SIGNAL;
+int sigtimedwait(const sigset_t *, siginfo_t *, const struct timespec *) WASTE_THREAD_SIGNAL;
+#undef WASTE_THREAD_SIGNAL
 const char *strsignal(int);
 #ifdef __cplusplus
 }

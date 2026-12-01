@@ -1,0 +1,14 @@
+--- a/src/hotspot/share/interpreter/zero/bytecodeInterpreter.cpp
++++ b/src/hotspot/share/interpreter/zero/bytecodeInterpreter.cpp
+@@ -299,6 +299,11 @@
+ #define METHOD istate->method()
+ #define GET_METHOD_COUNTERS(res)
++#ifdef WASTE
++#define DO_BACKEDGE_CHECKS(skip, branch_pc) \
++    if ((skip) < 0) { RETURN_SAFEPOINT; }
++#else
+ #define DO_BACKEDGE_CHECKS(skip, branch_pc)
++#endif
+ 
+ /*
+  * For those opcodes that need to have a GC point on a backwards branch

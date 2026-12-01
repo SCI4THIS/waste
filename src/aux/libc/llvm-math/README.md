@@ -1,7 +1,7 @@
-# Shared binary64 providers
+# Shared floating-point providers
 
 `math.cpp` exposes a C ABI around `exp`, `log`, `pow`, `sin`, `cos`, `atan2`
-and `fmod` from the pinned LLVM libc submodule. `llvm-math.mk` stages the
+`fmod`, and binary32 `fmodf` from the pinned LLVM libc submodule. `llvm-math.mk` stages the
 private headers under `build/aux/libc/llvm-math/source` before compilation.
 Initialize `submodules/llvm-project` before rebuilding libc. No libc++ runtime,
 host headers, host math imports, or C++ global constructors are required.
@@ -14,4 +14,4 @@ helpers. All remaining linked imports use ordinary shared-libc facilities.
 
 The upstream Apache-2.0-with-LLVM-exception notices stay in the staged headers
 and installed LICENSE.TXT. Release source bundles include these inputs.
-`src/vfs/root/test/aux/libc/awk-math.wast` owns the functional assertions.
+`src/vfs/root/test/aux/libc/awk-math.wast` and `fmodf.wast` own the functional assertions.

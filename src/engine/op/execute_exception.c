@@ -7,7 +7,7 @@
 
 #define EXEC_EXN_REF_BASE UINT32_C(0x40000000)
 
-exec_status exec_raise(exec_error *error, const exec_tag *tag,
+exec_status exec_raise(exec_error *error, const exec_tag *tag, uint32_t tag_identity,
                               const wasm_value *payload, int payload_count,
                               waste_exec_engine *owner, uint32_t reference) {
     if (error) {
@@ -15,6 +15,7 @@ exec_status exec_raise(exec_error *error, const exec_tag *tag,
         snprintf(error->message, sizeof(error->message), "%s",
                  "uncaught exception");
         error->exception_tag = tag;
+        error->exception_tag_identity = tag_identity;
         error->exception_payload_count = payload_count;
         if (payload_count > 0)
             memcpy(error->exception_payload, payload,
@@ -27,24 +28,67 @@ exec_status exec_raise(exec_error *error, const exec_tag *tag,
 
 
 
-exec_exception_object *exception_object(waste_exec_engine *eng,
-                                                const wasm_value *value) {
-    if (!eng || value->ref == UINT32_MAX ||
-        (value->ref & UINT32_C(0xc0000000)) != EXEC_EXN_REF_BASE)
-        return NULL;
-    uint32_t index = value->ref & ~EXEC_EXN_REF_BASE;
-    return index < eng->exception_object_count ?
-        &eng->exception_objects[index] : NULL;
+int is_exnref_value(const wasm_value *value) {
+    return value &&
+           (value->type == WASM_VALTYPE_EXNREF ||
+            value->type == WASM_VALTYPE_EXNREF_NONNULL ||
+            reference_dynamic_type(value) == WASM_VALTYPE_EXNREF ||
+            reference_dynamic_type(value) == WASM_VALTYPE_EXNREF_NONNULL);
 }
 
-static int exception_reference(waste_exec_engine *eng, const exec_tag *tag,
+waste_exec_engine *exception_owner_raw(const wasm_value *value) {
+    waste_exec_engine *owner = NULL;
+    if (!value) return NULL;
+    memcpy(&owner, &value->nan_mode[8], sizeof(owner));
+    return owner;
+}
+
+void set_exception_owner(wasm_value *value, waste_exec_engine *owner) {
+    if (!value) return;
+    memcpy(&value->nan_mode[8], &owner, sizeof(owner));
+}
+
+waste_exec_engine *exception_owner(waste_exec_engine *eng,
+                                   const wasm_value *value) {
+    if (!eng || !value || value->ref == UINT32_MAX ||
+        (value->ref & UINT32_C(0xc0000000)) != EXEC_EXN_REF_BASE)
+        return NULL;
+    waste_exec_engine *raw = exception_owner_raw(value);
+    waste_exec_engine *owner = raw ? exec_clone_resolve(eng, raw) : eng;
+    if (owner != eng && eng->execution_control &&
+        eng->execution_control->engine_valid &&
+        !eng->execution_control->engine_valid(
+            eng->execution_control->engine_context, eng, owner))
+        return NULL;
+    return owner;
+}
+
+exec_exception_object *exception_object(waste_exec_engine *eng,
+                                                const wasm_value *value) {
+    waste_exec_engine *owner = exception_owner(eng, value);
+    if (!owner) return NULL;
+    /* IDs increase across the sandbox, while each instance keeps its sorted
+     * subsequence. Resolve without allocating or trusting an old array index. */
+    uint32_t low = 0, high = owner->exception_object_count;
+    while (low < high) {
+        uint32_t middle = low + (high - low) / 2;
+        exec_exception_object *object = &owner->exception_objects[middle];
+        if (object->reference == value->ref) return object;
+        if (object->reference < value->ref) low = middle + 1;
+        else high = middle;
+    }
+    return NULL;
+}
+
+static int exception_reference(waste_exec_engine *eng, const exec_tag *tag, uint32_t tag_identity,
                                const wasm_value *payload, int payload_count,
                                waste_exec_engine *source_owner,
                                uint32_t source_reference, wasm_value *out,
                                exec_error *err) {
-    if (source_owner == eng && source_reference != UINT32_MAX) {
+    if (source_owner && source_reference != UINT32_MAX) {
         wasm_value existing = default_value(WASM_VALTYPE_EXNREF_NONNULL);
         existing.ref = source_reference;
+        set_exception_owner(&existing, source_owner);
         if (exception_object(eng, &existing)) {
             *out = existing;
             return 1;
@@ -54,7 +98,9 @@ static int exception_reference(waste_exec_engine *eng, const exec_tag *tag,
         exec_fail(err, EXEC_ERROR_TRAP, "invalid exception payload");
         return 0;
     }
-    if (eng->exception_object_count >= UINT32_C(0x3ffffffe)) {
+    uint32_t reference = eng->execution_control ?
+        eng->execution_control->exception_reference_cursor : eng->exception_object_count;
+    if (reference >= UINT32_C(0x3ffffffe)) {
         exec_fail(err, EXEC_ERROR_RESOURCE, "exception allocation failed");
         return 0;
     }
@@ -74,13 +120,18 @@ static int exception_reference(waste_exec_engine *eng, const exec_tag *tag,
     }
     uint32_t index = eng->exception_object_count++;
     exec_exception_object *object = &eng->exception_objects[index];
+    object->reference = EXEC_EXN_REF_BASE | reference;
+    if (eng->execution_control)
+        eng->execution_control->exception_reference_cursor++;
     object->tag = tag;
+    object->tag_identity = tag_identity;
     object->payload_count = payload_count;
     if (payload_count)
         memcpy(object->payload, payload,
                (size_t)payload_count * sizeof(payload[0]));
     *out = default_value(WASM_VALTYPE_EXNREF_NONNULL);
-    out->ref = EXEC_EXN_REF_BASE | index;
+    out->ref = object->reference;
+    set_exception_owner(out, eng);
     return 1;
 }
 
@@ -89,7 +140,7 @@ static int exception_reference(waste_exec_engine *eng, const exec_tag *tag,
  * 2 when the handler branches to the function label, and -1 on a runtime
  * failure while materializing an exception reference. */
 int handle_exception(waste_exec_context *ctx,
-                     const exec_tag *tag, const wasm_value *payload,
+                     const exec_tag *tag, uint32_t tag_identity, const wasm_value *payload,
                      int payload_count, waste_exec_engine *source_owner,
                      uint32_t source_reference) {
     waste_exec_engine *eng = ctx->engine;
@@ -104,7 +155,8 @@ int handle_exception(waste_exec_context *ctx,
             const exec_catch *catch_ = &try_instr->catches[j];
             if (catch_->kind >= 2 ||
                 (catch_->tag_index < eng->tag_count &&
-                 eng->tags[catch_->tag_index] == tag)) {
+                 (tag_identity ? eng->tags[catch_->tag_index]->identity == tag_identity :
+                                 eng->tags[catch_->tag_index] == tag))) {
                 try_index = i;
                 selected = catch_;
                 break;
@@ -126,7 +178,7 @@ int handle_exception(waste_exec_context *ctx,
             }
     if (selected->kind & 1u) {
         wasm_value reference;
-        if (!exception_reference(eng, tag, payload, payload_count,
+        if (!exception_reference(eng, tag, tag_identity, payload, payload_count,
                                  source_owner, source_reference, &reference,
                                  err))
             return -1;
@@ -140,6 +192,7 @@ int handle_exception(waste_exec_context *ctx,
         err->status = EXEC_OK;
         err->message[0] = '\0';
         err->exception_tag = NULL;
+        err->exception_tag_identity = 0;
         err->exception_payload_count = 0;
         err->exception_owner = NULL;
         err->exception_ref = UINT32_MAX;

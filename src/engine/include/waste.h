@@ -114,19 +114,21 @@ waste_status waste_instance_invoke(waste_instance *instance,
                                    size_t *result_count,
                                    waste_error *error);
 
-/* ---- Command sessions (host API 1.0) ----
+/* ---- Command sessions (host API 1.2; original record layouts retained) ----
  * A session owns an isolated process tree and in-memory filesystem. Input
  * strings/bytes are copied synchronously. No callback may reenter its session.
  * The native C structures below are not wire records: Wasm adapters encode
  * fixed-width fields explicitly and expose checked integer handles.
  */
 #define WASTE_SESSION_ABI_MAJOR 1u
-#define WASTE_SESSION_ABI_MINOR 0u
+#define WASTE_SESSION_ABI_MINOR 2u
 #define WASTE_SESSION_FEATURE_STREAMS 1u
 #define WASTE_SESSION_FEATURE_FILES 2u
 #define WASTE_SESSION_FEATURE_CANCEL 4u
 #define WASTE_SESSION_FEATURE_LIMITS 8u
-#define WASTE_SESSION_FEATURES 15u
+#define WASTE_SESSION_FEATURE_THREAD_LIMITS 16u
+#define WASTE_SESSION_FEATURE_PARK 32u
+#define WASTE_SESSION_FEATURES 63u
 
 typedef struct waste_session waste_session;
 typedef enum {
@@ -145,7 +147,9 @@ typedef enum {
     WASTE_SESSION_WAIT_NONE = 0,
     WASTE_SESSION_WAIT_INPUT = 1,
     WASTE_SESSION_WAIT_TIMER = 2,
-    WASTE_SESSION_WAIT_PUMP = 3
+    WASTE_SESSION_WAIT_PUMP = 3,
+    /* ABI 1.2: synchronization/control wait; no terminal input is requested. */
+    WASTE_SESSION_WAIT_PARK = 4
 } waste_session_wait;
 
 typedef struct {
@@ -168,6 +172,7 @@ typedef struct {
 typedef struct {
     uint32_t record_size, state, wait;
     int32_t exit_code; /* Valid only for EXITED; otherwise -1. */
+    /* Guest signal for SIGNALED or an annotated TRAPPED result; otherwise 0. */
     uint32_t signal, stdout_bytes, stderr_bytes;
     uint64_t elapsed_ns, wait_ns; /* UINT64_MAX means no timer deadline. */
     char message[256];
@@ -212,6 +217,13 @@ waste_status waste_session_start(waste_session *, const char *executable,
 waste_status waste_session_step(waste_session *, waste_error *);
 void waste_session_cancel(waste_session *);
 waste_status waste_session_inspect(const waste_session *, waste_session_result *);
+/* ABI 1.1 additions preserve the 1.0 options/result layouts. Configure before
+ * start; count includes retained records, initial threads and unreaped children.
+ * Usage is available throughout the session lifetime. */
+waste_status waste_session_set_thread_limit(waste_session *, uint32_t limit,
+                                           waste_error *);
+waste_status waste_session_thread_usage(const waste_session *, uint32_t *retained,
+                                       uint32_t *peak, uint32_t *limit);
 /* Copy APIs retain no caller memory. Output and files survive terminal outcomes
  * until delete. File inspection is allowed before start or after completion.
  * read_file copies a bounded range; list returns immediate children, one per

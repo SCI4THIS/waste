@@ -14,15 +14,15 @@
       "text": ". /tmp/clang-setup.sh; /bin/wast --verbose /root/test/aux/clang/installed.wast; CLANG_PACKAGE_RESULT=$?; printf \"__CLANG_PACKAGE_%s__\\n\" \"$CLANG_PACKAGE_RESULT\"\n"
     },
     {
-      "after": "__CLANG_PACKAGE_",
+      "after": "\n__CLANG_PACKAGE_",
       "text": "exit \"$CLANG_PACKAGE_RESULT\"\n"
     }
   ],
   "contains": [
-    "WAST: 7 PASS, 0 FAIL, 7 total",
+    "WAST: 9 PASS, 0 FAIL, 9 total",
     "__CLANG_PACKAGE_0__\r\n"
   ],
-  "assertions": 8,
+  "assertions": 10,
   "exitStatus": 0,
   "hostTimeoutMs": 900000
 }

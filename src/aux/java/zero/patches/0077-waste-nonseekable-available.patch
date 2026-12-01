@@ -1,0 +1,27 @@
+--- a/src/java.base/unix/native/libjava/io_util_md.c
++++ b/src/java.base/unix/native/libjava/io_util_md.c
+@@ -216,13 +216,24 @@ handleAvailable(FD fd, jlong *pbytes)
+                 *pbytes = n;
+                 return 1;
+             }
++#ifdef WASTE
++            /* available() is only an estimate; a non-seekable descriptor
++             * with no FIONREAD provider can safely report zero bytes. */
++            *pbytes = 0;
++            return 1;
++#endif
+         } else if (S_ISREG(mode)) {
+             size = buf64.st_size;
+         }
+     }
+
+     if ((current = lseek64(fd, 0, SEEK_CUR)) == -1) {
++#ifdef WASTE
++        *pbytes = 0;
++        return 1;
++#else
+         return 0;
++#endif
+     }
+
+     if (size < current) {

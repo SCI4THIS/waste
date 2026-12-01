@@ -140,6 +140,7 @@ static int g_browser_script_completed;
  * exports distinguish explicit guest exit from ordinary script completion. */
 static int g_browser_guest_exited, g_browser_guest_exit_status;
 static uint32_t g_execution_timeout_ms, g_execution_cancel_ms;
+static uint32_t g_memory_budget_pages = WASTE_ADAPTER_DEFAULT_MEMORY_PAGES;
 static uint64_t g_execution_started_ns, g_execution_last_ns;
 static exec_stop_reason g_execution_stop;
 /* Cooperative pump: when non-zero, the engine yields after this many
@@ -282,13 +283,13 @@ uint32_t waste_wast_load_linked_module(uint32_t ptr,uint32_t size,uint32_t id_pt
         if(!provider&&req->kind==0&&strcmp(req->module,"spectest")==0){
             g_func_imports[nf]=(exec_host_import){req->module,req->name,
                 spectest_noop,(void *)0,(void *)0,0,0,
-                EXEC_HOST_CONTROL_NONE};nf++;continue;
+                EXEC_HOST_CONTROL_NONE, NULL};nf++;continue;
         }
         if(!provider){set_error("unresolved registered module import");return EXEC_ERROR_NOT_FOUND;}
         memset(&g_error,0,sizeof(g_error));
         if(req->kind==0){uint32_t idx,type_index;if(g_linked_func_count>=LINK_MAX_IMPORTS)return EXEC_ERROR_FORMAT;st=exec_find_export(provider->engine,req->name,&idx,&g_error);if(st!=EXEC_OK)return st;
             st=exec_get_func_type_index(provider->engine,idx,&type_index,&g_error);if(st!=EXEC_OK)return st;
-            linked_func *f=&g_linked_funcs[g_linked_func_count++];f->engine=provider->engine;f->func_idx=idx;g_func_imports[nf]=(exec_host_import){req->module,req->name,linked_call,f,provider->engine,type_index,1,EXEC_HOST_CONTROL_NONE};nf++;}
+            linked_func *f=&g_linked_funcs[g_linked_func_count++];f->engine=provider->engine;f->func_idx=idx;g_func_imports[nf]=(exec_host_import){req->module,req->name,linked_call,f,provider->engine,type_index,1,EXEC_HOST_CONTROL_NONE, NULL};nf++;}
         else if(req->kind==1){exec_table *v;st=exec_find_export_table(provider->engine,req->name,&v,&g_error);if(st!=EXEC_OK)return st;g_table_imports[nt++]=(exec_table_import){req->module,req->name,v};}
         else if(req->kind==2){exec_memory *v;st=exec_find_export_memory(provider->engine,req->name,&v,&g_error);if(st!=EXEC_OK)return st;g_memory_imports[nm++]=(exec_memory_import){req->module,req->name,v};}
         else {exec_global *v;st=exec_find_export_global(provider->engine,req->name,&v,&g_error);if(st!=EXEC_OK)return st;g_global_imports[ng++]=(exec_global_import){req->module,req->name,v};}
@@ -633,10 +634,10 @@ static void browser_forget_retained(browser_wast_context *context,
 static void browser_release_superseded_anonymous(
         browser_wast_context *context) {
     if (!context->current_anonymous_script ||
-        context->store->module_count == 0)
+        native_store_registry(context->store)->module_count == 0)
         return;
     native_linked_module *current =
-        &context->store->modules[context->store->module_count - 1];
+        &native_store_registry(context->store)->modules[native_store_registry(context->store)->module_count - 1];
     if (current->id[0] || current->registered[0]) {
         context->current_anonymous_script = (void *)0;
         return;
@@ -659,7 +660,7 @@ static void browser_release_superseded_anonymous(
         exec_free(current->engine);
     }
     memset(current, 0, sizeof(*current));
-    context->store->module_count--;
+    native_store_registry(context->store)->module_count--;
     browser_forget_retained(context,
                             context->current_anonymous_script);
     context->current_anonymous_script = (void *)0;
@@ -1086,7 +1087,7 @@ static int browser_process_command(wast_stream_command_kind kind,
     }
     wast_script *script = must_retain ?
         context->retained[context->retained_count - 1] : parsed;
-    int modules_before = context->store->module_count;
+    int modules_before = native_store_registry(context->store)->module_count;
     for (int i = 0; i < script->group_count; i++) {
         wast_group *group = &script->groups[i];
         if (group->module.is_definition) continue;
@@ -1096,7 +1097,7 @@ static int browser_process_command(wast_stream_command_kind kind,
      * after iteration, never while the loop still reads script->group_count. */
     if (must_retain && script->group_count == 1 &&
         !script->groups[0].module.is_definition &&
-        context->store->module_count == modules_before) {
+        native_store_registry(context->store)->module_count == modules_before) {
         browser_forget_retained(context, script);
         return 0;
     }
@@ -1105,8 +1106,8 @@ static int browser_process_command(wast_stream_command_kind kind,
         !script->groups[0].module.is_definition &&
         !script->groups[0].module.id[0] &&
         !script->groups[0].module.register_name[0] &&
-        context->store->module_count > 0 &&
-        context->store->modules[context->store->module_count - 1].module ==
+        native_store_registry(context->store)->module_count > 0 &&
+        native_store_registry(context->store)->modules[native_store_registry(context->store)->module_count - 1].module ==
             &script->groups[0].module)
         context->current_anonymous_script = script;
     return 0;
@@ -1168,6 +1169,12 @@ static int browser_session_begin(void) {
     exec_error initialization = {0};
     if (waste_session_adapter_create(&g_yield_context.session, &initialization) != EXEC_OK) {
         add_result(0, "(session)", initialization.message);
+        return 0;
+    }
+    if (waste_session_adapter_set_memory_budget(g_yield_context.session,
+            g_memory_budget_pages, &initialization) != EXEC_OK) {
+        add_result(0, "(session)", initialization.message);
+        waste_session_delete(&g_yield_context.session);
         return 0;
     }
     g_yield_context.store = waste_session_adapter_store(g_yield_context.session);
@@ -1401,6 +1408,7 @@ uint32_t waste_wast_resume(void) {
 
 __attribute__((export_name("waste_wast_wait_kind")))
 uint32_t waste_wast_wait_kind(void) {
+    if (g_yield_active && g_yield_reason == EXEC_YIELD_PARK) return EXEC_YIELD_PARK;
     exec_yield_reason stored_reason = EXEC_YIELD_NONE;
     if (native_store_process_handler_wait_reason(
             g_yield_context.store, &stored_reason) == 0 &&
@@ -1415,6 +1423,9 @@ uint32_t waste_wast_wait_kind(void) {
 __attribute__((export_name("waste_wast_wait_timeout_ms")))
 uint32_t waste_wast_wait_timeout_ms(void) {
     uint64_t remaining_ns;
+    /* Host-policy heartbeat only: never advances a guest clock or gives an
+     * indefinite synchronization wait a guest deadline. */
+    if (g_yield_active && g_yield_reason == EXEC_YIELD_PARK) return 16;
     if (!g_yield_active ||
         !native_process_driver_wait_timeout(g_yield_context.store, &remaining_ns))
         return 0;
@@ -1431,6 +1442,14 @@ int32_t waste_wast_set_execution_limits(uint32_t timeout_ms, uint32_t cancel_ms)
     if (g_yield_active || timeout_ms > EXECUTION_MAX_TIMEOUT_MS || cancel_ms > EXECUTION_MAX_TIMEOUT_MS) return -1;
     g_execution_timeout_ms = timeout_ms;
     g_execution_cancel_ms = cancel_ms;
+    return 0;
+}
+
+/* Zero restores the default; a configured limit applies to the next session. */
+__attribute__((export_name("waste_wast_set_memory_budget_pages")))
+int32_t waste_wast_set_memory_budget_pages(uint32_t pages) {
+    if (g_yield_active || pages > 32768) return -1;
+    g_memory_budget_pages = pages ? pages : WASTE_ADAPTER_DEFAULT_MEMORY_PAGES;
     return 0;
 }
 
@@ -1490,7 +1509,7 @@ int32_t waste_wast_advance_clock_monotonic_ns(uint32_t low, uint32_t high) {
     uint64_t value = ((uint64_t)high << 32) | low;
     uint32_t reason = waste_wast_wait_kind();
     if (!g_yield_active || !g_clock_monotonic_fixed ||
-        (reason != EXEC_YIELD_READ && reason != EXEC_YIELD_SELECT) ||
+        (reason != EXEC_YIELD_READ && reason != EXEC_YIELD_SELECT && reason != EXEC_YIELD_PARK) ||
         value < g_clock_monotonic_ns) return -1;
     g_clock_monotonic_ns = value;
     return 0;
@@ -2006,6 +2025,7 @@ done:
     exec_memory_release(&private_memory);
     exec_memory_release(&observer_memory);
     exec_memory_release(&shared_memory);
+    exec_memory_page_release(cached_page);
     if (file_object) posix_kernel_file_release(file_object);
     if (fd >= 0) (void)posix_kernel_close(store->kernel, fd);
     return result;

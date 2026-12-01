@@ -9,7 +9,7 @@ OPENSSL_INPUTS := $(shell find "$(OPENSSL_UPSTREAM)" -type f ! -name .git)
 OPENSSL_STAGE := $(OPENSSL_SOURCE)/.prepared-$(OPENSSL_REVISION)
 OPENSSL_CONFIGURED := $(OPENSSL_CONFIGURE)/.configured
 OPENSSL_COMPILED := $(OPENSSL_BUILD)/.compiled
-OPENSSL_ENV = WASTE_SDK_ROOT="$(SDK_ROOT)" WASTE_OPENSSL_CC="$(CC)"
+OPENSSL_ENV = WASTE_SDK_ROOT="$(SDK_ROOT)" WASTE_OPENSSL_CC="$(CC)" WASTE_OPENSSL_LD="$(WASM_LD)"
 OPENSSL_OPTIONS := waste-wasm32 no-shared no-tests no-asm no-threads no-async \
 	no-dso no-module no-engine no-secure-memory no-quic no-sock \
 	--with-rand-seed=getrandom --prefix=/usr --openssldir=/etc/ssl
@@ -47,10 +47,11 @@ $(OPENSSL_STDIO): $(AUX_DIR)/libncurses/shared-stdio.c $(filter-out $(SDK_ROOT)/
 	mkdir -p "$(@D)"
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WASM_CFLAGS) -c "$<" -o "$@"
 
-$(OPENSSL_BUILD)/libcrypto.so.wasm: $(OPENSSL_COMPILED) $(OPENSSL_STDIO) $(LIBC_REVIEW) $(SDK_ROOT)/lib/libc.so.wasm
+$(OPENSSL_BUILD)/libcrypto.so.wasm: $(OPENSSL_COMPILED) $(OPENSSL_STDIO) $(DSO_CRT_OBJECT) $(OPENSSL_DIR)/openssl.mk $(LIBC_REVIEW) $(SDK_ROOT)/lib/libc.so.wasm
 	$(WASM_LD) --shared --import-memory --import-table --export-all --allow-undefined --no-entry \
+		--export=__wasm_call_ctors --export=__wasm_call_dtors \
 		-o "$(OPENSSL_BUILD)/libcrypto-raw.wasm" --whole-archive "$(OPENSSL_CONFIGURE)/libcrypto.a" \
-		--no-whole-archive "$(OPENSSL_STDIO)"
+		--no-whole-archive "$(OPENSSL_STDIO)" "$(DSO_CRT_OBJECT)"
 	$(PYTHON) "$(LIBC_REVIEW)" --provider "$(SDK_ROOT)/lib/libc.so.wasm" \
 		--rewrite "$(OPENSSL_BUILD)/libcrypto-raw.wasm" --output "$@"
 

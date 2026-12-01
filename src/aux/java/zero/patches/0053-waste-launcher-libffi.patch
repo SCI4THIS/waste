@@ -1,0 +1,10 @@
+--- a/make/common/modules/LauncherCommon.gmk
++++ b/make/common/modules/LauncherCommon.gmk
+@@ -145,5 +145,6 @@
+       $1_LIBS += $$(shell $$(FIND) $$(SUPPORT_OUTPUTDIR)/modules_libs/java.base $$(SUPPORT_OUTPUTDIR)/modules_libs/java.desktop -name "*.a") \
+           $$(SUPPORT_OUTPUTDIR)/modules_libs/jdk.jdwp.agent/libdt_socket.a \
+-          $$(SUPPORT_OUTPUTDIR)/modules_libs/jdk.jdwp.agent/libjdwp.a
++          $$(SUPPORT_OUTPUTDIR)/modules_libs/jdk.jdwp.agent/libjdwp.a \
++          $$(LIBFFI_LIBS)
+     endif
+   endif

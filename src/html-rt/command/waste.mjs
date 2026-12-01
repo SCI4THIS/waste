@@ -5,7 +5,7 @@ const outcomes = ["configuring", "runnable", "waiting", "exited", "signaled",
   "trapped", "failed", "cancelled", "timed_out", "limit"];
 const defaults = {maxInputBytes: 16 * 1024 * 1024, maxOutputBytes: 16 * 1024 * 1024,
   timeoutMs: 0, quantumMs: 16, maxMemoryPages: 2048, maxProcesses: 16,
-  maxFilesystemBytes: 128 * 1024 * 1024, maxInstructions: 0n};
+  maxFilesystemBytes: 128 * 1024 * 1024, maxInstructions: 0n, maxThreads: 1024};
 const pause = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 function closeIterator(iterator) {
   // User-provided cleanup may throw synchronously. It must never bypass the
@@ -81,6 +81,9 @@ export async function createWaste({engine, files = {}, limits = {}}) {
   exp = instance.exports;
   if ((exp.waste_command_version?.() >>> 16) !== 1) throw new WasteError("Incompatible command host ABI");
   const f = name => exp[`waste_command_${name}`];
+  const threadLimits = (f("version")() & 0xffff) >= 1 && (f("features")() & 16) !== 0;
+  const parking = (f("version")() & 0xffff) >= 2 && (f("features")() & 32) !== 0;
+  const abiVersion = {major: 1, minor: parking ? 2 : threadLimits ? 1 : 0};
   if ((f("features")() & 15) !== 15 || f("options_size")?.() !== 64 ||
       f("result_size")?.() !== 328 || f("file_info_size")?.() !== 32)
     throw new WasteError("Incompatible command features or record sizes");
@@ -116,7 +119,8 @@ export async function createWaste({engine, files = {}, limits = {}}) {
         elapsedNs: view.getBigUint64(32, true), waitNs: view.getBigUint64(40, true),
         message: decoder.decode(message.subarray(0, message.indexOf(0) < 0 ? 256 : message.indexOf(0))),
         resources: {memoryPagesPeak: view.getUint32(304, true), filesystemBytesPeak: view.getUint32(308, true),
-          processesPeak: view.getUint32(312, true), instructions: view.getBigUint64(320, true)}};
+          processesPeak: view.getUint32(312, true), instructions: view.getBigUint64(320, true),
+          ...(threadLimits ? {threadsPeak: view.getUint32(316, true)} : {})}};
     });
   }
   function output(handle, fd, length) {
@@ -140,7 +144,7 @@ export async function createWaste({engine, files = {}, limits = {}}) {
   }
 
   return {
-    abiVersion: {major: 1, minor: 0},
+    abiVersion,
     features: f("features")(),
     dispose() {
       if (busy) throw new WasteError("Cannot dispose an active runtime; cancel its run first");
@@ -168,11 +172,17 @@ export async function createWaste({engine, files = {}, limits = {}}) {
       const instructionLimit = BigInt(selected.maxInstructions);
       if (instructionLimit < 0n || instructionLimit > 0xffffffffffffffffn) throw new RangeError("Invalid maxInstructions");
       view.setBigUint64(32, instructionLimit, true);
+      if (!Number.isInteger(selected.maxThreads) || selected.maxThreads < 1 || selected.maxThreads > 0xffffffff)
+        throw new RangeError("Invalid maxThreads");
+      if (threadLimits) view.setUint32(40, selected.maxThreads, true);
+      else if (limits.maxThreads !== undefined || overrides.maxThreads !== undefined)
+        throw new WasteError("Engine does not support thread limits", 2);
       let handle = 0, alive = true, inputError, iterator;
       const cancel = () => { if (alive && handle) checked(f("cancel")(handle)); };
       busy = true;
       try {
-        handle = transfer(record, (pointer, length) => f("create")(1, 0, 15, pointer, length));
+        handle = transfer(record, (pointer, length) => f("create")(
+          abiVersion.major, abiVersion.minor, parking ? 63 : threadLimits ? 31 : 15, pointer, length));
         if (!handle) throw error(-1);
         const directories = new Set(["/", "/bin", "/dev", "/usr", "/usr/bin", "/usr/lib", "/lib", "/root", "/tmp", "/work"]);
         function parents(path) {
@@ -218,7 +228,7 @@ export async function createWaste({engine, files = {}, limits = {}}) {
           checked(f("step")(handle));
           result = inspect(handle);
           if (result.state < 3) await pause(result.wait === 1 ? 2 :
-            result.wait === 2 ? Math.min(Number(result.waitNs / 1000000n), 16) : 0);
+            result.wait === 2 || result.wait === 4 ? Math.min(Number(result.waitNs / 1000000n), 16) : 0);
         }
         if (inputError) throw inputError;
         const outputFiles = Object.create(null), outputErrors = Object.create(null);
@@ -287,15 +297,20 @@ export async function createWasteWorker({engine, files = {}, limits = {}, worker
       active.ack?.(true); active.ack = undefined;
     } else if (message.type === "error") active.reject(new WasteError(message.error.message, message.error.code));
   });
+  let workerAbiVersion;
   try {
     worker.postMessage({protocol: 1, type: "init", id: 0, engine, files: Object.fromEntries(assets(files)), limits});
-    await ready;
+    const initialization = await ready;
+    workerAbiVersion = initialization.abiVersion;
+    if (workerAbiVersion?.major !== 1 || !Number.isInteger(workerAbiVersion.minor) ||
+        workerAbiVersion.minor < 0 || workerAbiVersion.minor > 2)
+      throw new WasteError("Incompatible worker command ABI");
   } catch (failure) {
     if (objectURL) URL.revokeObjectURL(objectURL);
     await worker.terminate(); throw failure;
   }
   return {
-    abiVersion: {major: 1, minor: 0},
+    abiVersion: workerAbiVersion,
     async dispose() {
       if (active) throw new WasteError("Cannot dispose an active runtime; cancel its run first");
       if (disposed) return;
@@ -304,6 +319,9 @@ export async function createWasteWorker({engine, files = {}, limits = {}, worker
     },
     async run({stdin = new Uint8Array(), signal, ...job}) {
       if (disposed || active) throw new WasteError(disposed ? "Runtime is disposed" : "Runtime already has an active run");
+      if (workerAbiVersion.minor === 0 &&
+          (limits.maxThreads !== undefined || job.limits?.maxThreads !== undefined))
+        throw new WasteError("Engine does not support thread limits", 2);
       if (!Number.isSafeInteger(nextId)) throw new WasteError("Worker request ID capacity exceeded");
       const id = nextId++, streaming = Boolean(stdin?.[Symbol.asyncIterator] || stdin?.getReader);
       let resolve, reject, iterator;

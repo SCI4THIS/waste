@@ -11,11 +11,11 @@ enum {
     EXEC_MAX_FUNCS = WASM_MAX_FUNCTIONS,
     EXEC_MAX_EXPORTS = 65536,
     EXEC_MAX_NAME = WAST_MAX_EXPORT_NAME,
-    EXEC_MAX_STACK = 256,
+    EXEC_MAX_STACK = 512,
     EXEC_MAX_LOCALS = WAST_MAX_LOCALS,
     EXEC_MAX_CONTROL = EXECUTION_MAX_CONTROL_DEPTH,
-    EXEC_MAX_CALL_DEPTH = 256,
-    EXEC_MAX_CALL_ARGS = 256,
+    EXEC_MAX_CALL_DEPTH = 512,
+    EXEC_MAX_CALL_ARGS = 257,
     EXEC_MAX_GLOBALS = 2048,
     EXEC_MAX_TABLES = 16,
     EXEC_PAGE_SIZE = 65536,
@@ -25,6 +25,8 @@ enum {
     EXEC_MEMORY_PROT_EXEC = 1u << 2,
     EXEC_MEMORY_MAPPING_SHARED = 1u << 0,
     EXEC_MEMORY_MAPPING_FIXED_NOREPLACE = 1u << 1,
+    EXEC_MEMORY_MAPPING_REPLACE = 1u << 2,
+    EXEC_MEMORY_MAPPING_NORESERVE = 1u << 3,
 };
 
 /* Maximum page counts for memory32 and memory64 */
@@ -64,7 +66,7 @@ typedef struct {
             exec_catch *catches;
             uint32_t catch_count;
             uint8_t has_block_result_type;
-            uint8_t block_param_count;
+            uint16_t block_param_count;
             uint8_t block_result_count;
         };
         struct {
@@ -91,6 +93,8 @@ typedef struct {
 
 typedef struct {
     const exec_tag *tag;
+    uint32_t tag_identity;
+    uint32_t reference;
     wasm_value payload[WAST_MAX_PARAMS];
     int payload_count;
 } exec_exception_object;
@@ -135,6 +139,7 @@ typedef struct {
     char name[EXEC_MAX_NAME];
     uint32_t index;
     uint8_t kind;
+    uint32_t symbol_flags; /* Optional dylink.0 export metadata; immutable after publication. */
 } exec_export;
 
 typedef struct exec_stack {
@@ -204,6 +209,7 @@ typedef struct {
     exec_continuation_frame frames[EXEC_MAX_CALL_DEPTH];
     uint32_t local_frame_capacities[EXEC_MAX_CALL_DEPTH];
     uint64_t frame_generations[EXEC_MAX_CALL_DEPTH];
+    uint64_t host_call_tokens[EXEC_MAX_CALL_DEPTH], next_host_call_token;
     exec_yield_frame yield_frames[EXEC_MAX_CALL_DEPTH];
     exec_jump_snapshot *jump_snapshots;
     uint32_t jump_snapshot_count;
@@ -222,6 +228,37 @@ typedef struct {
     exec_host_control control;
 } exec_function_import;
 
+/* Owned execution state for one thread in one module instance. Modules keep
+ * one active state; an inactive thread can retain another without cloning
+ * memory, tables, globals, GC objects or decoded code. */
+typedef struct {
+    const waste_exec_engine *owner;
+    wasm_value *local_frames[EXEC_MAX_CALL_DEPTH];
+    exec_stack *operand_frames[EXEC_MAX_CALL_DEPTH];
+    exec_control *control_frames[EXEC_MAX_CALL_DEPTH];
+    uint32_t local_frame_capacities[EXEC_MAX_CALL_DEPTH];
+    uint32_t active_call_depth;
+    uint32_t call_func_trace[EXEC_MAX_CALL_DEPTH];
+    uint64_t frame_generations[EXEC_MAX_CALL_DEPTH];
+    uint64_t host_call_tokens[EXEC_MAX_CALL_DEPTH], next_host_call_token;
+    exec_jump_snapshot *jump_snapshots;
+    uint32_t jump_snapshot_count;
+    uint32_t jump_snapshot_capacity;
+    exec_yield_frame yield_frames[EXEC_MAX_CALL_DEPTH];
+    /* Per-depth arguments survive yield propagation; result/tail buffers
+     * also belong to the selected evaluator rather than process globals. */
+    wasm_value *call_arg_frames[EXEC_MAX_CALL_DEPTH];
+    wasm_value call_results_buffer[WAST_MAX_RESULTS];
+    wasm_value tail_args_buffer[EXEC_MAX_CALL_ARGS];
+} exec_evaluator_state;
+
+void exec_evaluator_state_destroy(exec_evaluator_state *state);
+/* Exchange ownership after guest calls have returned. No allocation occurs.
+ * The caller must separately select process ABI stack/TLS globals before
+ * entering compiled guest C, and exchange every live linked-provider state. */
+exec_status exec_evaluator_state_exchange(waste_exec_engine *engine,
+    exec_evaluator_state *inactive, exec_error *error);
+
 struct waste_exec_engine {
     /* Cloned process engines share immutable decoded code/type/export tables;
      * static_ref_count keeps those tables alive until the last clone is
@@ -229,6 +266,9 @@ struct waste_exec_engine {
      * engines that do not own a reference counter. */
     uint8_t shared_static;
     uint32_t *static_ref_count;
+    /* Zero represents the initial owner. Additional namespace owners retain
+     * the instance identity independently of shared immutable clone metadata. */
+    uint32_t instance_references;
     exec_func_type *types;
     uint32_t type_count;
     exec_func *funcs;
@@ -241,6 +281,12 @@ struct waste_exec_engine {
     exec_global owned_globals[EXEC_MAX_GLOBALS];
     uint32_t global_count;
     uint32_t import_global_count;
+    /* Compiler ABI globals, identified by explicit imports/exports. Ordinary
+     * mutable globals remain shared when evaluator threads are selected. */
+    uint8_t abi_global_kinds[EXEC_MAX_GLOBALS];
+    /* Loader-resolved GOT.func handles. Capture their original table slots;
+     * mutable GOT globals can change after clients have copied the address. */
+    uint32_t imported_function_slots[EXEC_MAX_GLOBALS];
     exec_memory *memories[WAST_MAX_MEMORIES];
     exec_memory owned_memories[WAST_MAX_MEMORIES];
     uint8_t owns_memories[WAST_MAX_MEMORIES];
@@ -280,28 +326,17 @@ struct waste_exec_engine {
     uint32_t exception_object_count;
     uint32_t exception_object_capacity;
     char instantiation_error[256];
-    wasm_value *local_frames[EXEC_MAX_CALL_DEPTH];
-    exec_stack *operand_frames[EXEC_MAX_CALL_DEPTH];
-    exec_control *control_frames[EXEC_MAX_CALL_DEPTH];
-    uint32_t local_frame_capacities[EXEC_MAX_CALL_DEPTH];
-    uint32_t active_call_depth;
-    uint32_t call_func_trace[EXEC_MAX_CALL_DEPTH];
+    exec_evaluator_state evaluator;
     exec_execution_control *execution_control;
-    uint64_t frame_generations[EXEC_MAX_CALL_DEPTH];
-    exec_jump_snapshot *jump_snapshots;
-    uint32_t jump_snapshot_count;
-    uint32_t jump_snapshot_capacity;
-    uint32_t next_jump_token; /* Monotonic across continuation restoration. */
-    exec_yield_frame yield_frames[EXEC_MAX_CALL_DEPTH];
-    /* Per-depth call arg storage and shared result/tail buffers reduce
-     * per-frame C stack usage to allow deep managed call chains without
-     * overflowing the engine's Wasm stack.  Per-depth args are needed
-     * because yield must restore the caller's original arguments. */
-    wasm_value *call_arg_frames[EXEC_MAX_CALL_DEPTH];
-    wasm_value call_results_buffer[WAST_MAX_RESULTS];
-    wasm_value tail_args_buffer[EXEC_MAX_CALL_ARGS];
+    /* Tokens remain unique across all thread states in this process instance. */
+    uint32_t next_jump_token;
     exec_clone_binding *clone_bindings;
     uint32_t clone_binding_count;
+};
+
+enum {
+    EXEC_ABI_GLOBAL_STACK = 1,
+    EXEC_ABI_GLOBAL_TLS = 2
 };
 
 /* Return values for opcode dispatch execute handlers.
@@ -336,7 +371,7 @@ typedef struct {
     int *tail_arg_count;
 } waste_exec_context;
 
-exec_status exec_raise(exec_error *error, const exec_tag *tag,
+exec_status exec_raise(exec_error *error, const exec_tag *tag, uint32_t tag_identity,
                        const wasm_value *payload, int payload_count,
                        waste_exec_engine *owner, uint32_t reference);
 
@@ -392,6 +427,12 @@ exec_status exec_memory_reserve_virtual_pages(exec_memory *memory,
 exec_status exec_memory_promote_linear_pages(exec_memory *memory,
                                              uint64_t pages,
                                              exec_error *error);
+uint64_t exec_memory_mapped_page_count(const exec_memory *memory);
+uint64_t exec_memory_resident_page_count(const exec_memory *memory);
+int exec_memory_check_resource_limits(const exec_memory *memory,
+                                      uint64_t new_linear_pages,
+                                      uint64_t added_virtual_pages,
+                                      uint64_t added_resident_pages);
 exec_status exec_memory_share_pages(exec_memory *destination,
                                     uint64_t destination_first,
                                     exec_memory *source, uint64_t source_first,
@@ -414,6 +455,13 @@ exec_status exec_memory_unmap_pages(exec_memory *memory, uint64_t first_page,
 exec_status exec_memory_map_pages(exec_memory *memory, uint64_t first_page,
                                   uint64_t page_count, uint8_t protection,
                                   uint8_t flags, exec_error *error);
+/* May extend the virtual tables. Each non-NULL backing entry is an owned
+ * reference, transferred and cleared only on successful commit. */
+typedef exec_status (*exec_memory_map_commit_hook)(void *, exec_error *);
+exec_status exec_memory_map_backing_pages(exec_memory *memory, uint64_t first_page,
+    uint64_t page_count, uint8_t protection, uint8_t flags,
+    exec_memory_page **backing, exec_memory_map_commit_hook hook, void *hook_context,
+    exec_error *error);
 int exec_memory_page_is_mapped(const exec_memory *memory, uint64_t page);
 exec_status exec_memory_set_protection(exec_memory *memory, uint64_t first_page,
                                        uint64_t page_count, uint8_t protection,
@@ -424,6 +472,7 @@ exec_status memory_address(exec_memory *memory, uint64_t base,
 exec_status exec_memory_instruction(waste_exec_context *context,
                                     const exec_instr *instruction,
                                     exec_error *error);
+exec_status exec_atomic_instruction(waste_exec_context *, const exec_instr *, exec_error *);
 exec_status exec_memory_bulk(waste_exec_context *context,
                              const exec_instr *instruction,
                              uint32_t subopcode, exec_error *error);
@@ -448,10 +497,15 @@ int reference_matches_heap(waste_exec_engine *engine,
                            int32_t heap_type, int nullable);
 wasm_value packed_field_value(wasm_value value, uint8_t packed);
 int gc_push(exec_stack *stack, wasm_value value, exec_error *error);
+int is_exnref_value(const wasm_value *value);
+waste_exec_engine *exception_owner_raw(const wasm_value *value);
+void set_exception_owner(wasm_value *value, waste_exec_engine *owner);
+waste_exec_engine *exception_owner(waste_exec_engine *engine,
+                                   const wasm_value *value);
 exec_exception_object *exception_object(waste_exec_engine *engine,
                                         const wasm_value *value);
 int handle_exception(waste_exec_context *ctx,
-                     const exec_tag *tag, const wasm_value *payload,
+                     const exec_tag *tag, uint32_t tag_identity, const wasm_value *payload,
                      int payload_count, waste_exec_engine *source_owner,
                      uint32_t source_reference);
 

@@ -1,0 +1,28 @@
+--- a/src/hotspot/cpu/zero/copy_zero.hpp
++++ b/src/hotspot/cpu/zero/copy_zero.hpp
+@@ -72,7 +72,11 @@
+ }
+ 
+ static void pd_conjoint_bytes_atomic(const void* from, void* to, size_t count) {
++#ifdef WASTE
++  _Copy_arrayof_conjoint_bytes((const HeapWord*)from, (HeapWord*)to, count);
++#else
+   memmove(to, from, count);
++#endif
+ }
+ 
+ static void pd_conjoint_jshorts_atomic(const jshort* from, jshort* to, size_t count) {
+--- a/src/hotspot/share/utilities/copy.hpp
++++ b/src/hotspot/share/utilities/copy.hpp
+@@ -122,7 +122,11 @@
+ 
+   // bytes,                 conjoint, atomic on each byte (not that it matters)
+   static void conjoint_jbytes_atomic(const void* from, void* to, size_t count) {
++#ifdef WASTE
++    pd_conjoint_bytes_atomic(from, to, count);
++#else
+     pd_conjoint_bytes(from, to, count);
++#endif
+   }
+ 
+   // jshorts,               conjoint, atomic on each jshort

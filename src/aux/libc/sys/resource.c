@@ -1,27 +1,37 @@
-/* sys/resource.c — Resource limits for the WASTE guest libc. */
+/* Process-owned limits, enforced by the selected engine kernel. */
 
-#include "../include/helper.h"
 #include <sys/resource.h>
+#include <unistd.h>
 #include <errno.h>
+#include <stdint.h>
+#include <stddef.h>
 
-static i64 resource_limits[32][2];
-static i32 resources_ready;
-static void init_resources(void){if(resources_ready)return;for(u32 i=0;i<32;i++)resource_limits[i][0]=resource_limits[i][1]=0x7fffffffffffffffLL;resources_ready=1;}
+_Static_assert(sizeof(struct rlimit)==WASTE_RLIMIT_BYTES,"guest rlimit size");
+_Static_assert(offsetof(struct rlimit,rlim_max)==WASTE_RLIMIT_MAX_OFFSET,"guest rlimit offsets");
+extern int waste_kernel_getrlimit_v1(int,struct rlimit *)
+  __attribute__((import_module("waste_kernel"),import_name("getrlimit_v1")));
+extern int waste_kernel_setrlimit_v1(int,const struct rlimit *)
+  __attribute__((import_module("waste_kernel"),import_name("setrlimit_v1")));
+extern int waste_kernel_setdtablesize_v1(int64_t)
+  __attribute__((import_module("waste_kernel"),import_name("setdtablesize_v1")));
+static int rlimit_result(int status) {
+  if(status<0){errno=-status;return -1;}
+  return status;
+}
 int getrlimit(int resource, struct rlimit *out) {
-  init_resources();
-  if (resource < 0 || resource >= 32) { errno = EINVAL; return -1; }
-  out->rlim_cur = resource_limits[resource][0];
-  out->rlim_max = resource_limits[resource][1];
-  return 0;
+  return rlimit_result(waste_kernel_getrlimit_v1(resource,out));
 }
 int setrlimit(int resource, const struct rlimit *in) {
-  init_resources();
-  if (resource < 0 || resource >= 32 || in->rlim_cur > in->rlim_max) {
-    errno = EINVAL; return -1;
-  }
-  resource_limits[resource][0] = in->rlim_cur;
-  resource_limits[resource][1] = in->rlim_max;
-  return 0;
+  return rlimit_result(waste_kernel_setrlimit_v1(resource,in));
+}
+int getdtablesize(void) {
+  struct rlimit limit;
+  return getrlimit(RLIMIT_NOFILE,&limit) ? -1 : (int)limit.rlim_cur;
+}
+/* Retained private compatibility spelling; success now actually changes the
+ * soft limit and returns it, preserving the hard limit. */
+int setdtablesize(int64_t size) {
+  return rlimit_result(waste_kernel_setdtablesize_v1(size));
 }
 int getrusage(int who, struct rusage *usage) {
   /* The runtimes supply wall/deadline clocks, not guest CPU accounting.

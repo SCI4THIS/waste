@@ -23,7 +23,10 @@
   (import "libc" "dlerror" (func $dlerror (result i32)))
   (data (i32.const 180000) "/unsupported\00symbol\00")
 
-  ;; Unsupported broker capabilities retain ENOSYS; local services report precise errors.
+  ;; Socket wrappers report EOPNOTSUPP without a broker; other unavailable
+  ;; boundaries retain ENOSYS and local services report precise errors.
+  (func $is_eopnotsupp (result i32)
+    call $errno_location i32.load i32.const 95 i32.eq)
   (func $is_enosys (result i32)
     call $errno_location i32.load i32.const 38 i32.eq)
   (func $is_enoent (result i32)
@@ -82,15 +85,15 @@
 
   (func (export "boundary-socket") (result i32)
     i32.const 2 i32.const 1 i32.const 0 call $socket
-    i32.const -1 i32.eq call $is_enosys i32.and)
+    i32.const -1 i32.eq call $is_eopnotsupp i32.and)
 
   (func (export "boundary-connect") (result i32)
     i32.const 0 i32.const 0 i32.const 0 call $connect
-    i32.const -1 i32.eq call $is_enosys i32.and)
+    i32.const -1 i32.eq call $is_eopnotsupp i32.and)
 
   (func (export "boundary-getpeername") (result i32)
     i32.const 0 i32.const 0 i32.const 0 call $getpeername
-    i32.const -1 i32.eq call $is_enosys i32.and)
+    i32.const -1 i32.eq call $is_eopnotsupp i32.and)
 
   (func (export "boundary-getaddrinfo") (result i32)
     i32.const 180000 i32.const 0 i32.const 0 i32.const 181000

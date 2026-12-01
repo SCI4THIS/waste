@@ -5,10 +5,16 @@
 #include "lib/include/path.h"
 #include "lib/include/sys/mman.h"
 #include "../vfs/usr/include/waste/abi/resource.h"
+#include "../vfs/usr/include/waste/abi/thread.h"
+#include "../vfs/usr/include/waste/abi/spawn.h"
+#include "../vfs/usr/include/waste/abi/memory.h"
+#include "../vfs/usr/include/waste/abi/io.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+
+_Static_assert(WASTE_THREAD_MAX == POSIX_KERNEL_THREAD_MAX, "shared-v1 thread bound");
 
 static void guest_platform_trace(native_store *store, const char *event) {
     if (store && store->guest_platform && store->guest_platform->trace)
@@ -29,6 +35,13 @@ static int32_t guest_platform_read(native_store *store, int32_t fd, void *bytes,
 static int32_t guest_platform_write(native_store *store, int32_t fd, const void *bytes, uint32_t length) {
     return store && store->guest_platform && store->guest_platform->write ?
         store->guest_platform->write(store->guest_platform_data, fd, bytes, length) : -POSIX_ENOSYS;
+}
+
+static int guest_posix_cancellation_wait_pending(native_store *store) {
+    if (!store || !store->kernel) return 0;
+    native_process_capsule *capsule = native_store_active_capsule(store);
+    native_thread_execution *thread = capsule ? native_process_capsule_thread(capsule) : NULL;
+    return native_thread_cancellation_pending(thread) && thread->cancel_waiting;
 }
 
 static void guest_posix_le32(uint8_t *bytes, uint32_t value) {
@@ -83,10 +96,31 @@ exec_status guest_posix_result(int32_t value, wasm_value *results,
 static void guest_posix_set_errno(native_store *store,
                                    const waste_exec_engine *caller, int value);
 
+static int guest_posix_sync_file_range(native_store *store,
+        native_process_capsule *capsule, uint64_t address, uint64_t length,
+        int require_file_coverage, exec_error *error);
+
+typedef struct {
+    native_store *store;
+    native_process_capsule *capsule;
+    uint64_t address, length;
+    int status;
+} guest_mapping_commit;
+
+static exec_status guest_posix_mapping_commit(void *context, exec_error *error) {
+    guest_mapping_commit *commit = context;
+    commit->status = guest_posix_sync_file_range(commit->store, commit->capsule,
+        commit->address, commit->length, 0, error);
+    if (commit->status < 0)
+        return exec_fail(error, EXEC_ERROR_UNSUPPORTED, "file mapping writeback failed");
+    return EXEC_OK;
+}
+
 static exec_status guest_posix_mmap(void *data, const wasm_value *args,
                                      int arg_count, wasm_value *results,
                                      int *result_count, exec_error *error,
                                      const waste_exec_engine *caller) {
+    (void)error;
     native_store *store = (native_store *)data;
     native_process_capsule *capsule;
     uint64_t address;
@@ -94,17 +128,20 @@ static exec_status guest_posix_mmap(void *data, const wasm_value *args,
     uint8_t flags;
     uint8_t requested_protection;
     uint64_t file_size = 0;
-    uint64_t object_id = 0;
     posix_file_object *file_object = NULL;
     uint64_t requested_length;
+    exec_memory_page **backing = NULL;
+    uint64_t pages = 0;
     int file_writable = 0;
     int status;
-    if (!store || arg_count != 6 || args[1].i32 <= 0 ||
-        args[0].i32 < 0 || args[5].i64 < 0 ||
+    if (!store || arg_count != 6 || !args[1].i32 || args[5].i64 < 0 ||
         (args[5].i64 % EXEC_PAGE_SIZE) != 0 ||
+        (args[2].i32 & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) ||
         !!(args[3].i32 & MAP_SHARED) == !!(args[3].i32 & MAP_PRIVATE) ||
         args[3].i32 & ~(MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS |
-                        MAP_FIXED_NOREPLACE)) {
+                        MAP_FIXED_NOREPLACE | MAP_FIXED | MAP_NORESERVE) ||
+        ((args[3].i32 & MAP_FIXED) && (args[3].i32 & MAP_FIXED_NOREPLACE)) ||
+        ((args[3].i32 & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && !args[0].i32)) {
         guest_posix_set_errno(store, caller, POSIX_EINVAL);
         return guest_posix_result(-1, results, result_count);
     }
@@ -117,140 +154,94 @@ static exec_status guest_posix_mmap(void *data, const wasm_value *args,
         return guest_posix_result(-1, results, result_count);
     }
     requested_length = (uint32_t)args[1].i32;
-    if ((args[3].i32 & MAP_ANONYMOUS) == 0 &&
-        (posix_kernel_file_size(store->kernel, args[4].i32, &file_size) != 0 ||
-         posix_kernel_file_identity(store->kernel, args[4].i32,
-                                    &object_id, &file_writable) != 0 ||
-         (uint64_t)args[5].i64 > file_size ||
-         requested_length > file_size - (uint64_t)args[5].i64)) {
-        guest_posix_set_errno(store, caller, POSIX_EINVAL);
-        return guest_posix_result(-1, results, result_count);
-    }
-    if ((args[3].i32 & MAP_ANONYMOUS) == 0 &&
-        (args[3].i32 & MAP_SHARED) != 0 &&
-        (args[2].i32 & PROT_WRITE) != 0 && !file_writable) {
-        guest_posix_set_errno(store, caller, POSIX_EACCES);
-        return guest_posix_result(-1, results, result_count);
-    }
+    pages = (requested_length + EXEC_PAGE_SIZE - 1) / EXEC_PAGE_SIZE;
     address = (uint32_t)args[0].i32;
     flags = (args[3].i32 & MAP_SHARED) ? EXEC_MEMORY_MAPPING_SHARED : 0;
-    if (args[3].i32 & MAP_FIXED_NOREPLACE)
-        flags |= EXEC_MEMORY_MAPPING_FIXED_NOREPLACE;
+    if (args[3].i32 & MAP_FIXED_NOREPLACE) flags |= EXEC_MEMORY_MAPPING_FIXED_NOREPLACE;
+    if (args[3].i32 & MAP_FIXED) flags |= EXEC_MEMORY_MAPPING_REPLACE;
+    if (args[3].i32 & MAP_NORESERVE) flags |= EXEC_MEMORY_MAPPING_NORESERVE;
     requested_protection = (uint8_t)args[2].i32;
     capsule = native_store_active_capsule(store);
-    status = native_process_capsule_mmap_range(
-        capsule, address, (uint32_t)args[1].i32,
-        (uint8_t)(requested_protection | EXEC_MEMORY_PROT_WRITE),
-        flags, &mapped_address);
-    if (status != 0 || mapped_address > INT32_MAX) {
-        guest_posix_set_errno(store, caller,
-                               status < 0 ? -status : POSIX_ENOMEM);
-        return guest_posix_result(-1, results, result_count);
+    status = native_process_capsule_mmap_location(capsule, address, requested_length,
+        requested_protection, flags, &mapped_address);
+    if (status || mapped_address > UINT32_MAX) {
+        if (!status) status = -POSIX_ENOMEM;
+        goto failed;
     }
-    if ((args[3].i32 & MAP_ANONYMOUS) == 0 &&
-        posix_kernel_file_retain(store->kernel, args[4].i32,
-                                  &file_object, &file_writable) != 0) {
-        (void)native_process_capsule_munmap_range(
-            capsule, mapped_address, requested_length);
-        guest_posix_set_errno(store, caller, POSIX_EBADF);
-        return guest_posix_result(-1, results, result_count);
+    if (!(args[3].i32 & MAP_ANONYMOUS)) {
+        status = posix_kernel_file_retain(store->kernel, args[4].i32, &file_object, &file_writable);
+        if (status) goto failed;
+        file_size = file_object->data_capacity;
+        if ((flags & EXEC_MEMORY_MAPPING_SHARED) &&
+            (requested_protection & EXEC_MEMORY_PROT_WRITE) && !file_writable) {
+            status = -POSIX_EACCES;
+            goto failed;
+        }
     }
-    if ((args[3].i32 & MAP_ANONYMOUS) == 0) {
-        uint8_t page[EXEC_PAGE_SIZE];
-        uint64_t pages = (requested_length +
-                          EXEC_PAGE_SIZE - 1) / EXEC_PAGE_SIZE;
-        exec_memory *memory = capsule && capsule->engine ?
-            capsule->engine->memory : NULL;
-        for (uint64_t page_index = 0; page_index < pages; page_index++) {
-            uint64_t file_offset = (uint64_t)args[5].i64 +
-                                   page_index * EXEC_PAGE_SIZE;
-            size_t bytes_to_read = file_offset < file_size ?
-                (size_t)((file_size - file_offset) > EXEC_PAGE_SIZE ?
-                         EXEC_PAGE_SIZE : file_size - file_offset) : 0;
-            memset(page, 0, sizeof(page));
-            if ((args[3].i32 & MAP_SHARED) != 0) {
-                exec_memory_page *shared_page = NULL;
-                status = native_store_shared_file_page(
-                    store, file_object, file_offset, &shared_page);
-                if (status != 0 || !memory ||
-                    exec_memory_bind_shared_page(
-                        memory, mapped_address / EXEC_PAGE_SIZE + page_index,
-                        shared_page, error) != EXEC_OK) {
-                    (void)native_process_capsule_munmap_range(
-                        capsule, mapped_address, pages * EXEC_PAGE_SIZE);
-                    posix_kernel_file_release(file_object);
-                    guest_posix_set_errno(store, caller,
-                                           status < 0 ? -status : POSIX_EINVAL);
-                    return guest_posix_result(-1, results, result_count);
+    {
+        const exec_memory *memory = capsule && capsule->engine ? capsule->engine->memory : NULL;
+        uint64_t first_page = mapped_address / EXEC_PAGE_SIZE;
+        uint64_t added_virtual = pages;
+        uint64_t added_resident = (file_object || (flags & EXEC_MEMORY_MAPPING_SHARED)) ? pages : 0;
+        if (memory && (flags & EXEC_MEMORY_MAPPING_REPLACE)) {
+            added_virtual = 0;
+            for (uint64_t p = first_page; p < first_page + pages; p++)
+                if (!exec_memory_page_is_mapped(memory, p)) added_virtual++;
+            if (added_resident) {
+                added_resident = 0;
+                for (uint64_t p = first_page; p < first_page + pages; p++)
+                    if (p >= memory->pages || !memory->page_data || !memory->page_data[p])
+                        added_resident++;
+            }
+        }
+        if (exec_memory_check_resource_limits(memory, 0, added_virtual, added_resident) != 0) {
+            status = -POSIX_ENOMEM;
+            goto failed;
+        }
+    }
+    if (file_object || (flags & EXEC_MEMORY_MAPPING_SHARED)) {
+        if (pages > SIZE_MAX / sizeof(*backing)) { status = -POSIX_ENOMEM; goto failed; }
+        backing = calloc((size_t)pages, sizeof(*backing));
+        if (!backing) { status = -POSIX_ENOMEM; goto failed; }
+        for (uint64_t page = 0; page < pages; page++) {
+            uint64_t file_offset = (uint64_t)args[5].i64 + page * EXEC_PAGE_SIZE;
+            if (file_object && (flags & EXEC_MEMORY_MAPPING_SHARED)) {
+                status = native_store_shared_file_page(store, file_object, file_offset, &backing[page]);
+                if (status) goto failed;
+            } else {
+                backing[page] = exec_memory_page_allocate(store->execution_control.resources);
+                if (!backing[page]) { status = -POSIX_ENOMEM; goto failed; }
+                backing[page]->shared = !!(flags & EXEC_MEMORY_MAPPING_SHARED);
+                if (file_object && file_offset < file_size) {
+                    size_t count = file_size - file_offset < EXEC_PAGE_SIZE ?
+                        (size_t)(file_size - file_offset) : EXEC_PAGE_SIZE;
+                    status = posix_kernel_file_read_at(store->kernel, args[4].i32,
+                        file_offset, backing[page]->bytes, count);
+                    if (status != (int)count) { if (status >= 0) status = -POSIX_EIO; goto failed; }
                 }
-                continue;
-            }
-            status = bytes_to_read == 0 ? 0 : posix_kernel_file_read_at(
-                store->kernel, args[4].i32, file_offset, page,
-                bytes_to_read);
-            if (status != (int)bytes_to_read || !memory ||
-                exec_memory_write(memory,
-                                  mapped_address + page_index * EXEC_PAGE_SIZE,
-                                  page, sizeof(page), error) != EXEC_OK) {
-                (void)native_process_capsule_munmap_range(
-                    capsule, mapped_address,
-                    pages * EXEC_PAGE_SIZE);
-                posix_kernel_file_release(file_object);
-                guest_posix_set_errno(store, caller,
-                                       status < 0 ? -status : POSIX_EINVAL);
-                return guest_posix_result(-1, results, result_count);
             }
         }
-        if (exec_memory_set_protection(memory,
-                mapped_address / EXEC_PAGE_SIZE, pages,
-                requested_protection, error) != EXEC_OK) {
-            (void)native_process_capsule_munmap_range(
-                capsule, mapped_address, pages * EXEC_PAGE_SIZE);
-            posix_kernel_file_release(file_object);
-            guest_posix_set_errno(store, caller, POSIX_EINVAL);
-            return guest_posix_result(-1, results, result_count);
-        }
-        if ((args[3].i32 & MAP_SHARED) != 0 &&
-            exec_memory_mark_shared_pages(
-                memory, mapped_address / EXEC_PAGE_SIZE, pages, error) != EXEC_OK) {
-            (void)native_process_capsule_munmap_range(
-                capsule, mapped_address, pages * EXEC_PAGE_SIZE);
-            posix_kernel_file_release(file_object);
-            guest_posix_set_errno(store, caller, POSIX_EINVAL);
-            return guest_posix_result(-1, results, result_count);
-        }
-        if (exec_memory_clear_dirty_pages(
-                memory, mapped_address / EXEC_PAGE_SIZE, pages, error) != EXEC_OK) {
-            (void)native_process_capsule_munmap_range(
-                capsule, mapped_address, pages * EXEC_PAGE_SIZE);
-            guest_posix_set_errno(store, caller, POSIX_EINVAL);
-            return guest_posix_result(-1, results, result_count);
-        }
-    } else if (requested_protection !=
-               (EXEC_MEMORY_PROT_READ | EXEC_MEMORY_PROT_WRITE)) {
-        if (exec_memory_set_protection(
-                capsule->engine->memory, mapped_address / EXEC_PAGE_SIZE,
-                ((uint64_t)(uint32_t)args[1].i32 + EXEC_PAGE_SIZE - 1) /
-                    EXEC_PAGE_SIZE,
-                requested_protection, error) != EXEC_OK) {
-            (void)native_process_capsule_munmap_range(
-                capsule, mapped_address, (uint32_t)args[1].i32);
-            guest_posix_set_errno(store, caller, POSIX_EINVAL);
-            return guest_posix_result(-1, results, result_count);
-        }
     }
-    if ((args[3].i32 & MAP_ANONYMOUS) == 0 &&
-        (!file_object || native_process_capsule_record_file_mapping(
-            capsule, mapped_address, requested_length, file_object,
-            (uint64_t)args[5].i64,
-            (args[3].i32 & MAP_SHARED) != 0, file_writable) != 0)) {
-        (void)native_process_capsule_munmap_range(
-            capsule, mapped_address, requested_length);
-        posix_kernel_file_release(file_object);
-        guest_posix_set_errno(store, caller, POSIX_ENOMEM);
-        return guest_posix_result(-1, results, result_count);
+    guest_mapping_commit commit = {store, capsule, mapped_address, pages * EXEC_PAGE_SIZE, 0};
+    status = native_process_capsule_mmap_backing_range(capsule, address, requested_length,
+        requested_protection, flags, backing, file_object, (uint64_t)args[5].i64,
+        file_writable, (flags & EXEC_MEMORY_MAPPING_REPLACE) ? guest_posix_mapping_commit : NULL,
+        &commit, &mapped_address);
+    if (status) {
+        if (commit.status < 0) status = commit.status;
+        goto failed;
     }
+    if (file_object && (flags & EXEC_MEMORY_MAPPING_SHARED))
+        posix_kernel_file_zero_view_tails(file_object, (uint64_t)args[5].i64, pages * EXEC_PAGE_SIZE);
+    /* Commit consumed every incoming page and the retained inode reference. */
+    free(backing);
     return guest_posix_result((int32_t)mapped_address, results, result_count);
+failed:
+    if (backing) for (uint64_t page = 0; page < pages; page++) exec_memory_page_release(backing[page]);
+    free(backing);
+    posix_kernel_file_release(file_object);
+    guest_posix_set_errno(store, caller, status < 0 ? -status : POSIX_EINVAL);
+    return guest_posix_result(-1, results, result_count);
 }
 
 static int guest_posix_sync_file_range(native_store *store,
@@ -292,9 +283,14 @@ static int guest_posix_sync_file_range(native_store *store,
             mapping->address : address;
         uint64_t overlap_end = mapping_end < end ? mapping_end : end;
         if (!mapping->shared || cursor >= overlap_end) continue;
-        if (mapping->file_offset > file_size ||
-            mapping->length > file_size - mapping->file_offset)
-            return -POSIX_EIO;
+        /* A mapping may extend beyond EOF, including after truncation. Its
+         * partial page is accessible, but non-file bytes never grow the inode
+         * through writeback. Wholly absent pages need no flush or read. */
+        if (mapping->file_offset >= file_size) continue;
+        uint64_t file_length = file_size - mapping->file_offset;
+        if (file_length < mapping->length &&
+            overlap_end > mapping->address + file_length)
+            overlap_end = mapping->address + file_length;
         while (cursor < overlap_end) {
             uint64_t page_index = cursor / EXEC_PAGE_SIZE;
             size_t in_page = (size_t)(cursor % EXEC_PAGE_SIZE);
@@ -309,7 +305,9 @@ static int guest_posix_sync_file_range(native_store *store,
             if (exec_memory_read_backing(memory, cursor, page, chunk, error) !=
                 EXEC_OK)
                 return -POSIX_EFAULT;
-            if (!mapping->writable) return -POSIX_EACCES;
+            /* Access permissions were checked when writable shared access was
+             * admitted by mmap/mprotect. This view may itself be read-only:
+             * a writable alias can dirty the same inode backing page. */
             status = posix_kernel_file_write_object(
                 store->kernel, mapping->file_object,
                 mapping->file_offset + cursor - mapping->address,
@@ -334,10 +332,10 @@ static exec_status guest_posix_munmap(void *data, const wasm_value *args,
     native_process_capsule *capsule;
     uint64_t length;
     int status;
-    if (!store || arg_count != 2 || args[0].i32 < 0 || args[1].i32 <= 0 ||
+    if (!store || arg_count != 2 || !args[1].i32 ||
         ((uint32_t)args[0].i32 % EXEC_PAGE_SIZE) != 0) {
         guest_posix_set_errno(store, caller, POSIX_EINVAL);
-        return guest_posix_result(-POSIX_EINVAL, results, result_count);
+        return guest_posix_result(-1, results, result_count);
     }
     length = ((uint64_t)(uint32_t)args[1].i32 + EXEC_PAGE_SIZE - 1) /
              EXEC_PAGE_SIZE * EXEC_PAGE_SIZE;
@@ -351,7 +349,7 @@ static exec_status guest_posix_munmap(void *data, const wasm_value *args,
     status = native_process_capsule_munmap_range(
         capsule, (uint32_t)args[0].i32, length);
     if (status < 0) guest_posix_set_errno(store, caller, -status);
-    return guest_posix_result(status, results, result_count);
+    return guest_posix_result(status < 0 ? -1 : 0, results, result_count);
 }
 
 static exec_status guest_posix_msync(void *data, const wasm_value *args,
@@ -361,7 +359,7 @@ static exec_status guest_posix_msync(void *data, const wasm_value *args,
     native_store *store = (native_store *)data;
     native_process_capsule *capsule;
     int status;
-    if (!store || arg_count != 3 || args[0].i32 < 0 || args[1].i32 <= 0 ||
+    if (!store || arg_count != 3 || !args[1].i32 ||
         ((uint32_t)args[0].i32 % EXEC_PAGE_SIZE) != 0 ||
         args[2].i32 != MS_SYNC) {
         guest_posix_set_errno(store, caller, POSIX_EINVAL);
@@ -370,7 +368,8 @@ static exec_status guest_posix_msync(void *data, const wasm_value *args,
     capsule = native_store_active_capsule(store);
     status = guest_posix_sync_file_range(
         store, capsule, (uint32_t)args[0].i32,
-        (uint32_t)args[1].i32, 1, error);
+        ((uint64_t)(uint32_t)args[1].i32 + EXEC_PAGE_SIZE - 1) /
+            EXEC_PAGE_SIZE * EXEC_PAGE_SIZE, 1, error);
     if (status < 0) {
         guest_posix_set_errno(store, caller, -status);
         return guest_posix_result(-1, results, result_count);
@@ -384,9 +383,10 @@ static exec_status guest_posix_mprotect(void *data, const wasm_value *args,
                                          const waste_exec_engine *caller) {
     native_store *store = (native_store *)data;
     (void)error;
-    if (!store || arg_count != 3 || args[0].i32 < 0 || args[1].i32 <= 0) {
+    if (!store || arg_count != 3 || !args[1].i32 ||
+        (args[2].i32 & ~(PROT_READ | PROT_WRITE | PROT_EXEC))) {
         guest_posix_set_errno(store, caller, POSIX_EINVAL);
-        return guest_posix_result(-POSIX_EINVAL, results, result_count);
+        return guest_posix_result(-1, results, result_count);
     }
     if ((args[2].i32 & PROT_WRITE) != 0) {
         native_process_capsule *capsule = native_store_active_capsule(store);
@@ -407,7 +407,7 @@ static exec_status guest_posix_mprotect(void *data, const wasm_value *args,
         native_store_active_capsule(store), (uint32_t)args[0].i32,
         (uint32_t)args[1].i32, (uint8_t)args[2].i32);
     if (status < 0) guest_posix_set_errno(store, caller, -status);
-    return guest_posix_result(status, results, result_count);
+    return guest_posix_result(status < 0 ? -1 : 0, results, result_count);
 }
 
 static exec_status guest_posix_posix_madvise(void *data, const wasm_value *args,
@@ -639,10 +639,10 @@ static exec_status guest_posix_open(void *data, const wasm_value *args,
     return guest_posix_result(result, results, result_count);
 }
 
-static exec_status guest_posix_shm_open(void *data, const wasm_value *args,
+static exec_status guest_posix_shm_open_impl(void *data, const wasm_value *args,
                                          int arg_count, wasm_value *results,
                                          int *result_count, exec_error *error,
-                                         const waste_exec_engine *caller) {
+                                         const waste_exec_engine *caller, int versioned) {
     native_store *store = (native_store *)data;
     char *name = NULL;
     size_t length = 0;
@@ -651,6 +651,8 @@ static exec_status guest_posix_shm_open(void *data, const wasm_value *args,
     (void)error;
     if (arg_count != 3 || !guest_posix_guest_path(
             caller, (uint32_t)args[0].i32, &name, &length, &errno_value)) {
+        if (versioned) return guest_posix_result(
+            -(errno_value ? errno_value : POSIX_EINVAL), results, result_count);
         guest_posix_set_errno(store, caller,
                                errno_value ? errno_value : POSIX_EINVAL);
         return guest_posix_result(-1, results, result_count);
@@ -658,9 +660,20 @@ static exec_status guest_posix_shm_open(void *data, const wasm_value *args,
     result = store && store->kernel ? posix_kernel_shm_open(
         store->kernel, (const uint8_t *)name, length, args[1].i32,
         args[2].i32) : -POSIX_ENOSYS;
-    if (result < 0) guest_posix_set_errno(store, caller, -result);
+    if (!versioned && result < 0) guest_posix_set_errno(store, caller, -result);
     free(name);
     return guest_posix_result(result, results, result_count);
+}
+
+static exec_status guest_posix_shm_open(void *data, const wasm_value *args,
+        int count, wasm_value *results, int *result_count, exec_error *error,
+        const waste_exec_engine *caller) {
+    return guest_posix_shm_open_impl(data,args,count,results,result_count,error,caller,0);
+}
+static exec_status guest_posix_shm_open_v1(void *data, const wasm_value *args,
+        int count, wasm_value *results, int *result_count, exec_error *error,
+        const waste_exec_engine *caller) {
+    return guest_posix_shm_open_impl(data,args,count,results,result_count,error,caller,1);
 }
 
 static exec_status guest_posix_shm_unlink(void *data, const wasm_value *args,
@@ -828,8 +841,7 @@ static exec_status guest_posix_ftruncate(void *data, const wasm_value *args,
     native_store *store = (native_store *)data;
     int status;
     (void)error;
-    if (!store || arg_count != 2 || args[1].i64 < 0 ||
-        (uint64_t)args[1].i64 > SIZE_MAX) {
+    if (!store || arg_count != 2 || args[1].i64 < 0) {
         guest_posix_set_errno(store, caller, POSIX_EINVAL);
         return guest_posix_result(-1, results, result_count);
     }
@@ -842,7 +854,8 @@ static exec_status guest_posix_ftruncate(void *data, const wasm_value *args,
 /* C function pointers address the shared table. Table-free legacy WAT probes
  * retain their local function-index ABI; a bad table slot never falls back. */
 static exec_status guest_posix_handle_signal(native_store *store,
-    const waste_exec_engine *caller, int signal, int *restart, exec_error *error) {
+    const waste_exec_engine *caller, int signal, const posix_sigset *entry_mask,
+    int *restart, exec_error *error) {
     posix_signal_disposition disposition;
     uint32_t handler;
     *restart = 0;
@@ -888,7 +901,7 @@ static exec_status guest_posix_handle_signal(native_store *store,
     if (control != &store->execution_control)
         return exec_fail(error, EXEC_ERROR_TRAP, "signal handler has no process execution control");
     posix_sigset saved_mask;
-    if (posix_kernel_signal_enter_handler(store->kernel, signal, &saved_mask))
+    if (posix_kernel_signal_enter_handler(store->kernel, signal, entry_mask, &saved_mask))
         return exec_fail(error, EXEC_ERROR_TRAP, "cannot mask signal handler");
     uint64_t quantum = control->pump_quantum_ns;
     control->pump_quantum_ns = 0;
@@ -905,11 +918,12 @@ static exec_status guest_posix_handle_signal(native_store *store,
 
 static exec_status guest_posix_deliver_signal(native_store *store,
     const waste_exec_engine *caller, int *restart, exec_error *error) {
-    int signal = posix_kernel_signal_last_delivered(store->kernel);
+    posix_sigset entry_mask = {{0}};
+    int signal = posix_kernel_signal_take_delivery(store->kernel, &entry_mask);
     *restart = 1;
     do {
         int action_restart = 0;
-        exec_status status = guest_posix_handle_signal(store, caller, signal,
+        exec_status status = guest_posix_handle_signal(store, caller, signal, &entry_mask,
                                                        &action_restart, error);
         *restart &= action_restart;
         if (status != EXEC_OK) return status;
@@ -921,7 +935,7 @@ static exec_status guest_posix_deliver_signal(native_store *store,
         native_process_capsule *capsule = native_store_active_capsule(store);
         if (!capsule || !capsule->is_application ||
             !posix_kernel_signal_interrupt(store->kernel)) break;
-        signal = posix_kernel_signal_last_delivered(store->kernel);
+        signal = posix_kernel_signal_take_delivery(store->kernel, &entry_mask);
     } while (signal > 0);
     return EXEC_OK;
 }
@@ -930,14 +944,56 @@ exec_status guest_posix_poll_signal(void *data, const waste_exec_engine *caller,
                                     exec_error *error) {
     native_store *store = data;
     native_process_capsule *capsule = native_store_active_capsule(store);
+    native_thread_execution *thread = capsule ? native_process_capsule_thread(capsule) : NULL;
     /* A resumed blocking import owns EINTR/restart semantics. Do not consume
      * its signal while rebuilding the saved call chain above that import. */
-    if (!capsule || !capsule->is_application || store->kernel->wait.active ||
-        (caller->active_call_depth < EXEC_MAX_CALL_DEPTH &&
-         caller->yield_frames[caller->active_call_depth].valid) ||
+    if (!thread || !capsule->is_application || thread->tls_initializing || thread->create_pending ||
+        posix_kernel_thread(store->kernel)->wait.active ||
+        (thread->atomic_kind == NATIVE_WORD_WAIT_LIBC && thread->atomic_state != NATIVE_ATOMIC_IDLE) ||
+        (caller->evaluator.active_call_depth < EXEC_MAX_CALL_DEPTH &&
+         caller->evaluator.yield_frames[caller->evaluator.active_call_depth].valid) ||
         !posix_kernel_signal_interrupt(store->kernel)) return EXEC_OK;
     int restart;
-    return guest_posix_deliver_signal(store, caller, &restart, error);
+    exec_status status = guest_posix_deliver_signal(store, caller, &restart, error);
+    if (status != EXEC_OK && thread->atomic_kind == NATIVE_WORD_WAIT_WASM) {
+        /* Delivery may occur at the opcode checkpoint before the resumed wait
+         * hook runs. A jump/trap must retire the abandoned instruction's word. */
+        thread->atomic_state = NATIVE_ATOMIC_IDLE;
+        thread->atomic_memory = NULL;
+    }
+    return status;
+}
+
+static exec_status guest_posix_wait_word_v1(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    if (argc != 4 || args[0].type != WASM_VALTYPE_I32 || args[1].type != WASM_VALTYPE_I32 ||
+        args[2].type != WASM_VALTYPE_I32 || args[3].type != WASM_VALTYPE_I64)
+        return guest_posix_result(-POSIX_EINVAL, results, count);
+    int32_t result;
+    exec_status status = native_store_wait_word(data, caller, caller ? caller->memory : NULL,
+        (uint32_t)args[0].i32, (uint32_t)args[1].i32, args[2].i32, (uint64_t)args[3].i64,
+        &result, error);
+    if (status != EXEC_OK) return status;
+    if (result == -POSIX_EINTR) {
+        int restart;
+        status = guest_posix_deliver_signal(data, caller, &restart, error);
+        if (status != EXEC_OK) return status;
+        /* This primitive never restarts. Its libc caller owns predicate
+         * retries against the original absolute deadline. */
+    }
+    return guest_posix_result(result, results, count);
+}
+
+static exec_status guest_posix_wake_word_v1(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    if (argc != 2 || args[0].type != WASM_VALTYPE_I32 || args[1].type != WASM_VALTYPE_I32)
+        return guest_posix_result(-POSIX_EINVAL, results, count);
+    int32_t result;
+    exec_status status = native_store_wake_word(data, caller ? caller->memory : NULL,
+        (uint32_t)args[0].i32, (uint32_t)args[1].i32, &result, error);
+    return status == EXEC_OK ? guest_posix_result(result, results, count) : status;
 }
 
 static void guest_posix_echo(void *context, int fd, const uint8_t *bytes, int length) {
@@ -959,10 +1015,18 @@ int guest_posix_enqueue_input(native_store *store, int fd, const uint8_t *bytes,
                                               guest_posix_echo, store);
 }
 
-static exec_status guest_posix_read(void *data, const wasm_value *args,
+static exec_status guest_posix_io_prepare(exec_memory *memory, uint32_t receipt,
+        uint32_t buffer, uint32_t length, int writing_buffer, exec_error *error) {
+    exec_status status = exec_memory_prepare_write(memory, receipt, WASTE_IO_RESULT_BYTES, error);
+    if (status == EXEC_OK && writing_buffer)
+        status = exec_memory_prepare_write(memory, buffer, length, error);
+    return status;
+}
+
+static exec_status guest_posix_read_common(void *data, const wasm_value *args,
                                      int arg_count, wasm_value *results,
                                      int *result_count, exec_error *error,
-                                     const waste_exec_engine *caller) {
+                                     const waste_exec_engine *caller, uint32_t receipt) {
     native_store *store = (native_store *)data;
     exec_memory *memory = (void *)0;
     uint8_t *buffer = NULL;
@@ -970,8 +1034,14 @@ static exec_status guest_posix_read(void *data, const wasm_value *args,
     uint32_t count;
     if (arg_count != 3 || guest_posix_memory(caller, &memory, error) != EXEC_OK)
         return error->status;
+    if (guest_posix_cancellation_wait_pending(store)) {
+        posix_kernel_cancel_wait(store->kernel);
+        return guest_posix_result(-POSIX_ECANCELED, results, result_count);
+    }
     count = (uint32_t)args[2].i32;
 retry_read:
+    if (receipt && guest_posix_io_prepare(memory, receipt, (uint32_t)args[1].i32,
+            count, 1, error) != EXEC_OK) return error->status;
     buffer = NULL;
     if (count && !(buffer = (uint8_t *)malloc(count)))
         return exec_fail(error, EXEC_ERROR_RESOURCE, "POSIX read buffer allocation failed");
@@ -987,7 +1057,7 @@ retry_read:
     if (store->kernel_terminal) {
         read_result = posix_kernel_read(store->kernel, args[0].i32,
                                         io_buffer, (int)count);
-        if (read_result == -POSIX_EAGAIN && store->kernel->wait.active) {
+        if (read_result == -POSIX_EAGAIN && posix_kernel_thread(store->kernel)->wait.active) {
             free(buffer);
             guest_platform_trace(store, "read-eagain");
             error->yield_reason = EXEC_YIELD_READ;
@@ -1000,7 +1070,7 @@ retry_read:
     } else if (store->kernel) {
         read_result = posix_kernel_read(store->kernel, args[0].i32,
                                         io_buffer, (int)count);
-        if (read_result == -POSIX_EAGAIN && store->kernel->wait.active) {
+        if (read_result == -POSIX_EAGAIN && posix_kernel_thread(store->kernel)->wait.active) {
             free(buffer);
             error->status = EXEC_YIELD;
             error->yield_reason = EXEC_YIELD_READ;
@@ -1031,6 +1101,12 @@ retry_read:
     }
     free(buffer);
     return guest_posix_result(read_result, results, result_count);
+}
+
+static exec_status guest_posix_read(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    return guest_posix_read_common(data, args, argc, results, count, error, caller, 0);
 }
 
 /* Kernel-owned reports use the same descriptors and terminal processing as
@@ -1080,6 +1156,10 @@ static exec_status guest_posix_write(void *data, const wasm_value *args,
     uint32_t count;
     if (arg_count != 3 || guest_posix_memory(caller, &memory, error) != EXEC_OK)
         return error->status;
+    if (guest_posix_cancellation_wait_pending(store)) {
+        posix_kernel_cancel_wait(store->kernel);
+        return guest_posix_result(-POSIX_ECANCELED, results, result_count);
+    }
     count = (uint32_t)args[2].i32;
     if (count && !(buffer = (uint8_t *)malloc(count)))
         return exec_fail(error, EXEC_ERROR_RESOURCE, "POSIX write buffer allocation failed");
@@ -1090,12 +1170,68 @@ static exec_status guest_posix_write(void *data, const wasm_value *args,
     int32_t written = guest_posix_write_bytes(store, args[0].i32,
                                              count ? buffer : &empty_buffer, count);
     free(buffer);
-    if (written == -POSIX_EAGAIN && store->kernel && store->kernel->wait.active) {
+    if (written == -POSIX_EAGAIN && store->kernel && posix_kernel_thread(store->kernel)->wait.active) {
         error->status = EXEC_YIELD;
         error->yield_reason = EXEC_YIELD_SELECT;
         return EXEC_YIELD;
     }
     return guest_posix_result(written, results, result_count);
+}
+
+static exec_status guest_posix_io_result_v1(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    native_store *store = data;
+    if (argc != 7 || !caller || !caller->memory || !store || !store->kernel)
+        return guest_posix_result(-POSIX_EINVAL, results, count);
+    for (int i = 0; i < 7; i++)
+        if (args[i].type != (i == 4 ? WASM_VALTYPE_I64 : WASM_VALTYPE_I32))
+            return guest_posix_result(-POSIX_EINVAL, results, count);
+    uint32_t op = (uint32_t)args[0].i32, buffer = (uint32_t)args[2].i32;
+    uint32_t length = (uint32_t)args[3].i32, receipt = (uint32_t)args[6].i32;
+    if (!receipt || (receipt & 7) || op < WASTE_IO_READ || op > WASTE_IO_SEEK ||
+        (op == WASTE_IO_SEEK ? buffer || length : args[4].i64 || args[5].i32 || length > INT32_MAX) ||
+        (length && (uint64_t)buffer < (uint64_t)receipt + WASTE_IO_RESULT_BYTES &&
+                   (uint64_t)receipt < (uint64_t)buffer + length))
+        return guest_posix_result(-POSIX_EINVAL, results, count);
+    uint8_t bytes[WASTE_IO_RESULT_BYTES];
+    exec_memory *memory = caller->memory;
+    if (exec_memory_read(memory, receipt, bytes, sizeof(bytes), error) != EXEC_OK) return error->status;
+    for (unsigned i = 0; i < sizeof(bytes); i++)
+        if (bytes[i]) return guest_posix_result(-POSIX_EINVAL, results, count);
+    if (guest_posix_io_prepare(memory, receipt, buffer, length, op == WASTE_IO_READ, error) != EXEC_OK)
+        return error->status;
+    int64_t value = 0;
+    if (args[1].i32 < 0 || args[1].i32 >= POSIX_KERNEL_FD_MAX || !store->kernel->fds[args[1].i32].ofd) {
+        value = -POSIX_EBADF;
+    } else if (op == WASTE_IO_SEEK) {
+        int status = posix_kernel_seek(store->kernel, args[1].i32, args[4].i64,
+                                       args[5].i32, INT64_MAX, &value);
+        if (status < 0) value = status;
+    } else {
+        if (guest_posix_cancellation_wait_pending(store)) {
+            posix_kernel_cancel_wait(store->kernel);
+            return guest_posix_result(-POSIX_ECANCELED, results, count);
+        }
+        wasm_value io_args[3] = {args[1], args[2], args[3]}, result;
+        int result_count = 0;
+        exec_status status = op == WASTE_IO_READ ?
+            guest_posix_read_common(data, io_args, 3, &result, &result_count, error, caller, receipt) :
+            guest_posix_write(data, io_args, 3, &result, &result_count, error, caller);
+        if (status != EXEC_OK) return status;
+        if (result_count != 1 || result.type != WASM_VALTYPE_I32)
+            return exec_fail(error, EXEC_ERROR_TRAP, "invalid I/O completion result");
+        value = result.i32;
+        if (value > (int64_t)length)
+            return exec_fail(error, EXEC_ERROR_TRAP, "I/O completion exceeds requested bytes");
+    }
+    /* All fallible output backing is prepared before the descriptor effect.
+     * No guest scheduling or borrowed pointer spans this completion write. */
+    guest_posix_le64(bytes, (uint64_t)value);
+    guest_posix_le32(bytes + 8, 1);
+    guest_posix_le32(bytes + 12, 0);
+    if (exec_memory_write(memory, receipt, bytes, sizeof(bytes), error) != EXEC_OK) return error->status;
+    return guest_posix_result(0, results, count);
 }
 
 
@@ -1106,6 +1242,132 @@ static exec_status guest_posix_i32_zero(void *data, const wasm_value *args,
                                          const waste_exec_engine *caller) {
     (void)data; (void)args; (void)arg_count; (void)error; (void)caller;
     return guest_posix_result(0, results, result_count);
+}
+
+static exec_status guest_posix_credentials_v1(void *data, const wasm_value *args,
+        int count, wasm_value *results, int *result_count, exec_error *error,
+        const waste_exec_engine *caller) {
+    native_store *store = data;
+    (void)error; (void)caller;
+    results[0] = (wasm_value){.type = WASM_VALTYPE_I64, .i64 = count == 2 && store ?
+        posix_kernel_credentials(store->kernel, (uint32_t)args[0].i32, (uint32_t)args[1].i32) : -POSIX_EINVAL};
+    *result_count = 1;
+    return EXEC_OK;
+}
+
+static exec_status guest_posix_groups_get_v1(void *data, const wasm_value *args,
+        int count, wasm_value *results, int *result_count, exec_error *error,
+        const waste_exec_engine *caller) {
+    native_store *store = data;
+    (void)error;
+    int status = -POSIX_EINVAL;
+    if (count == 2 && store && store->kernel && args[0].i32 >= 0) {
+        posix_kernel *kernel = store->kernel;
+        uint32_t size = kernel->supplementary_count;
+        status = (int)size;
+        if (args[0].i32) {
+            if ((uint32_t)args[0].i32 < size) status = -POSIX_EINVAL;
+            else if (size) {
+                uint8_t bytes[WASTE_SUPPLEMENTARY_GROUP_MAX * 4];
+                for (uint32_t i = 0; i < size; i++) guest_posix_le32(bytes + 4 * i, kernel->supplementary_groups[i]);
+                exec_error memory_error = {0};
+                if (!caller || !caller->memory || !args[1].i32) status = -POSIX_EFAULT;
+                else if (exec_memory_prepare_write(caller->memory, (uint32_t)args[1].i32,
+                             size * 4, &memory_error) != EXEC_OK)
+                    status = memory_error.memory_fault ? -POSIX_EFAULT : -POSIX_ENOMEM;
+                else if (!guest_posix_write_guest(caller->memory, (uint32_t)args[1].i32,
+                             bytes, size * 4)) status = -POSIX_EFAULT;
+            }
+        }
+    }
+    return guest_posix_result(status, results, result_count);
+}
+
+static exec_status guest_posix_groups_set_v1(void *data, const wasm_value *args,
+        int count, wasm_value *results, int *result_count, exec_error *error,
+        const waste_exec_engine *caller) {
+    native_store *store = data;
+    (void)error;
+    int status = -POSIX_EINVAL;
+    if (count == 2 && store && store->kernel) {
+        uint32_t size = (uint32_t)args[0].i32;
+        if (store->kernel->uid) status = -POSIX_EPERM;
+        else if (size <= WASTE_SUPPLEMENTARY_GROUP_MAX) {
+            uint32_t groups[WASTE_SUPPLEMENTARY_GROUP_MAX];
+            uint8_t bytes[WASTE_SUPPLEMENTARY_GROUP_MAX * 4];
+            if (size && (!caller || !args[1].i32 || !guest_posix_read_guest(caller->memory,
+                    (uint32_t)args[1].i32, bytes, size * 4))) status = -POSIX_EFAULT;
+            else {
+                for (uint32_t i = 0; i < size; i++) groups[i] =
+                    (uint32_t)bytes[4*i] | (uint32_t)bytes[4*i+1]<<8 |
+                    (uint32_t)bytes[4*i+2]<<16 | (uint32_t)bytes[4*i+3]<<24;
+                status = posix_kernel_set_groups(store->kernel, size, groups);
+            }
+        }
+    }
+    return guest_posix_result(status, results, result_count);
+}
+
+static exec_status guest_posix_rlimit_v1(void *data, const wasm_value *args,
+        int count, wasm_value *results, int *result_count, exec_error *error,
+        const waste_exec_engine *caller, int setting) {
+    native_store *store = data;
+    (void)error;
+    int status = -POSIX_EINVAL;
+    if (count == 2 && store && store->kernel) {
+        uint64_t current, maximum;
+        /* Reject unavailable/unknown classes without touching caller memory. */
+        status = posix_kernel_getrlimit(store->kernel,args[0].i32,&current,&maximum);
+        if (!status) {
+            uint8_t bytes[WASTE_RLIMIT_BYTES];
+            if (!caller || !caller->memory || !args[1].i32) status = -POSIX_EFAULT;
+            else if (setting) {
+                if (!guest_posix_read_guest(caller->memory,(uint32_t)args[1].i32,bytes,sizeof(bytes)))
+                    status = -POSIX_EFAULT;
+                else {
+                    current = maximum = 0;
+                    for (unsigned at=0; at<8; at++) {
+                        current |= (uint64_t)bytes[WASTE_RLIMIT_CUR_OFFSET+at] << (at*8);
+                        maximum |= (uint64_t)bytes[WASTE_RLIMIT_MAX_OFFSET+at] << (at*8);
+                    }
+                    status = posix_kernel_setrlimit(store->kernel,args[0].i32,current,maximum);
+                }
+            } else {
+                exec_error memory_error = {0};
+                guest_posix_le64(bytes+WASTE_RLIMIT_CUR_OFFSET,current);
+                guest_posix_le64(bytes+WASTE_RLIMIT_MAX_OFFSET,maximum);
+                if (exec_memory_prepare_write(caller->memory,(uint32_t)args[1].i32,
+                        sizeof(bytes),&memory_error) != EXEC_OK)
+                    status = memory_error.memory_fault ? -POSIX_EFAULT : -POSIX_ENOMEM;
+                else if (!guest_posix_write_guest(caller->memory,(uint32_t)args[1].i32,bytes,sizeof(bytes)))
+                    status = -POSIX_EFAULT;
+            }
+        }
+    }
+    return guest_posix_result(status,results,result_count);
+}
+static exec_status guest_posix_getrlimit_v1(void *data, const wasm_value *args,
+        int count, wasm_value *results, int *result_count, exec_error *error,
+        const waste_exec_engine *caller) {
+    return guest_posix_rlimit_v1(data,args,count,results,result_count,error,caller,0);
+}
+static exec_status guest_posix_setrlimit_v1(void *data, const wasm_value *args,
+        int count, wasm_value *results, int *result_count, exec_error *error,
+        const waste_exec_engine *caller) {
+    return guest_posix_rlimit_v1(data,args,count,results,result_count,error,caller,1);
+}
+static exec_status guest_posix_setdtablesize_v1(void *data, const wasm_value *args,
+        int count, wasm_value *results, int *result_count, exec_error *error,
+        const waste_exec_engine *caller) {
+    native_store *store = data;
+    (void)error; (void)caller;
+    int status = -POSIX_EINVAL;
+    if (count == 1 && store && store->kernel) {
+        status = posix_kernel_setrlimit(store->kernel,WASTE_RLIMIT_NOFILE,
+                    (uint64_t)args[0].i64,store->kernel->nofile_max);
+        if (!status) status = (int)args[0].i64;
+    }
+    return guest_posix_result(status,results,result_count);
 }
 
 /* Bounded transfers keep guest pointers out of platform adapters. */
@@ -1465,9 +1727,9 @@ static exec_status guest_posix_sigismember(void *data, const wasm_value *args,
 static exec_status guest_posix_self_signal(native_store *store,
         const waste_exec_engine *caller, exec_error *error);
 
-static exec_status guest_posix_sigprocmask(void *data, const wasm_value *args,
+static exec_status guest_posix_sigprocmask_impl(void *data, const wasm_value *args,
         int arg_count, wasm_value *results, int *result_count, exec_error *error,
-        const waste_exec_engine *caller) {
+        const waste_exec_engine *caller, int versioned) {
     native_store *store = data;
     posix_sigset current, requested, next;
     uint8_t bytes[POSIX_SIGSET_BYTES];
@@ -1508,7 +1770,14 @@ static exec_status guest_posix_sigprocmask(void *data, const wasm_value *args,
         exec_status delivered = guest_posix_self_signal(store, caller, error);
         if (delivered != EXEC_OK) return delivered;
     }
-    return guest_posix_signal_result(store, caller, status, results, result_count);
+    return versioned ? guest_posix_result(status, results, result_count) :
+        guest_posix_signal_result(store, caller, status, results, result_count);
+}
+
+static exec_status guest_posix_sigprocmask(void *data, const wasm_value *args,
+        int arg_count, wasm_value *results, int *result_count, exec_error *error,
+        const waste_exec_engine *caller) {
+    return guest_posix_sigprocmask_impl(data, args, arg_count, results, result_count, error, caller, 0);
 }
 
 static exec_status guest_posix_sigpending(void *data, const wasm_value *args,
@@ -1695,6 +1964,17 @@ static exec_status guest_posix_ioctl(void *data, const wasm_value *args,
         return guest_posix_result(posix_kernel_terminal_set_winsize(
             store->kernel, args[0].i32, &winsize), results, result_count);
     }
+    if (args[1].i32 == POSIX_FIONREAD) {
+        int available = 0;
+        int status = posix_kernel_fionread(store->kernel, args[0].i32,
+                                            &available);
+        if (status < 0)
+            return guest_posix_result(status, results, result_count);
+        if (!guest_posix_write_guest(memory, (uint32_t)args[2].i32,
+                                      &available, sizeof(available)))
+            return guest_posix_result(-POSIX_EFAULT, results, result_count);
+        return guest_posix_result(0, results, result_count);
+    }
     return guest_posix_result(-POSIX_EINVAL, results, result_count);
 }
 
@@ -1711,12 +1991,16 @@ static exec_status guest_posix_tcflow(void *data, const wasm_value *args,
                                 results, result_count);
 }
 
-static exec_status guest_posix_i32_sixty_four(
+static exec_status guest_posix_getdtablesize(
         void *data, const wasm_value *args, int arg_count,
         wasm_value *results, int *result_count, exec_error *error,
         const waste_exec_engine *caller) {
-    (void)data; (void)args; (void)arg_count; (void)error; (void)caller;
-    return guest_posix_result(64, results, result_count);
+    native_store *store = data;
+    (void)args; (void)arg_count; (void)error; (void)caller;
+    uint64_t current, maximum;
+    int status = posix_kernel_getrlimit(store ? store->kernel : NULL,
+                                       WASTE_RLIMIT_NOFILE,&current,&maximum);
+    return guest_posix_result(status ? status : (int32_t)current, results, result_count);
 }
 
 static exec_status guest_posix_i32_negative(void *data,
@@ -1800,13 +2084,13 @@ static exec_status guest_posix_abort(void *data, const wasm_value *args,
         ~(UINT32_C(1) << ((POSIX_SIGABRT - 1) % 32));
     posix_kernel_set_signal_mask(kernel, &mask);
     posix_kernel_signal_clear(kernel, POSIX_SIGABRT);
-    if (!kernel->aborting) {
-        kernel->aborting = 1;
+    if (!posix_kernel_thread(kernel)->aborting) {
+        posix_kernel_thread(kernel)->aborting = 1;
         int restart = 0;
         exec_status status = guest_posix_handle_signal(store, caller,
-            POSIX_SIGABRT, &restart, error);
+            POSIX_SIGABRT, NULL, &restart, error);
         if (status != EXEC_OK) {
-            kernel->aborting = 0;
+            posix_kernel_thread(kernel)->aborting = 0;
             return status;
         }
     }
@@ -1822,9 +2106,12 @@ static exec_status guest_posix_raise(void *data, const wasm_value *args,
         int arg_count, wasm_value *results, int *result_count, exec_error *error,
         const waste_exec_engine *caller) {
     native_store *store = data;
-    if (!store || arg_count != 1)
+    if (!store || arg_count != 1 || args[0].i32 < 1 || args[0].i32 > POSIX_SIGNAL_MAX)
         return guest_posix_result(-POSIX_EINVAL, results, result_count);
-    int value = posix_kernel_signal_raise(store->kernel, args[0].i32);
+    posix_signal_info info = {.code = POSIX_SI_TKILL, .pid = store->active_pid,
+        .uid = store->kernel->real_uid};
+    int value = posix_kernel_thread_signal_raise_info(store->kernel,
+        posix_kernel_thread(store->kernel)->tid, args[0].i32, &info);
     if (!value) {
         exec_status status = guest_posix_self_signal(store, caller, error);
         if (status != EXEC_OK) return status;
@@ -1877,21 +2164,31 @@ static uint32_t guest_posix_flock_word(const uint8_t *bytes) {
            ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
 }
 
-static exec_status guest_posix_fcntl(void *data, const wasm_value *args,
+static uint64_t guest_posix_flock_qword(const uint8_t *bytes) {
+    return guest_posix_flock_word(bytes) | ((uint64_t)guest_posix_flock_word(bytes + 4) << 32);
+}
+
+static exec_status guest_posix_fcntl_common(void *data, const wasm_value *args,
                                       int arg_count, wasm_value *results,
                                       int *result_count, exec_error *error,
-                                      const waste_exec_engine *caller) {
+                                      const waste_exec_engine *caller, int wide) {
     native_store *store = (native_store *)data;
     int fd, command, result = -POSIX_EINVAL;
     if (store && store->kernel && arg_count >= 2) {
         fd = args[0].i32;
         command = args[1].i32;
+        if (command == POSIX_F_SETLKW && guest_posix_cancellation_wait_pending(store)) {
+            posix_kernel_cancel_wait(store->kernel);
+            guest_posix_set_errno(store, caller, POSIX_ECANCELED);
+            return guest_posix_result(-1, results, result_count);
+        }
         if ((command == POSIX_F_GETLK || command == POSIX_F_SETLK ||
              command == POSIX_F_SETLKW) && arg_count >= 3) {
-            uint8_t bytes[WASTE_FLOCK_BYTES];
+            uint8_t bytes[WASTE_FLOCK64_BYTES];
+            size_t size = wide ? WASTE_FLOCK64_BYTES : WASTE_FLOCK_BYTES;
             uint32_t pointer = (uint32_t)args[2].i32;
             if (!pointer || !caller || !guest_posix_read_guest(caller->memory,
-                    pointer, bytes, sizeof(bytes))) {
+                    pointer, bytes, size)) {
                 if (command == POSIX_F_SETLKW) posix_kernel_cancel_wait(store->kernel);
                 result = -POSIX_EFAULT;
             } else {
@@ -1900,12 +2197,15 @@ static exec_status guest_posix_fcntl(void *data, const wasm_value *args,
                         ((uint16_t)bytes[WASTE_FLOCK_TYPE_OFFSET + 1] << 8)),
                     (int16_t)((uint16_t)bytes[WASTE_FLOCK_WHENCE_OFFSET] |
                         ((uint16_t)bytes[WASTE_FLOCK_WHENCE_OFFSET + 1] << 8)),
-                    (int32_t)guest_posix_flock_word(bytes + WASTE_FLOCK_START_OFFSET),
-                    (int32_t)guest_posix_flock_word(bytes + WASTE_FLOCK_LEN_OFFSET),
-                    (int32_t)guest_posix_flock_word(bytes + WASTE_FLOCK_PID_OFFSET)
+                    (wide ? (int64_t)guest_posix_flock_qword(bytes + WASTE_FLOCK64_START_OFFSET) :
+                     (int32_t)guest_posix_flock_word(bytes + WASTE_FLOCK_START_OFFSET)),
+                    (wide ? (int64_t)guest_posix_flock_qword(bytes + WASTE_FLOCK64_LEN_OFFSET) :
+                     (int32_t)guest_posix_flock_word(bytes + WASTE_FLOCK_LEN_OFFSET)),
+                    (int32_t)guest_posix_flock_word(bytes + (wide ? WASTE_FLOCK64_PID_OFFSET : WASTE_FLOCK_PID_OFFSET))
                 };
                 do {
-                    result = posix_kernel_record_lock(store->kernel, fd, command, &lock);
+                    result = wide ? posix_kernel_record_lock64(store->kernel, fd, command, &lock) :
+                                    posix_kernel_record_lock(store->kernel, fd, command, &lock);
                     if (result != -POSIX_EINTR) break;
                     int restart = 0;
                     exec_status status = guest_posix_deliver_signal(store, caller, &restart, error);
@@ -1922,10 +2222,15 @@ static exec_status guest_posix_fcntl(void *data, const wasm_value *args,
                     bytes[WASTE_FLOCK_TYPE_OFFSET + 1] = (uint8_t)((unsigned)lock.type >> 8);
                     bytes[WASTE_FLOCK_WHENCE_OFFSET] = (uint8_t)lock.whence;
                     bytes[WASTE_FLOCK_WHENCE_OFFSET + 1] = (uint8_t)((unsigned)lock.whence >> 8);
-                    guest_posix_le32(bytes + WASTE_FLOCK_START_OFFSET, (uint32_t)lock.start);
-                    guest_posix_le32(bytes + WASTE_FLOCK_LEN_OFFSET, (uint32_t)lock.length);
-                    guest_posix_le32(bytes + WASTE_FLOCK_PID_OFFSET, (uint32_t)lock.pid);
-                    if (!guest_posix_write_guest(caller->memory, pointer, bytes, sizeof(bytes)))
+                    if (wide) {
+                        guest_posix_le64(bytes + WASTE_FLOCK64_START_OFFSET, (uint64_t)lock.start);
+                        guest_posix_le64(bytes + WASTE_FLOCK64_LEN_OFFSET, (uint64_t)lock.length);
+                    } else {
+                        guest_posix_le32(bytes + WASTE_FLOCK_START_OFFSET, (uint32_t)lock.start);
+                        guest_posix_le32(bytes + WASTE_FLOCK_LEN_OFFSET, (uint32_t)lock.length);
+                    }
+                    guest_posix_le32(bytes + (wide ? WASTE_FLOCK64_PID_OFFSET : WASTE_FLOCK_PID_OFFSET), (uint32_t)lock.pid);
+                    if (!guest_posix_write_guest(caller->memory, pointer, bytes, size))
                         result = -POSIX_EFAULT;
                 }
             }
@@ -1954,6 +2259,18 @@ static exec_status guest_posix_fcntl(void *data, const wasm_value *args,
 /* C variadic arguments in guest images are passed in its Wasm stack area.
  * A direct fixed-width host import instead receives the argument value. Keep
  * those ABIs distinct so an F_DUPFD minimum is never mistaken for a pointer. */
+static exec_status guest_posix_fcntl(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    return guest_posix_fcntl_common(data, args, argc, results, count, error, caller, 0);
+}
+
+static exec_status guest_posix_fcntl64_v1(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    return guest_posix_fcntl_common(data, args, argc, results, count, error, caller, 1);
+}
+
 static exec_status guest_posix_fcntl_varargs(
         void *data, const wasm_value *args, int arg_count,
         wasm_value *results, int *result_count, exec_error *error,
@@ -2042,17 +2359,34 @@ static exec_status guest_posix_getcwd(void *data, const wasm_value *args,
     buffer = (uint8_t *)malloc(capacity);
     if (!buffer)
         return guest_posix_result(0, results, result_count);
-    if (!store->kernel || posix_kernel_getcwd(store->kernel, (char *)buffer,
-                                               capacity) < 0) {
+    int cwd_status = store->kernel ? posix_kernel_getcwd(
+        store->kernel, (char *)buffer, capacity) : -POSIX_EINVAL;
+    if (cwd_status < 0) {
         free(buffer);
         return guest_posix_result(0, results, result_count);
     }
-    if (!guest_posix_write_guest(memory, offset, buffer, capacity)) {
+    size_t cwd_length = strlen((const char *)buffer) + 1;
+    if (!guest_posix_write_guest(memory, offset, buffer, cwd_length)) {
         free(buffer);
         return guest_posix_result(0, results, result_count);
     }
     free(buffer);
     return guest_posix_result((int32_t)offset, results, result_count);
+}
+
+/* libc's waste_kernel:getcwd import uses status-plus-errno semantics. Keep
+ * that private ABI distinct from env:getcwd, which follows POSIX and returns
+ * the caller's buffer pointer. */
+static exec_status guest_posix_kernel_getcwd(void *data, const wasm_value *args,
+        int arg_count, wasm_value *results, int *result_count,
+        exec_error *error, const waste_exec_engine *caller) {
+    exec_status status = guest_posix_getcwd(data, args, arg_count, results,
+                                             result_count, error, caller);
+    if (status != EXEC_OK) return status;
+    if (!result_count || *result_count != 1)
+        return exec_fail(error, EXEC_ERROR_TRAP, "getcwd import result count mismatch");
+    results[0].i32 = results[0].i32 == 0 ? -POSIX_EIO : 0;
+    return EXEC_OK;
 }
 
 static exec_status guest_posix_chdir(void *data, const wasm_value *args,
@@ -2331,6 +2665,116 @@ static exec_status guest_posix_rmdir(void *data, const wasm_value *args,
     return guest_posix_result(result < 0 ? -1 : 0, results, result_count);
 }
 
+static exec_status guest_posix_seek_v1(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    native_store *store = data;
+    int64_t position = 0;
+    int status = -POSIX_EINVAL;
+    (void)error; (void)caller;
+    if (store && argc == 4 && (args[3].i64 == INT32_MAX || args[3].i64 == INT64_MAX))
+        status = posix_kernel_seek(store->kernel, args[0].i32, args[1].i64,
+                                   args[2].i32, args[3].i64, &position);
+    results[0] = i64_value((uint64_t)(status < 0 ? status : position));
+    *count = 1;
+    return EXEC_OK;
+}
+
+static exec_status guest_posix_fallocate_v1(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    native_store *store = data;
+    (void)caller; (void)error;
+    int status = store && argc == 3 ? posix_kernel_fallocate(store->kernel,
+        args[0].i32, args[1].i64, args[2].i64) : -POSIX_EINVAL;
+    return guest_posix_result(status, results, count);
+}
+
+static exec_status guest_posix_fadvise_v1(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    native_store *store = data;
+    (void)caller; (void)error;
+    int status = store && argc == 4 ? posix_kernel_fadvise(store->kernel,
+        args[0].i32, args[1].i64, args[2].i64, args[3].i32) : -POSIX_EINVAL;
+    return guest_posix_result(status, results, count);
+}
+
+static exec_status guest_posix_positional(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller, int writing) {
+    native_store *store = data;
+    uint8_t buffer[4096];
+    (void)error;
+    if (!store || !caller || !caller->memory || argc != 4 || args[2].i32 < 0)
+        return guest_posix_result(-POSIX_EINVAL, results, count);
+    int fd = args[0].i32;
+    int64_t offset = args[3].i64;
+    uint64_t address = (uint32_t)args[1].i32;
+    size_t length = (uint32_t)args[2].i32;
+    int status = writing ? posix_kernel_pwrite(store->kernel, fd, NULL, 0, offset) :
+                           posix_kernel_pread(store->kernel, fd, NULL, 0, offset);
+    if (status < 0 || !length) return guest_posix_result(status, results, count);
+    exec_error access = {0};
+    if (writing) {
+        if ((uint64_t)offset > WASTE_FILE_MAX_BYTES || length > WASTE_FILE_MAX_BYTES - (uint64_t)offset)
+            return guest_posix_result(-POSIX_EFBIG, results, count);
+        /* Validate the entire input before publishing size or contents. Keep
+         * scratch bounded; evaluator execution cannot interleave these passes. */
+        for (size_t done = 0; done < length;) {
+            size_t chunk = length - done;
+            if (chunk > sizeof(buffer)) chunk = sizeof(buffer);
+            if (!address || exec_memory_read(caller->memory, address + done, buffer, chunk, &access) != EXEC_OK)
+                return guest_posix_result(access.status == EXEC_ERROR_RESOURCE ? -POSIX_ENOMEM : -POSIX_EFAULT,
+                                           results, count);
+            done += chunk;
+        }
+        /* Reserve all backing once, avoiding repeated realloc/copy on long
+         * writes. Existing larger files, bytes and the OFD cursor are retained. */
+        status = posix_kernel_fallocate(store->kernel, fd, offset, (int64_t)length);
+        if (status < 0) return guest_posix_result(status, results, count);
+    } else {
+        uint64_t size = 0;
+        status = posix_kernel_file_size(store->kernel, fd, &size);
+        if (status < 0) return guest_posix_result(status, results, count);
+        if ((uint64_t)offset >= size) return guest_posix_result(0, results, count);
+        if (length > size - (uint64_t)offset) length = (size_t)(size - (uint64_t)offset);
+        if (!address || exec_memory_prepare_write(caller->memory, address, length, &access) != EXEC_OK)
+            return guest_posix_result(access.status == EXEC_ERROR_RESOURCE ? -POSIX_ENOMEM : -POSIX_EFAULT,
+                                       results, count);
+    }
+    size_t done = 0;
+    while (done < length) {
+        size_t chunk = length - done;
+        if (chunk > sizeof(buffer)) chunk = sizeof(buffer);
+        if (writing) {
+            if (exec_memory_read(caller->memory, address + done, buffer, chunk, &access) != EXEC_OK)
+                status = access.status == EXEC_ERROR_RESOURCE ? -POSIX_ENOMEM : -POSIX_EFAULT;
+            else status = posix_kernel_pwrite(store->kernel, fd, buffer, chunk, offset + (int64_t)done);
+        } else {
+            status = posix_kernel_pread(store->kernel, fd, buffer, chunk, offset + (int64_t)done);
+            if (status > 0 && exec_memory_write(caller->memory, address + done, buffer,
+                                                (size_t)status, &access) != EXEC_OK)
+                status = access.status == EXEC_ERROR_RESOURCE ? -POSIX_ENOMEM : -POSIX_EFAULT;
+        }
+        if (status <= 0) return guest_posix_result(done ? (int32_t)done : status, results, count);
+        done += (size_t)status;
+    }
+    return guest_posix_result((int32_t)done, results, count);
+}
+
+static exec_status guest_posix_pread_v1(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    return guest_posix_positional(data, args, argc, results, count, error, caller, 0);
+}
+
+static exec_status guest_posix_pwrite_v1(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    return guest_posix_positional(data, args, argc, results, count, error, caller, 1);
+}
+
 static exec_status guest_posix_lseek(void *data, const wasm_value *args,
                                       int arg_count, wasm_value *results,
                                       int *result_count, exec_error *error,
@@ -2486,7 +2930,9 @@ static exec_status guest_posix_fstat(void *data, const wasm_value *args,
         links = 2;
     }
     guest_posix_metadata_stat(&metadata, &guest_stat, links);
-    if (ofd->stream_mode) guest_stat.st_mode = ofd->stream_mode;
+    if (ofd->kind == POSIX_OFD_PIPE_READ || ofd->kind == POSIX_OFD_PIPE_WRITE)
+        guest_stat.st_mode = 0010000u | 0600u;
+    else if (ofd->stream_mode) guest_stat.st_mode = ofd->stream_mode;
     posix_guest_stat_encode(status, &guest_stat);
     if (!guest_posix_write_guest(memory, (uint32_t)args[1].i32,
                                   status, sizeof(status))) {
@@ -2503,7 +2949,7 @@ static exec_status guest_posix_fork(void *data, const wasm_value *args,
     (void)args; (void)arg_count; (void)caller;
     native_store *store = (native_store *)data;
     native_process_capsule *capsule = native_store_active_capsule(store);
-    if (capsule && capsule->pending_result_valid) {
+    if (capsule && native_process_capsule_thread(capsule)->pending_result_valid) {
         int result = 0;
         if (native_store_take_process_wake(store, &result) == 0)
             return guest_posix_result(result, results, result_count);
@@ -2516,6 +2962,46 @@ static exec_status guest_posix_fork(void *data, const wasm_value *args,
         int pid = store->fork_child_pid;
         store->fork_parent_resume = 0;
         return guest_posix_result(pid, results, result_count);
+    }
+    /* libc holds callback admission while entering fork. Waiting for a loader
+     * hook here could wait on that same admission lock. Refuse before any
+     * barrier or evaluator capture; the caller can retry after the hook ends. */
+    int admission = native_store_library_fork_admission(store);
+    if (admission) {
+        guest_posix_set_errno(store, caller, -admission);
+        return guest_posix_result(-1, results, result_count);
+    }
+    if (capsule) {
+        native_thread_execution *thread = native_process_capsule_thread(capsule);
+        /* Keep the admission gate closed while a resumed caught handler runs.
+         * No evaluator/guest address is retained by this barrier. */
+        if (thread->once_wait_kind == NATIVE_ONCE_WAIT_FORK && posix_kernel_signal_interrupt(store->kernel)) {
+            int restart = 0;
+            exec_status delivered = guest_posix_deliver_signal(store, caller, &restart, error);
+            if (delivered != EXEC_OK) return delivered;
+        }
+        if (thread->once_depth) {
+            guest_posix_set_errno(store, caller, POSIX_EDEADLK);
+            return guest_posix_result(-1, results, result_count);
+        }
+        if (capsule->once_active) {
+            thread->once_wait_kind = NATIVE_ONCE_WAIT_FORK;
+            if (error) {
+                memset(error, 0, sizeof(*error));
+                error->status = EXEC_YIELD;
+                error->yield_reason = EXEC_YIELD_ONCE;
+            }
+            return EXEC_YIELD;
+        }
+        /* The driver snapshots immediately after this import yields FORK. */
+        thread->once_wait_kind = NATIVE_ONCE_WAIT_NONE;
+    }
+    /* Return an ordinary fork error before the driver captures the evaluator.
+     * No other guest task runs between this check and driver admission. */
+    admission = native_store_task_admission(store);
+    if (admission) {
+        guest_posix_set_errno(store, caller, -admission);
+        return guest_posix_result(-1, results, result_count);
     }
     if (error) {
         memset(error, 0, sizeof(*error));
@@ -2556,6 +3042,12 @@ static exec_status guest_posix_waitpid_common(void *data, const wasm_value *args
         return guest_posix_wait_result(store, caller, timed, -POSIX_ENOSYS,
                                        results, result_count);
     }
+    if (!timed && guest_posix_cancellation_wait_pending(store)) {
+        native_process_capsule *capsule = native_store_active_capsule(store);
+        if (capsule) native_process_capsule_thread(capsule)->wait_pid = 0;
+        return guest_posix_wait_result(store, caller, timed, -POSIX_ECANCELED,
+                                       results, result_count);
+    }
     /* Reaping consumes status and tears down the child. Prepare the complete
      * destination first, including permissions and copy-on-write allocation.
      * No guest address is retained across WAITPID; retries validate again. */
@@ -2590,7 +3082,7 @@ static exec_status guest_posix_waitpid_common(void *data, const wasm_value *args
                                                results, result_count);
         }
         native_process_capsule *capsule = native_store_active_capsule(store);
-        capsule->wait_pid = args[0].i32;
+        native_process_capsule_thread(capsule)->wait_pid = args[0].i32;
         error->status = EXEC_YIELD;
         error->yield_reason = EXEC_YIELD_WAITPID;
         return EXEC_YIELD;
@@ -2642,6 +3134,219 @@ static exec_status guest_posix_waitpid_until_v1(void *data, const wasm_value *ar
                                       result_count, error, caller, 1);
 }
 
+static exec_status guest_posix_waitid_v1(void *data, const wasm_value *args,
+        int arg_count, wasm_value *results, int *result_count, exec_error *error,
+        const waste_exec_engine *caller) {
+    native_store *store = (native_store *)data;
+    exec_memory *memory = NULL;
+    uint8_t bytes[128] = {0};
+    if (arg_count != 4 || !caller ||
+        guest_posix_memory(caller, &memory, error) != EXEC_OK)
+        return guest_posix_wait_result(store, caller, 0, -POSIX_EFAULT,
+                                       results, result_count);
+    int idtype = args[0].i32;
+    int pid = args[1].i32;
+    uint32_t address = (uint32_t)args[2].i32;
+    int options = args[3].i32;
+    if (idtype != 1 || pid <= 0 || !address ||
+        !(options & POSIX_WEXITED) || !(options & POSIX_WNOWAIT) ||
+        (options & ~(POSIX_WNOHANG | POSIX_WEXITED | POSIX_WNOWAIT)))
+        return guest_posix_wait_result(store, caller, 0, -POSIX_EINVAL,
+                                       results, result_count);
+    if (guest_posix_cancellation_wait_pending(store)) {
+        native_process_capsule *capsule = native_store_active_capsule(store);
+        if (capsule) native_process_capsule_thread(capsule)->wait_pid = 0;
+        return guest_posix_wait_result(store, caller, 0, -POSIX_ECANCELED,
+                                       results, result_count);
+    }
+    exec_error output_error = {0};
+    if (exec_memory_prepare_write(memory, address, sizeof(bytes),
+                                  &output_error) != EXEC_OK)
+        return guest_posix_wait_result(store, caller, 0,
+            output_error.memory_fault ? -POSIX_EFAULT : -POSIX_ENOMEM,
+            results, result_count);
+    int status = 0;
+    int waited = native_store_wait_process_info(store, pid,
+        (options & POSIX_WNOHANG) ? POSIX_WNOHANG : 0, &status);
+    if (waited == -POSIX_EAGAIN) {
+        if (posix_kernel_signal_unmasked_pending(store->kernel)) {
+            int restart = 0;
+            exec_status delivered = guest_posix_deliver_signal(store, caller,
+                                                                &restart, error);
+            if (delivered != EXEC_OK) return delivered;
+            if (!restart)
+                return guest_posix_wait_result(store, caller, 0, -POSIX_EINTR,
+                                               results, result_count);
+        }
+        native_process_capsule *capsule = native_store_active_capsule(store);
+        native_process_capsule_thread(capsule)->wait_pid = pid;
+        error->status = EXEC_YIELD;
+        error->yield_reason = EXEC_YIELD_WAITPID;
+        return EXEC_YIELD;
+    }
+    if (waited < 0)
+        return guest_posix_wait_result(store, caller, 0, waited, results, result_count);
+    if (waited > 0) {
+        int code = (status & 0x7f) == 0 ? 1 : 2;
+        int value = code == 1 ? ((status >> 8) & 0xff) : (status & 0x7f);
+        bytes[0] = 17; /* SIGCHLD */
+        bytes[8] = (uint8_t)code;
+        bytes[12] = (uint8_t)pid;
+        bytes[13] = (uint8_t)(pid >> 8);
+        bytes[14] = (uint8_t)(pid >> 16);
+        bytes[15] = (uint8_t)(pid >> 24);
+        bytes[20] = (uint8_t)value;
+        bytes[21] = (uint8_t)(value >> 8);
+        bytes[22] = (uint8_t)(value >> 16);
+        bytes[23] = (uint8_t)(value >> 24);
+    }
+    if (!guest_posix_write_guest(memory, address, bytes, sizeof(bytes)))
+        return guest_posix_wait_result(store, caller, 0, -POSIX_EFAULT,
+                                       results, result_count);
+    return guest_posix_wait_result(store, caller, 0, 0, results, result_count);
+}
+
+static exec_status guest_posix_probe_read32_v1(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    (void)data; (void)error;
+    if (argc != 2) return guest_posix_result(-POSIX_EINVAL, results, count);
+    if (!caller || !caller->memory || !args[1].i32)
+        return guest_posix_result(-POSIX_EFAULT, results, count);
+    uint8_t bytes[4];
+    exec_error access = {0};
+    exec_status status = exec_memory_read(caller->memory, (uint32_t)args[0].i32,
+        bytes, sizeof(bytes), &access);
+    /* Read into private storage before touching output: overlap is valid and
+     * failed reads never trigger COW or alter any destination bytes. */
+    if (status == EXEC_OK) status = exec_memory_prepare_write(caller->memory,
+        (uint32_t)args[1].i32, sizeof(bytes), &access);
+    if (status == EXEC_OK) status = exec_memory_write(caller->memory,
+        (uint32_t)args[1].i32, bytes, sizeof(bytes), &access);
+    return guest_posix_result(status == EXEC_OK ? 0 :
+        access.status == EXEC_ERROR_RESOURCE ? -POSIX_ENOMEM : -POSIX_EFAULT, results, count);
+}
+
+static exec_status guest_posix_memory_budget_v1(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    native_store *store = data;
+    (void)error;
+    if (argc != 2 || (uint32_t)args[1].i32 != WASTE_MEMORY_BUDGET_BYTES)
+        return guest_posix_result(-POSIX_EINVAL, results, count);
+    if (!store || !caller || !caller->memory ||
+        caller->execution_control != &store->execution_control)
+        return guest_posix_result(-POSIX_ENOSYS, results, count);
+    exec_error output = {0};
+    if (!args[0].i32 || exec_memory_prepare_write(caller->memory, (uint32_t)args[0].i32,
+            WASTE_MEMORY_BUDGET_BYTES, &output) != EXEC_OK)
+        return guest_posix_result(output.status == EXEC_ERROR_RESOURCE ? -POSIX_ENOMEM : -POSIX_EFAULT,
+            results, count);
+    /* Prepare output before sampling: a fresh or COW destination can itself
+     * consume a resident page. Nothing can schedule a peer in this import. */
+    const waste_resource_budget *budget = store->execution_control.resources;
+    uint8_t bytes[WASTE_MEMORY_BUDGET_BYTES] = {0};
+    guest_posix_le32(bytes, WASTE_MEMORY_BUDGET_VERSION);
+    if (budget) {
+        guest_posix_le32(bytes + 4, WASTE_MEMORY_BUDGET_ACCOUNTED);
+        guest_posix_le64(bytes + 8, budget->memory_limit);
+        guest_posix_le64(bytes + 16, budget->memory_pages);
+        guest_posix_le64(bytes + 24, budget->memory_peak);
+    }
+    if (exec_memory_write(caller->memory, (uint32_t)args[0].i32, bytes, sizeof(bytes), &output) != EXEC_OK)
+        return guest_posix_result(output.status == EXEC_ERROR_RESOURCE ? -POSIX_ENOMEM : -POSIX_EFAULT,
+            results, count);
+    return guest_posix_result(0, results, count);
+}
+
+static exec_status guest_posix_spawn_v1(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    native_store *store = data;
+    native_process_capsule *capsule = store ? native_store_active_capsule(store) : NULL;
+    native_thread_execution *thread = native_process_capsule_thread(capsule);
+    if (!store || !thread || !caller || !caller->memory || argc != 3)
+        return guest_posix_result(-POSIX_EINVAL, results, count);
+    if (store->exec_preparing || store->execution_control.synchronous_callbacks || !capsule->is_application)
+        return guest_posix_result(-POSIX_ENOSYS, results, count);
+    if (thread->spawn) {
+        if (!thread->spawn->completed) {
+            if (error) { error->status = EXEC_YIELD; error->yield_reason = EXEC_YIELD_SPAWN; }
+            return EXEC_YIELD;
+        }
+        int result = thread->spawn->result;
+        native_spawn_request_destroy(thread->spawn); thread->spawn = NULL;
+        return guest_posix_result(result, results, count);
+    }
+    if (thread->mutation_depth) return guest_posix_result(-POSIX_EBUSY, results, count);
+    if ((uint32_t)args[1].i32 != WASTE_SPAWN_BYTES) return guest_posix_result(-POSIX_EINVAL, results, count);
+    uint8_t bytes[WASTE_SPAWN_BYTES]; uint32_t words[WASTE_SPAWN_BYTES / 4];
+    if (!args[0].i32 || !guest_posix_read_guest(caller->memory, (uint32_t)args[0].i32, bytes, sizeof(bytes)))
+        return guest_posix_result(-POSIX_EFAULT, results, count);
+    for (unsigned i = 0; i < WASTE_SPAWN_BYTES / 4; i++)
+        words[i] = (uint32_t)bytes[4*i] | (uint32_t)bytes[4*i+1]<<8 |
+            (uint32_t)bytes[4*i+2]<<16 | (uint32_t)bytes[4*i+3]<<24;
+    if (words[0] != WASTE_SPAWN_VERSION || (words[1] & ~WASTE_SPAWN_KNOWN_FLAGS) ||
+        words[16] || words[17] || words[18] || words[19] ||
+        words[6] > WASTE_SPAWN_ACTION_MAX ||
+        ((words[1] & WASTE_SPAWN_SETPGROUP) && (int32_t)words[7] < 0))
+        return guest_posix_result(-POSIX_EINVAL, results, count);
+    if (words[1] & ~WASTE_SPAWN_SUPPORTED_FLAGS) return guest_posix_result(-POSIX_ENOSYS, results, count);
+    exec_error access = {0};
+    if (!args[2].i32 || exec_memory_prepare_write(caller->memory, (uint32_t)args[2].i32, 4, &access) != EXEC_OK)
+        return guest_posix_result(access.status == EXEC_ERROR_RESOURCE ? -POSIX_ENOMEM : -POSIX_EFAULT, results, count);
+    native_spawn_request *request = calloc(1, sizeof(*request));
+    if (!request) return guest_posix_result(-POSIX_ENOMEM, results, count);
+    request->flags = words[1]; request->pgroup = (int32_t)words[7];
+    request->memory = caller->memory; request->output = (uint32_t)args[2].i32;
+    for (unsigned i = 0; i < 4; i++) { request->defaults.words[i] = words[8+i]; request->mask.words[i] = words[12+i]; }
+    char *path = NULL;
+    int status = words[2] ? guest_posix_copy_guest_string(caller->memory, words[2], &path) : POSIX_EFAULT;
+    if (!status && !path[0]) status = POSIX_ENOENT;
+    if (!status) memcpy(request->image.path, path, strlen(path) + 1);
+    free(path);
+    size_t remaining = PROCESS_EXEC_MAX_BYTES;
+    if (!status) status = guest_posix_copy_guest_vector(caller->memory, words[3], request->image.argv,
+        NATIVE_EXEC_ARG_MAX, &request->image.argc, 0, &remaining);
+    if (!status) status = guest_posix_copy_guest_vector(caller->memory, words[4], request->image.envp,
+        NATIVE_EXEC_ENV_MAX, &request->image.envc, 1, &remaining);
+    if (!status && words[6]) {
+        if (!words[5]) status = POSIX_EFAULT;
+        else {
+            request->actions = calloc(words[6], sizeof(*request->actions));
+            if (!request->actions) status = POSIX_ENOMEM;
+        }
+    }
+    for (uint32_t i = 0; !status && i < words[6]; i++) {
+        uint8_t action_bytes[WASTE_SPAWN_ACTION_BYTES]; uint32_t action[6];
+        uint64_t address = (uint64_t)words[5] + (uint64_t)i * WASTE_SPAWN_ACTION_BYTES;
+        if (address > UINT32_MAX || !guest_posix_read_guest(caller->memory, (uint32_t)address, action_bytes, sizeof(action_bytes))) {
+            status = POSIX_EFAULT; break;
+        }
+        for (unsigned j = 0; j < 6; j++) action[j] = (uint32_t)action_bytes[j*4] |
+            (uint32_t)action_bytes[j*4+1]<<8 | (uint32_t)action_bytes[j*4+2]<<16 | (uint32_t)action_bytes[j*4+3]<<24;
+        native_spawn_action *entry = &request->actions[i];
+        entry->operation = action[0]; entry->fd = (int32_t)action[1]; entry->source = (int32_t)action[2];
+        entry->flags = (int32_t)action[3]; entry->mode = action[4]; request->action_count++;
+        if (entry->fd < 0 || entry->fd >= POSIX_KERNEL_FD_MAX) { status = POSIX_EBADF; break; }
+        if (entry->operation == WASTE_SPAWN_OPEN) {
+            if (action[2]) status = POSIX_EINVAL;
+            else status = action[5] ? guest_posix_copy_guest_string(caller->memory, action[5], &entry->path) : POSIX_EFAULT;
+            if (!status && !entry->path[0]) status = POSIX_ENOENT;
+        } else if (entry->operation == WASTE_SPAWN_CLOSE || entry->operation == WASTE_SPAWN_DUP2) {
+            if (action[3] || action[4] || action[5] ||
+                (entry->operation == WASTE_SPAWN_CLOSE && action[2])) status = POSIX_EINVAL;
+            else if (entry->operation == WASTE_SPAWN_DUP2 && (entry->source < 0 || entry->source >= POSIX_KERNEL_FD_MAX))
+                status = POSIX_EBADF;
+        } else status = POSIX_EINVAL;
+    }
+    if (status) { native_spawn_request_destroy(request); return guest_posix_result(-status, results, count); }
+    request->image.active = 1;
+    thread->spawn = request;
+    if (error) { memset(error, 0, sizeof(*error)); error->status = EXEC_YIELD; error->yield_reason = EXEC_YIELD_SPAWN; }
+    return EXEC_YIELD;
+}
+
 static exec_status guest_posix_execve(void *data, const wasm_value *args,
                                        int arg_count, wasm_value *results,
                                        int *result_count, exec_error *error,
@@ -2652,6 +3357,10 @@ static exec_status guest_posix_execve(void *data, const wasm_value *args,
     size_t path_length = 0;
     int path_error = POSIX_EFAULT;
     int status;
+    if (store->exec_preparing) {
+        guest_posix_set_errno(store, caller, POSIX_EBUSY);
+        return guest_posix_result(-1, results, result_count);
+    }
     if (store->exec_request.active &&
         store->exec_request.pid == native_store_getpid(store) &&
         store->exec_request.failure_errno != 0) {
@@ -2886,6 +3595,11 @@ static exec_status guest_posix_select(void *data, const wasm_value *args,
     if (!store->kernel)
         return guest_posix_result(-POSIX_EINVAL, results, result_count);
 
+    if (guest_posix_cancellation_wait_pending(store)) {
+        posix_kernel_cancel_wait(store->kernel);
+        return guest_posix_result(-POSIX_ECANCELED, results, result_count);
+    }
+
     int32_t nfds = args[0].i32;
     uint32_t read_ptr = (uint32_t)args[1].i32;
     uint32_t write_ptr = (uint32_t)args[2].i32;
@@ -2977,6 +3691,11 @@ static exec_status guest_posix_pselect(void *data, const wasm_value *args,
         return error->status;
     if (!store->kernel)
         return guest_posix_result(-POSIX_EINVAL, results, result_count);
+
+    if (guest_posix_cancellation_wait_pending(store)) {
+        posix_kernel_cancel_wait(store->kernel);
+        return guest_posix_result(-POSIX_ECANCELED, results, result_count);
+    }
 
     int32_t nfds = args[0].i32;
     uint32_t read_ptr = (uint32_t)args[1].i32;
@@ -3073,6 +3792,959 @@ static exec_status guest_posix_pselect(void *data, const wasm_value *args,
     return guest_posix_result(ret, results, result_count);
 }
 
+/* Thread imports return negative errno without modifying guest errno. The
+ * guest CRT owns the ordinary call_indirect start trampoline. */
+static native_process_capsule *guest_thread_capsule(native_store *store, const waste_exec_engine *caller) {
+    native_process_capsule *capsule = native_store_active_capsule(store);
+    return capsule && capsule->is_application && capsule->engine && capsule->engine->memory &&
+        capsule->engine->memory->is_shared && caller && caller->memory == capsule->engine->memory &&
+        caller->execution_control == &store->execution_control ? capsule : NULL;
+}
+
+static uint32_t guest_thread_u32(const uint8_t *bytes) {
+    return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
+}
+
+static void guest_message_encode(uint8_t *out, uint64_t value, unsigned width) {
+    for (unsigned i = 0; i < width; i++) out[i] = (uint8_t)(value >> (i * 8));
+}
+static exec_status guest_posix_message_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_store *store = data;
+    if (!store || !store->kernel || !caller || !caller->memory || count != 6)
+        return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    if (store->execution_control.synchronous_callbacks)
+        return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    uint32_t operation = (uint32_t)args[0].i32, address = (uint32_t)args[2].i32;
+    uint32_t length = (uint32_t)args[3].i32;
+    int id = args[1].i32, flags = args[5].i32, status = -POSIX_EINVAL;
+    if (operation == WASTE_MESSAGE_GET) {
+        if (!address && !length && !args[4].i64) status = posix_kernel_msgget(store->kernel, id, flags);
+    } else if (operation == WASTE_MESSAGE_CONTROL) {
+        if (args[4].i64 || (flags != WASTE_IPC_SET && flags != WASTE_IPC_STAT && flags != WASTE_IPC_RMID))
+            return guest_posix_result(-POSIX_EINVAL, results, result_count);
+        if (flags == WASTE_IPC_RMID) {
+            status = length ? -POSIX_EINVAL : posix_kernel_msgctl(store->kernel, id, flags, NULL);
+        } else {
+            uint8_t wire[WASTE_MESSAGE_INFO_BYTES] = {0};
+            posix_message_info info = {0};
+            if (length != sizeof(wire)) return guest_posix_result(-POSIX_EINVAL, results, result_count);
+            if (!address) return guest_posix_result(-POSIX_EFAULT, results, result_count);
+            if (flags == WASTE_IPC_SET) {
+                if (!guest_posix_read_guest(caller->memory, address, wire, sizeof(wire)))
+                    return guest_posix_result(-POSIX_EFAULT, results, result_count);
+                info.uid = guest_thread_u32(wire + 4); info.gid = guest_thread_u32(wire + 8);
+                info.mode = guest_thread_u32(wire + 20); info.capacity = guest_thread_u32(wire + 60);
+            } else {
+                exec_error local = {0};
+                exec_status prepared = exec_memory_prepare_write(caller->memory, address, sizeof(wire), &local);
+                if (prepared != EXEC_OK) return guest_posix_result(
+                    prepared == EXEC_ERROR_RESOURCE && !local.memory_fault ? -POSIX_ENOMEM : -POSIX_EFAULT,
+                    results, result_count);
+            }
+            status = posix_kernel_msgctl(store->kernel, id, flags, &info);
+            if (!status && flags == WASTE_IPC_STAT) {
+                uint32_t words[] = {(uint32_t)info.key, info.uid, info.gid, info.cuid, info.cgid, info.mode};
+                for (unsigned i = 0; i < 6; i++) guest_message_encode(wire + i * 4, words[i], 4);
+                guest_message_encode(wire + 32, info.sent_at, 8);
+                guest_message_encode(wire + 40, info.received_at, 8);
+                guest_message_encode(wire + 48, info.changed_at, 8);
+                guest_message_encode(wire + 56, info.count, 4);
+                guest_message_encode(wire + 60, info.capacity, 4);
+                guest_message_encode(wire + 64, (uint32_t)info.lspid, 4);
+                guest_message_encode(wire + 68, (uint32_t)info.lrpid, 4);
+                guest_message_encode(wire + 72, info.bytes, 8);
+                if (!guest_posix_write_guest(caller->memory, address, wire, sizeof(wire))) status = -POSIX_EFAULT;
+            }
+        }
+    } else if (operation == WASTE_MESSAGE_SEND || operation == WASTE_MESSAGE_RECEIVE) {
+        if (guest_posix_cancellation_wait_pending(store)) {
+            posix_kernel_cancel_wait(store->kernel);
+            return guest_posix_result(-POSIX_ECANCELED, results, result_count);
+        }
+        uint8_t bytes[WASTE_MESSAGE_MAX_BYTES + 4];
+        posix_wait_record *wait = &posix_kernel_thread(store->kernel)->wait;
+        if (operation == WASTE_MESSAGE_SEND) {
+            if (args[4].i64 || length > WASTE_MESSAGE_MAX_BYTES) return guest_posix_result(-POSIX_EINVAL, results, result_count);
+            if (wait->active && wait->message_operation == WASTE_MESSAGE_SEND) {
+                /* The registered request owns the original copied type/data;
+                 * no guest buffer access is needed on continuation retry. */
+                status = posix_kernel_msgsnd(store->kernel, id, NULL, 0, 1, flags);
+            } else if (!address || !guest_posix_read_guest(caller->memory, address, bytes, (size_t)length + 4)) {
+                return guest_posix_result(-POSIX_EFAULT, results, result_count);
+            } else {
+                status = posix_kernel_msgsnd(store->kernel, id, bytes + 4, length, (int32_t)guest_thread_u32(bytes), flags);
+            }
+        } else {
+            if (args[4].i64 < INT32_MIN || args[4].i64 > INT32_MAX)
+                return guest_posix_result(-POSIX_EINVAL, results, result_count);
+            int32_t selector = (int32_t)args[4].i64;
+            status = posix_kernel_msgrcv_peek(store->kernel, id, length, selector, flags);
+            if (status >= 0) {
+                uint32_t amount = (uint32_t)status + 4;
+                exec_error local = {0};
+                exec_status prepared = !address ? EXEC_ERROR_TRAP :
+                    exec_memory_prepare_write(caller->memory, address, amount, &local);
+                if (prepared != EXEC_OK) {
+                    posix_kernel_cancel_wait(store->kernel);
+                    return guest_posix_result(prepared == EXEC_ERROR_RESOURCE && !local.memory_fault ?
+                        -POSIX_ENOMEM : -POSIX_EFAULT, results, result_count);
+                }
+                int32_t type = 0;
+                status = posix_kernel_msgrcv(store->kernel, id, bytes + 4, length, selector, flags, &type);
+                if (status >= 0) {
+                    guest_message_encode(bytes, (uint32_t)type, 4);
+                    if (!guest_posix_write_guest(caller->memory, address, bytes, (size_t)status + 4)) status = -POSIX_EFAULT;
+                }
+            }
+        }
+        if (status == -POSIX_EINTR) {
+            int restart = 0;
+            exec_status delivered = guest_posix_deliver_signal(store, caller, &restart, error);
+            if (delivered != EXEC_OK) return delivered;
+            /* System V message waits never restart after a caught handler. */
+        }
+        if (status == -POSIX_EAGAIN && posix_kernel_wait_active(store->kernel)) {
+            error->status = EXEC_YIELD; error->yield_reason = EXEC_YIELD_SELECT;
+            return EXEC_YIELD;
+        }
+    }
+    return guest_posix_result(status, results, result_count);
+}
+
+static int guest_mqueue_prepare(exec_memory *memory, uint32_t address, uint32_t length) {
+    exec_error error = {0};
+    if (!address) return -POSIX_EFAULT;
+    exec_status status = exec_memory_prepare_write(memory, address, length, &error);
+    return status == EXEC_OK ? 0 : status == EXEC_ERROR_RESOURCE && !error.memory_fault ? -POSIX_ENOMEM : -POSIX_EFAULT;
+}
+static int guest_mqueue_attributes(exec_memory *memory, uint32_t address, posix_mqueue_attr *attributes) {
+    uint8_t wire[WASTE_MQ_ATTR_BYTES];
+    if (!address || !guest_posix_read_guest(memory, address, wire, sizeof(wire))) return -POSIX_EFAULT;
+    *attributes = (posix_mqueue_attr){guest_thread_u32(wire), guest_thread_u32(wire + 4),
+        guest_thread_u32(wire + 8), guest_thread_u32(wire + 12)};
+    return 0;
+}
+static int guest_mqueue_write_attributes(exec_memory *memory, uint32_t address, const posix_mqueue_attr *attributes) {
+    uint8_t wire[WASTE_MQ_ATTR_BYTES] = {0};
+    const uint32_t words[] = {attributes->flags, attributes->maxmsg, attributes->msgsize, attributes->curmsgs};
+    for (unsigned i = 0; i < 4; i++) guest_message_encode(wire + i * 4, words[i], 4);
+    return guest_posix_write_guest(memory, address, wire, sizeof(wire)) ? 0 : -POSIX_EFAULT;
+}
+static exec_status guest_posix_mqueue_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_store *store = data;
+    if (!store || !store->kernel || !caller || !caller->memory || count != 7)
+        return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    if (store->execution_control.synchronous_callbacks)
+        return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    posix_kernel *kernel = store->kernel;
+    exec_memory *memory = caller->memory;
+    uint32_t operation = (uint32_t)args[0].i32, address = (uint32_t)args[2].i32;
+    uint32_t length = (uint32_t)args[3].i32, priority = (uint32_t)args[4].i32;
+    uint32_t extra = (uint32_t)args[5].i32, timeout = (uint32_t)args[6].i32;
+    int descriptor = args[1].i32, status = -POSIX_EINVAL;
+    if (operation == WASTE_MQ_OPEN || operation == WASTE_MQ_UNLINK) {
+        if (extra || timeout || (operation == WASTE_MQ_UNLINK && (address || length || priority)))
+            return guest_posix_result(-POSIX_EINVAL, results, result_count);
+        char name[WASTE_MQ_NAME_MAX + 1];
+        uint32_t pointer = (uint32_t)args[1].i32;
+        if (!pointer) return guest_posix_result(-POSIX_EFAULT, results, result_count);
+        unsigned n;
+        for (n = 0; n < sizeof(name); n++) {
+            if ((uint64_t)pointer + n > UINT32_MAX ||
+                !guest_posix_read_guest(memory, pointer + n, name + n, 1))
+                return guest_posix_result(-POSIX_EFAULT, results, result_count);
+            if (!name[n]) break;
+        }
+        if (n == sizeof(name)) return guest_posix_result(-POSIX_ENAMETOOLONG, results, result_count);
+        if (operation == WASTE_MQ_UNLINK) status = posix_kernel_mq_unlink(kernel, name);
+        else {
+            posix_mqueue_attr attributes;
+            int needs_attributes = address && (length & POSIX_O_CREAT) && !posix_kernel_mq_named(kernel, name);
+            if (needs_attributes) {
+                status = guest_mqueue_attributes(memory, address, &attributes);
+                if (status) return guest_posix_result(status, results, result_count);
+            }
+            status = posix_kernel_mq_open(kernel, name, (int)length, priority,
+                needs_attributes ? &attributes : NULL);
+        }
+    } else if (operation == WASTE_MQ_CLOSE) {
+        if (!address && !length && !priority && !extra && !timeout) status = posix_kernel_mq_close(kernel, descriptor);
+    } else if (operation == WASTE_MQ_GETATTR || operation == WASTE_MQ_SETATTR) {
+        if (length || priority || timeout || (operation == WASTE_MQ_GETATTR && extra))
+            return guest_posix_result(-POSIX_EINVAL, results, result_count);
+        posix_mqueue_attr attributes = {0}, old = {0};
+        uint32_t output = operation == WASTE_MQ_GETATTR ? address : extra;
+        if (operation == WASTE_MQ_SETATTR && (status = guest_mqueue_attributes(memory, address, &attributes)))
+            return guest_posix_result(status, results, result_count);
+        if ((output || operation == WASTE_MQ_GETATTR) && (status = guest_mqueue_prepare(memory, output, WASTE_MQ_ATTR_BYTES)))
+            return guest_posix_result(status, results, result_count);
+        status = posix_kernel_mq_getsetattr(kernel, descriptor, operation == WASTE_MQ_SETATTR ? &attributes : NULL, &old);
+        if (!status && output) status = guest_mqueue_write_attributes(memory, output, &old);
+    } else if (operation == WASTE_MQ_SEND || operation == WASTE_MQ_RECEIVE) {
+        if ((operation == WASTE_MQ_SEND && extra) || (operation == WASTE_MQ_RECEIVE && priority))
+            return guest_posix_result(-POSIX_EINVAL, results, result_count);
+        if (guest_posix_cancellation_wait_pending(store)) {
+            posix_kernel_cancel_wait(kernel);
+            return guest_posix_result(-POSIX_ECANCELED, results, result_count);
+        }
+        posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+        uint64_t deadline = 0;
+        const uint64_t *deadline_pointer = NULL;
+        if (wait->active && wait->mqueue_description) {
+            deadline_pointer = wait->has_deadline ? &wait->deadline_ns : NULL;
+        } else if (timeout) {
+            uint8_t wire[POSIX_TIMESPEC_BYTES];
+            posix_timespec value;
+            if (!guest_posix_read_guest(memory, timeout, wire, sizeof(wire)))
+                return guest_posix_result(-POSIX_EFAULT, results, result_count);
+            posix_timespec_decode(&value, wire);
+            if (posix_timespec_validate(&value)) return guest_posix_result(-POSIX_EINVAL, results, result_count);
+            if (!kernel->clock_now || !kernel->realtime_now) return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+            uint64_t seconds = (uint64_t)value.tv_sec;
+            uint64_t absolute = seconds > (UINT64_MAX - (uint32_t)value.tv_nsec) / UINT64_C(1000000000) ?
+                UINT64_MAX : seconds * UINT64_C(1000000000) + (uint32_t)value.tv_nsec;
+            uint64_t real_now = posix_kernel_realtime_now(kernel), mono_now = kernel->clock_now(kernel->clock_data);
+            uint64_t remaining = absolute > real_now ? absolute - real_now : 0;
+            deadline = remaining > UINT64_MAX - mono_now ? UINT64_MAX : mono_now + remaining;
+            deadline_pointer = &deadline;
+        }
+        uint8_t bytes[WASTE_MQ_MSGSIZE_MAX];
+        if (operation == WASTE_MQ_SEND) {
+            if (wait->active && wait->mqueue_pending)
+                status = posix_kernel_mq_send(kernel, descriptor, NULL, 0, 0, deadline_pointer);
+            else if (length > sizeof(bytes)) status = -POSIX_EMSGSIZE;
+            else if (length && (!address || !guest_posix_read_guest(memory, address, bytes, length))) status = -POSIX_EFAULT;
+            else status = posix_kernel_mq_send(kernel, descriptor, bytes, length, priority, deadline_pointer);
+        } else {
+            status = posix_kernel_mq_receive_peek(kernel, descriptor, length, deadline_pointer);
+            if (status >= 0) {
+                uint32_t amount = (uint32_t)status;
+                int prepared = amount ? guest_mqueue_prepare(memory, address, amount) : 0;
+                if (!prepared && extra) prepared = guest_mqueue_prepare(memory, extra, 4);
+                if (prepared) { posix_kernel_cancel_wait(kernel); return guest_posix_result(prepared, results, result_count); }
+                status = posix_kernel_mq_receive(kernel, descriptor, bytes, length, &priority, deadline_pointer);
+                if (status >= 0) {
+                    if (amount && !guest_posix_write_guest(memory, address, bytes, amount)) status = -POSIX_EFAULT;
+                    uint8_t encoded[4]; guest_message_encode(encoded, priority, 4);
+                    if (extra && !guest_posix_write_guest(memory, extra, encoded, 4)) status = -POSIX_EFAULT;
+                }
+            }
+        }
+        if (status == -POSIX_EINTR) {
+            int restart = 0;
+            exec_status delivered = guest_posix_deliver_signal(store, caller, &restart, error);
+            if (delivered != EXEC_OK) return delivered;
+        }
+        if (status == -POSIX_EAGAIN && posix_kernel_wait_active(kernel)) {
+            error->status = EXEC_YIELD; error->yield_reason = EXEC_YIELD_SELECT;
+            return EXEC_YIELD;
+        }
+    }
+    return guest_posix_result(status, results, result_count);
+}
+
+void guest_posix_aio_pump(posix_kernel *kernel, exec_memory *memory) {
+    if (!kernel || !memory) return;
+    uint64_t cursor = 0;
+    posix_aio_request *request;
+    while ((request = posix_kernel_aio_next(kernel, &cursor)) != NULL) {
+        int ready = posix_kernel_aio_ready(kernel, request);
+        if (ready == -POSIX_EINPROGRESS) continue;
+        if (ready < 0) { posix_kernel_aio_complete(request, ready); continue; }
+        if (request->operation == WASTE_AIO_READ && ready) {
+            int prepared = guest_mqueue_prepare(memory, request->buffer, (uint32_t)ready);
+            if (prepared) { posix_kernel_aio_complete(request, prepared); continue; }
+        }
+        int result = posix_kernel_aio_transfer(kernel, request);
+        if (result == -POSIX_EINPROGRESS) continue;
+        if (result > 0 && request->operation == WASTE_AIO_READ &&
+            !guest_posix_write_guest(memory, request->buffer, request->bytes, (size_t)result)) result = -POSIX_EFAULT;
+        posix_kernel_aio_complete(request, result);
+    }
+}
+
+static int guest_aio_submit(posix_kernel *kernel, exec_memory *memory, uint32_t key,
+        int operation, int sync, int list_entry, int offset64) {
+    uint8_t wire[WASTE_AIO_CB_BYTES];
+    if (!key || !guest_posix_read_guest(memory, key, wire, sizeof(wire))) return -POSIX_EFAULT;
+    if (key & 7u) return -POSIX_EINVAL;
+    if (list_entry) {
+        int opcode = (int32_t)guest_thread_u32(wire + 24);
+        if (opcode == WASTE_LIO_NOP) return 1;
+        if (opcode != WASTE_LIO_READ && opcode != WASTE_LIO_WRITE) return -POSIX_EINVAL;
+        operation = opcode == WASTE_LIO_READ ? WASTE_AIO_READ : WASTE_AIO_WRITE;
+    } else if (guest_thread_u32(wire + 40) != 1u) return -POSIX_EOPNOTSUPP; /* SIGEV_NONE */
+    if (guest_thread_u32(wire + 4) || guest_thread_u32(wire + 28)) return -POSIX_EINVAL;
+    if (operation == WASTE_AIO_FSYNC && sync != WASTE_AIO_SYNC && sync != WASTE_AIO_DSYNC) return -POSIX_EINVAL;
+    uint32_t buffer = guest_thread_u32(wire + 8), count = guest_thread_u32(wire + 12);
+    int64_t offset = offset64 ? (int64_t)((uint64_t)guest_thread_u32(wire + 16) |
+        (uint64_t)guest_thread_u32(wire + 20) << 32) : (int32_t)guest_thread_u32(wire + 16);
+    if (operation == WASTE_AIO_FSYNC) { buffer = count = 0; offset = 0; }
+    if (count > WASTE_AIO_MAX_BYTES) return -POSIX_EINVAL;
+    uint8_t *bytes = NULL;
+    if (count && operation == WASTE_AIO_WRITE) {
+        bytes = malloc(count);
+        if (!bytes) return -POSIX_EAGAIN;
+        if (!buffer || !guest_posix_read_guest(memory, buffer, bytes, count)) { free(bytes); return -POSIX_EFAULT; }
+    }
+    int result = posix_kernel_aio_submit(kernel, key, operation, (int32_t)guest_thread_u32(wire), buffer, count, offset, bytes);
+    free(bytes);
+    return result;
+}
+static int guest_aio_keys(exec_memory *memory, uint32_t address, uint32_t count, uint32_t *keys) {
+    if (count > WASTE_AIO_MAX) return -POSIX_EINVAL;
+    uint8_t wire[WASTE_AIO_MAX * 4];
+    if (count && (!address || !guest_posix_read_guest(memory, address, wire, count * 4))) return -POSIX_EFAULT;
+    for (uint32_t i = 0; i < count; i++) keys[i] = guest_thread_u32(wire + i * 4);
+    return 0;
+}
+static exec_status guest_posix_aio_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_store *store = data;
+    native_process_capsule *capsule = store ? native_store_active_capsule(store) : NULL;
+    if (!capsule || !capsule->engine || !caller || !caller->memory ||
+        caller->memory != capsule->engine->memory || caller->execution_control != &store->execution_control ||
+        !store->kernel || store->execution_control.synchronous_callbacks)
+        return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    native_thread_execution *thread = native_process_capsule_thread(capsule);
+    if (!thread || thread->mutation_depth) return guest_posix_result(-POSIX_EBUSY, results, result_count);
+    if (count != 5) return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    uint32_t flags = (uint32_t)args[0].i32 & ~255u;
+    uint32_t operation = (uint32_t)args[0].i32 & 255u, a = (uint32_t)args[1].i32;
+    uint32_t b = (uint32_t)args[2].i32, c = (uint32_t)args[3].i32, d = (uint32_t)args[4].i32;
+    posix_kernel *kernel = store->kernel;
+    exec_memory *memory = caller->memory;
+    int status = -POSIX_EINVAL;
+    if ((flags & ~WASTE_AIO_OFFSET64) || (flags && operation != WASTE_AIO_READ &&
+        operation != WASTE_AIO_WRITE && operation != WASTE_AIO_LISTIO))
+        return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    if (operation >= WASTE_AIO_READ && operation <= WASTE_AIO_FSYNC) {
+        if (!c && !d && (operation == WASTE_AIO_FSYNC || !b))
+            status = guest_aio_submit(kernel, memory, a, (int)operation, (int)b, 0, flags != 0);
+    } else if (operation == WASTE_AIO_ERROR || operation == WASTE_AIO_RETURN) {
+        if (!b && !c && !d) {
+            guest_posix_aio_pump(kernel, memory);
+            status = operation == WASTE_AIO_ERROR ? posix_kernel_aio_error(kernel, a) : posix_kernel_aio_return(kernel, a);
+        }
+    } else if (operation == WASTE_AIO_CANCEL) {
+        if (!c && !d) status = posix_kernel_aio_cancel(kernel, (int32_t)a, b);
+    } else if (operation == WASTE_AIO_SUSPEND || operation == WASTE_AIO_LISTIO) {
+        int all = operation == WASTE_AIO_LISTIO;
+        if ((!all && d) || (all && c != WASTE_LIO_WAIT && c != WASTE_LIO_NOWAIT))
+            return guest_posix_result(-POSIX_EINVAL, results, result_count);
+        if ((!all || c == WASTE_LIO_WAIT) && guest_posix_cancellation_wait_pending(store)) {
+            posix_kernel_cancel_wait(kernel);
+            return guest_posix_result(-POSIX_ECANCELED, results, result_count);
+        }
+        posix_wait_record *wait = &posix_kernel_thread(kernel)->wait;
+        uint32_t keys[WASTE_AIO_MAX], used = 0;
+        uint64_t deadline = 0;
+        const uint64_t *deadline_pointer = NULL;
+        if (!wait->active) {
+            status = guest_aio_keys(memory, a, b, keys);
+            if (status) return guest_posix_result(status, results, result_count);
+            used = b;
+            if (all) {
+                if (d) {
+                    uint8_t event[32];
+                    if (!guest_posix_read_guest(memory, d, event, sizeof(event)))
+                        return guest_posix_result(-POSIX_EFAULT, results, result_count);
+                    if (guest_thread_u32(event + 8) != 1u)
+                        return guest_posix_result(-POSIX_EOPNOTSUPP, results, result_count);
+                }
+                for (uint32_t i = 0; i < used; i++) {
+                    if (!keys[i]) continue;
+                    int submitted = guest_aio_submit(kernel, memory, keys[i], 0, 0, 1, flags != 0);
+                    if (submitted < 0) return guest_posix_result(-POSIX_EIO, results, result_count);
+                    if (submitted == 1) keys[i] = 0;
+                }
+                if (c == WASTE_LIO_NOWAIT) return guest_posix_result(0, results, result_count);
+            } else if (c) {
+                uint8_t wire[POSIX_TIMESPEC_BYTES];
+                posix_timespec value;
+                if (!guest_posix_read_guest(memory, c, wire, sizeof(wire)))
+                    return guest_posix_result(-POSIX_EFAULT, results, result_count);
+                posix_timespec_decode(&value, wire);
+                if (posix_timespec_validate(&value)) return guest_posix_result(-POSIX_EINVAL, results, result_count);
+                if (!kernel->clock_now) return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+                uint64_t seconds = (uint64_t)value.tv_sec;
+                uint64_t duration = seconds > (UINT64_MAX - (uint32_t)value.tv_nsec) / UINT64_C(1000000000) ?
+                    UINT64_MAX : seconds * UINT64_C(1000000000) + (uint32_t)value.tv_nsec;
+                uint64_t now = kernel->clock_now(kernel->clock_data);
+                deadline = duration > UINT64_MAX - now ? UINT64_MAX : now + duration;
+                deadline_pointer = &deadline;
+            }
+        }
+        guest_posix_aio_pump(kernel, memory);
+        status = posix_kernel_aio_suspend(kernel, keys, used, deadline_pointer, all);
+        if (status == -POSIX_EINTR) {
+            int restart = 0;
+            exec_status delivered = guest_posix_deliver_signal(store, caller, &restart, error);
+            if (delivered != EXEC_OK) return delivered;
+        }
+        if (status == -POSIX_EINPROGRESS && posix_kernel_wait_active(kernel)) {
+            error->status = EXEC_YIELD; error->yield_reason = EXEC_YIELD_SELECT;
+            return EXEC_YIELD;
+        }
+    }
+    return guest_posix_result(status, results, result_count);
+}
+
+static exec_status guest_posix_thread_info_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    (void)error;
+    if (!guest_thread_capsule(data, caller)) return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    if (count != 3 || (uint32_t)args[2].i32 != WASTE_THREAD_INFO_BYTES)
+        return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    native_thread_info info;
+    int status = native_store_get_thread_info(data, (uint64_t)args[0].i64, &info);
+    if (status) return guest_posix_result(status, results, result_count);
+    uint32_t words[10] = {WASTE_THREAD_INFO_VERSION, info.flags, (uint32_t)info.tid,
+        (uint32_t)(info.tid >> 32), info.stack_low, info.stack_high, info.guard_low,
+        info.guard_bytes, info.stack_pointer, 0};
+    uint8_t bytes[WASTE_THREAD_INFO_BYTES];
+    for (unsigned i = 0; i < 10; i++)
+        for (unsigned j = 0; j < 4; j++) bytes[i * 4 + j] = words[i] >> (j * 8);
+    exec_error output = {0};
+    if (!args[1].i32 || exec_memory_prepare_write(caller->memory, (uint32_t)args[1].i32,
+            sizeof(bytes), &output) != EXEC_OK ||
+        exec_memory_write(caller->memory, (uint32_t)args[1].i32, bytes, sizeof(bytes), &output) != EXEC_OK)
+        return guest_posix_result(output.status == EXEC_ERROR_RESOURCE ? -POSIX_ENOMEM : -POSIX_EFAULT,
+            results, result_count);
+    return guest_posix_result(0, results, result_count);
+}
+
+/* Zero's interpreted Java frames consume the shared Wasm evaluator stack.
+ * Report remaining frames so Zero can raise StackOverflowError before the
+ * engine's bounded evaluator reaches its terminal trap. */
+static exec_status guest_posix_call_depth_remaining_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    (void)data;
+    (void)args;
+    (void)error;
+    if (count || !caller) return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    uint32_t depth = caller->evaluator.active_call_depth;
+    uint32_t remaining = depth < EXEC_MAX_CALL_DEPTH ? EXEC_MAX_CALL_DEPTH - depth : 0;
+    return guest_posix_result((int32_t)remaining, results, result_count);
+}
+
+static exec_status guest_posix_callback_retain_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    (void)error;
+    int status = !guest_thread_capsule(data, caller) ? -POSIX_ENOSYS : count != 1 ? -POSIX_EINVAL :
+        native_store_retain_callback(data, caller, (uint32_t)args[0].i32);
+    return guest_posix_result(status, results, result_count);
+}
+static exec_status guest_posix_call_scalar_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    if (count != 2) return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    return native_store_call_scalar(data, caller, (uint32_t)args[0].i32, (uint32_t)args[1].i32,
+                                    results, result_count, error);
+}
+static exec_status guest_posix_callback_retain_dso_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    (void)error;
+    int status = !guest_thread_capsule(data, caller) ? -POSIX_ENOSYS : count != 2 ? -POSIX_EINVAL :
+        native_store_retain_callback_dso(data, caller, (uint32_t)args[0].i32, (uint32_t)args[1].i32);
+    return guest_posix_result(status, results, result_count);
+}
+static exec_status guest_posix_callback_release_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    (void)error;
+    int status = !guest_thread_capsule(data, caller) ? -POSIX_ENOSYS : count != 1 ? -POSIX_EINVAL :
+        native_store_release_callback(data, (uint32_t)args[0].i32);
+    return guest_posix_result(status, results, result_count);
+}
+
+static exec_status guest_posix_callback_retain_exit_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    (void)error;
+    int status = !guest_thread_capsule(data, caller) ? -POSIX_ENOSYS : count != 3 ? -POSIX_EINVAL :
+        native_store_retain_exit_callback(data, caller, (uint32_t)args[0].i32,
+            (uint32_t)args[1].i32, (uint32_t)args[2].i32);
+    return guest_posix_result(status, results, result_count);
+}
+
+static exec_status guest_posix_callback_publish_exit_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    (void)error;
+    int status = !guest_thread_capsule(data, caller) ? -POSIX_ENOSYS : count != 1 ? -POSIX_EINVAL :
+        native_store_publish_exit_callback(data, (uint32_t)args[0].i32);
+    return guest_posix_result(status, results, result_count);
+}
+
+static exec_status guest_posix_callback_claim_exit_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    (void)error;
+    int status = !guest_thread_capsule(data, caller) ? -POSIX_ENOSYS : count != 1 ? -POSIX_EINVAL :
+        native_store_claim_exit_callback(data, (uint32_t)args[0].i32);
+    return guest_posix_result(status, results, result_count);
+}
+static exec_status guest_posix_thread_set_finalizer_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    (void)error;
+    int status = !guest_thread_capsule(data, caller) ? -POSIX_ENOSYS : count != 1 ? -POSIX_EINVAL :
+        native_store_bind_thread_finalizer(data, caller, (uint32_t)args[0].i32);
+    return guest_posix_result(status, results, result_count);
+}
+
+static exec_status guest_posix_thread_set_finalizer_v2(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    (void)error;
+    int status = !guest_thread_capsule(data, caller) ? -POSIX_ENOSYS : count != 1 ? -POSIX_EINVAL :
+        native_store_bind_thread_finalizer_v2(data, caller, (uint32_t)args[0].i32);
+    return guest_posix_result(status, results, result_count);
+}
+
+static exec_status guest_posix_mutation_enter_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    (void)args; (void)error;
+    native_process_capsule *capsule = guest_thread_capsule(data, caller);
+    if (!capsule) return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    native_thread_execution *thread = native_process_capsule_thread(capsule);
+    if (count || !thread) return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    if (thread->mutation_depth == 64) return guest_posix_result(-POSIX_EOVERFLOW, results, result_count);
+    thread->mutation_depth++;
+    return guest_posix_result(0, results, result_count);
+}
+
+static exec_status guest_posix_mutation_leave_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    (void)args; (void)error;
+    native_process_capsule *capsule = guest_thread_capsule(data, caller);
+    if (!capsule) return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    native_thread_execution *thread = native_process_capsule_thread(capsule);
+    if (count || !thread || !thread->mutation_depth)
+        return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    thread->mutation_depth--;
+    return guest_posix_result(0, results, result_count);
+}
+
+static exec_status guest_posix_once_owned_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    /* Synchronous callback publication inside this initializer is already
+     * ahead of a fork snapshot. A peer's active count cannot grant that right. */
+    (void)args; (void)error;
+    native_process_capsule *capsule = guest_thread_capsule(data, caller);
+    if (!capsule) return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    native_thread_execution *thread = native_process_capsule_thread(capsule);
+    return guest_posix_result(count || !thread ? -POSIX_EINVAL : thread->once_depth != 0,
+                              results, result_count);
+}
+
+static exec_status guest_posix_once_begin_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    (void)args; (void)error;
+    native_process_capsule *capsule = guest_thread_capsule(data, caller);
+    if (!capsule) return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    native_thread_execution *thread = native_process_capsule_thread(capsule);
+    int status = 0;
+    if (count || !thread || !thread->mutation_depth) status = -POSIX_EINVAL;
+    else if (!thread->once_depth && native_process_once_fork_waiters(capsule)) status = -POSIX_EAGAIN;
+    else if (thread->once_depth == UINT32_MAX || capsule->once_active == UINT32_MAX) status = -POSIX_EOVERFLOW;
+    else { thread->once_depth++; capsule->once_active++; }
+    return guest_posix_result(status, results, result_count);
+}
+
+static exec_status guest_posix_once_end_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    (void)args; (void)error;
+    native_process_capsule *capsule = guest_thread_capsule(data, caller);
+    if (!capsule) return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    native_thread_execution *thread = native_process_capsule_thread(capsule);
+    if (count || !thread || !thread->mutation_depth || !thread->once_depth || !capsule->once_active)
+        return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    thread->once_depth--; capsule->once_active--;
+    return guest_posix_result(0, results, result_count);
+}
+
+static exec_status guest_posix_once_wait_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    (void)args;
+    native_process_capsule *capsule = guest_thread_capsule(data, caller);
+    if (!capsule) return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    native_thread_execution *thread = native_process_capsule_thread(capsule);
+    if (count || !thread || thread->mutation_depth)
+        return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    if (posix_kernel_signal_interrupt(((native_store *)data)->kernel)) {
+        int restart = 0;
+        exec_status delivered = guest_posix_deliver_signal(data, caller, &restart, error);
+        if (delivered != EXEC_OK) return delivered;
+    }
+    if (thread->once_depth || !native_process_once_fork_waiters(capsule)) {
+        thread->once_wait_kind = NATIVE_ONCE_WAIT_NONE;
+        return guest_posix_result(0, results, result_count);
+    }
+    thread->once_wait_kind = NATIVE_ONCE_WAIT_ADMISSION;
+    if (error) {
+        memset(error, 0, sizeof(*error));
+        error->status = EXEC_YIELD;
+        error->yield_reason = EXEC_YIELD_ONCE;
+    }
+    return EXEC_YIELD;
+}
+
+static int guest_thread_type(waste_exec_engine *engine, uint32_t function, int parameters) {
+    uint32_t index;
+    exec_error ignored = {0};
+    if (!engine || exec_get_func_type_index(engine, function, &index, &ignored) != EXEC_OK ||
+        index >= engine->type_count) return 0;
+    const exec_func_type *type = &engine->types[index];
+    if (type->param_count != parameters || type->result_count != 1 || type->results[0] != WASM_VALTYPE_I32) return 0;
+    for (int i = 0; i < parameters; i++) if (type->params[i] != WASM_VALTYPE_I32) return 0;
+    return 1;
+}
+
+static void guest_thread_abandon_create(native_store *store, native_process_capsule *capsule) {
+    native_thread_execution *creator = native_process_capsule_thread(capsule);
+    if (creator->create_pending && creator->create_done && !creator->create_result)
+        (void)native_store_detach_thread(store, creator->creating_tid);
+    native_store_cancel_thread_creation(store, creator);
+}
+
+static exec_status guest_posix_thread_sigmask_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    if (!guest_thread_capsule(data, caller)) return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    return guest_posix_sigprocmask_impl(data, args, count, results, result_count, error, caller, 1);
+}
+
+static exec_status guest_posix_thread_kill_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_store *store = data;
+    if (!guest_thread_capsule(store, caller)) return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    if (count != 2 || args[0].type != WASM_VALTYPE_I64 || args[1].type != WASM_VALTYPE_I32)
+        return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    int status = native_store_signal_thread(store, (uint64_t)args[0].i64, args[1].i32);
+    if (!status && args[1].i32) {
+        exec_status delivered = guest_posix_self_signal(store, caller, error);
+        if (delivered != EXEC_OK) return delivered;
+    }
+    return guest_posix_result(status, results, result_count);
+}
+
+static exec_status guest_posix_thread_cancel_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_process_capsule *capsule = guest_thread_capsule(data, caller);
+    (void)error;
+    if (!capsule || count != 1 || args[0].type != WASM_VALTYPE_I64)
+        return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    native_thread_execution *target = native_process_capsule_find_thread(capsule, (uint64_t)args[0].i64);
+    if (!target || target->state == NATIVE_PROCESS_EXITED || target->tls_initializing)
+        return guest_posix_result(-POSIX_ESRCH, results, result_count);
+    if (!native_thread_termination_started(target)) target->cancel_pending = 1;
+    return guest_posix_result(0, results, result_count);
+}
+
+static exec_status guest_posix_thread_cancel_state_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_process_capsule *capsule = guest_thread_capsule(data, caller);
+    (void)error;
+    if (!capsule || count != 1 || args[0].type != WASM_VALTYPE_I32 ||
+        (args[0].i32 != 0 && args[0].i32 != 1))
+        return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    native_thread_execution *thread = native_process_capsule_thread(capsule);
+    results[0] = (wasm_value){.type = WASM_VALTYPE_I32, .i32 = thread->cancel_enabled};
+    *result_count = 1;
+    thread->cancel_enabled = (uint8_t)args[0].i32;
+    return EXEC_OK;
+}
+
+static exec_status guest_posix_thread_cancel_wait_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_process_capsule *capsule = guest_thread_capsule(data, caller);
+    (void)error;
+    if (!capsule || count != 1 || args[0].type != WASM_VALTYPE_I32 ||
+        (args[0].i32 != 0 && args[0].i32 != 1))
+        return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    native_process_capsule_thread(capsule)->cancel_waiting = (uint8_t)args[0].i32;
+    return guest_posix_result(0, results, result_count);
+}
+
+static exec_status guest_posix_thread_testcancel_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_process_capsule *capsule = guest_thread_capsule(data, caller);
+    (void)args; (void)error;
+    if (!capsule || count) return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    native_thread_execution *thread = native_process_capsule_thread(capsule);
+    results[0] = (wasm_value){.type = WASM_VALTYPE_I32,
+        .i32 = native_thread_cancellation_pending(thread)};
+    *result_count = 1;
+    if (native_thread_cancellation_pending(thread)) {
+        thread->cancel_pending = 0;
+        thread->cancellation_exit_pending = 1;
+        thread->cancel_enabled = 0;
+    }
+    return EXEC_OK;
+}
+
+static exec_status guest_posix_thread_sigwait_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_store *store = data;
+    if (!guest_thread_capsule(store, caller) || store->execution_control.synchronous_callbacks)
+        return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    if (count != 2 || !args[0].i32 || !args[1].i32)
+        return guest_posix_result(count == 2 ? -POSIX_EFAULT : -POSIX_EINVAL, results, result_count);
+    posix_wait_record *wait = &posix_kernel_thread(store->kernel)->wait;
+    posix_sigset set;
+    uint8_t bytes[POSIX_SIGSET_BYTES];
+    if (wait->active && wait->signal_wait) set = wait->signal_wait_set;
+    else {
+        if (!guest_posix_read_guest(caller->memory, (uint32_t)args[0].i32, bytes, sizeof(bytes)))
+            return guest_posix_result(-POSIX_EFAULT, results, result_count);
+        posix_sigset_decode(&set, bytes);
+    }
+    for (;;) {
+        if (guest_posix_cancellation_wait_pending(store)) {
+            posix_kernel_cancel_wait(store->kernel);
+            return guest_posix_result(-POSIX_ECANCELED, results, result_count);
+        }
+        exec_error local = {0};
+        exec_status prepared = exec_memory_prepare_write(caller->memory, (uint32_t)args[1].i32, 4, &local);
+        if (prepared != EXEC_OK) {
+            posix_kernel_cancel_wait(store->kernel);
+            return guest_posix_result(prepared == EXEC_ERROR_RESOURCE && !local.memory_fault ?
+                -POSIX_ENOMEM : -POSIX_EFAULT, results, result_count);
+        }
+        int status = posix_kernel_signal_wait(store->kernel, &set);
+        if (status == -POSIX_EINTR) {
+            int restart = 0;
+            exec_status delivered = guest_posix_deliver_signal(store, caller, &restart, error);
+            if (delivered != EXEC_OK) return delivered;
+            /* sigwait does not expose EINTR. Keep the copied selection when
+             * a caught unrelated signal completes, irrespective of SA_RESTART. */
+            continue;
+        }
+        if (status == -POSIX_EAGAIN) {
+            error->status = EXEC_YIELD;
+            error->yield_reason = EXEC_YIELD_SELECT;
+            return EXEC_YIELD;
+        }
+        if (status < 0) return guest_posix_result(status, results, result_count);
+        uint8_t result[4];
+        for (unsigned i = 0; i < 4; i++) result[i] = (uint8_t)((uint32_t)status >> (i * 8));
+        if (!guest_posix_write_guest(caller->memory, (uint32_t)args[1].i32, result, sizeof(result)))
+            return guest_posix_result(-POSIX_EFAULT, results, result_count);
+        return guest_posix_result(0, results, result_count);
+    }
+}
+
+static exec_status guest_posix_thread_sigwaitinfo_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_store *store = data;
+    if (!guest_thread_capsule(store, caller) || store->execution_control.synchronous_callbacks)
+        return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    if (count != 3 || !args[0].i32)
+        return guest_posix_result(count == 3 ? -POSIX_EFAULT : -POSIX_EINVAL, results, result_count);
+    posix_wait_record *wait = &posix_kernel_thread(store->kernel)->wait;
+    posix_sigset set;
+    uint64_t deadline = 0;
+    int timed = 0;
+    if (wait->active && wait->signal_wait) {
+        set = wait->signal_wait_set;
+        timed = wait->has_deadline;
+        deadline = wait->deadline_ns;
+    } else {
+        uint8_t selection[POSIX_SIGSET_BYTES];
+        if (!guest_posix_read_guest(caller->memory, (uint32_t)args[0].i32, selection, sizeof(selection)))
+            return guest_posix_result(-POSIX_EFAULT, results, result_count);
+        posix_sigset_decode(&set, selection);
+        if (args[2].i32) {
+            uint8_t bytes[POSIX_TIMESPEC_BYTES];
+            posix_timespec timeout;
+            if (!guest_posix_read_guest(caller->memory, (uint32_t)args[2].i32, bytes, sizeof(bytes)))
+                return guest_posix_result(-POSIX_EFAULT, results, result_count);
+            posix_timespec_decode(&timeout, bytes);
+            if (posix_timespec_validate(&timeout))
+                return guest_posix_result(-POSIX_EINVAL, results, result_count);
+            if (!store->kernel->clock_now)
+                return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+            uint64_t seconds = (uint64_t)timeout.tv_sec;
+            uint64_t duration = seconds > (UINT64_MAX - (uint32_t)timeout.tv_nsec) / UINT64_C(1000000000) ?
+                UINT64_MAX : seconds * UINT64_C(1000000000) + (uint32_t)timeout.tv_nsec;
+            uint64_t now = store->kernel->clock_now(store->kernel->clock_data);
+            deadline = duration > UINT64_MAX - now ? UINT64_MAX : now + duration;
+            timed = 1;
+        }
+    }
+    if (guest_posix_cancellation_wait_pending(store)) {
+        posix_kernel_cancel_wait(store->kernel);
+        return guest_posix_result(-POSIX_ECANCELED, results, result_count);
+    }
+    if (args[1].i32) {
+        exec_error local = {0};
+        exec_status prepared = exec_memory_prepare_write(caller->memory, (uint32_t)args[1].i32, 128, &local);
+        if (prepared != EXEC_OK) {
+            posix_kernel_cancel_wait(store->kernel);
+            return guest_posix_result(prepared == EXEC_ERROR_RESOURCE && !local.memory_fault ?
+                -POSIX_ENOMEM : -POSIX_EFAULT, results, result_count);
+        }
+    }
+    posix_signal_info info = {0};
+    int status = posix_kernel_signal_wait_info(store->kernel, &set, timed ? &deadline : NULL, &info);
+    if (status == -POSIX_EINTR) {
+        int restart = 0;
+        exec_status delivered = guest_posix_deliver_signal(store, caller, &restart, error);
+        if (delivered != EXEC_OK) return delivered;
+    }
+    if (status == -POSIX_EAGAIN && posix_kernel_wait_active(store->kernel)) {
+        error->status = EXEC_YIELD;
+        error->yield_reason = EXEC_YIELD_SELECT;
+        return EXEC_YIELD;
+    }
+    if (status > 0 && args[1].i32) {
+        uint8_t bytes[128] = {0};
+        uint32_t words[] = {(uint32_t)status, 0, (uint32_t)info.code,
+            (uint32_t)info.pid, info.uid, (uint32_t)info.status};
+        for (unsigned i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+            for (unsigned j = 0; j < 4; j++) bytes[i * 4 + j] = (uint8_t)(words[i] >> (j * 8));
+        if (!guest_posix_write_guest(caller->memory, (uint32_t)args[1].i32, bytes, sizeof(bytes)))
+            return guest_posix_result(-POSIX_EFAULT, results, result_count);
+    }
+    return guest_posix_result(status, results, result_count);
+}
+
+static exec_status guest_posix_thread_create_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_store *store = data;
+    native_process_capsule *capsule = guest_thread_capsule(store, caller);
+    if (!capsule) return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    if (store->execution_control.synchronous_callbacks)
+        return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    uint8_t wire[WASTE_THREAD_CREATE_BYTES];
+    int failure = -POSIX_EINVAL;
+    if (count != 3 || (uint32_t)args[1].i32 != sizeof(wire)) goto rejected;
+    if (!args[0].i32 || !guest_posix_read_guest(caller->memory, (uint32_t)args[0].i32, wire, sizeof(wire))) {
+        failure = -POSIX_EFAULT; goto rejected;
+    }
+    uint32_t version = guest_thread_u32(wire), routine = guest_thread_u32(wire + 4);
+    uint32_t stack = guest_thread_u32(wire + 12), guard = guest_thread_u32(wire + 16);
+    uint32_t flags = guest_thread_u32(wire + 20), entry;
+    if (version != WASTE_THREAD_ABI_VERSION || !routine || stack < WASTE_THREAD_STACK_MIN ||
+        flags > WASTE_THREAD_CREATE_DETACHED || guest_thread_u32(wire + 24) || guest_thread_u32(wire + 28)) goto rejected;
+    exec_error ignored = {0};
+    if (exec_find_export(capsule->engine, "__waste_thread_start_v1", &entry, &ignored) != EXEC_OK ||
+        !guest_thread_type(capsule->engine, entry, 2)) { failure = -POSIX_ENOSYS; goto rejected; }
+    exec_table *table = capsule->engine->table_count ? capsule->engine->tables[0] : NULL;
+    if (!table || routine >= table->size || !table->elements[routine].owner) goto rejected;
+    exec_table_element slot = table->elements[routine];
+    waste_exec_engine *owner = native_store_process_engine(store, exec_clone_resolve(caller, slot.owner));
+    if (!guest_thread_type(owner, slot.func_idx, 1) || owner->memory != caller->memory ||
+        owner->execution_control != &store->execution_control) goto rejected;
+    if (!args[2].i32 || exec_memory_prepare_write(caller->memory, (uint32_t)args[2].i32, 8, &ignored) != EXEC_OK) {
+        failure = ignored.status == EXEC_ERROR_RESOURCE ? -POSIX_ENOMEM : -POSIX_EFAULT;
+        goto rejected;
+    }
+    wasm_value arguments[2] = {{.type = WASM_VALTYPE_I32, .i32 = (int32_t)routine},
+        {.type = WASM_VALTYPE_I32, .i32 = (int32_t)guest_thread_u32(wire + 8)}};
+    uint64_t tid = 0;
+    int status = native_store_create_thread_auto(store, entry, arguments, 2, stack, guard, &tid);
+    if (status == NATIVE_THREAD_CREATE_PENDING) {
+        native_thread_execution *creator = native_process_capsule_thread(capsule);
+        native_thread_execution *candidate = native_process_capsule_find_thread(capsule, creator->creating_tid);
+        candidate->routine_owner = owner;
+        candidate->detached = (uint8_t)flags;
+        error->status = EXEC_YIELD;
+        error->yield_reason = EXEC_YIELD_THREAD_CREATE;
+        return EXEC_YIELD;
+    }
+    if (status) return guest_posix_result(status, results, result_count);
+    uint8_t encoded[8];
+    guest_posix_le64(encoded, tid);
+    if (!guest_posix_write_guest(caller->memory, (uint32_t)args[2].i32, encoded, sizeof(encoded))) {
+        (void)native_store_detach_thread(store, tid);
+        return guest_posix_result(-POSIX_EFAULT, results, result_count);
+    }
+    return guest_posix_result(0, results, result_count);
+rejected:
+    guest_thread_abandon_create(store, capsule);
+    return guest_posix_result(failure, results, result_count);
+}
+
+static exec_status guest_posix_sched_yield_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_store *store = data;
+    native_process_capsule *capsule = store ? native_store_active_capsule(store) : NULL;
+    (void)args; (void)error;
+    if (count) return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    if (!capsule || !capsule->is_application || !capsule->engine || !caller ||
+        caller->memory != capsule->engine->memory ||
+        caller->execution_control != &store->execution_control ||
+        store->execution_control.synchronous_callbacks)
+        return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    /* EXEC_HOST_CONTROL_YIELD owns the resumable handoff. No descriptor,
+     * deadline, process wait or public pthread object is created here. */
+    return guest_posix_result(0, results, result_count);
+}
+
+static exec_status guest_posix_thread_join_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_store *store = data;
+    if (!guest_thread_capsule(store, caller)) return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    if (store->execution_control.synchronous_callbacks)
+        return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    if (count != 2) return guest_posix_result(-POSIX_EINVAL, results, result_count);
+    native_thread_execution *current = native_process_capsule_thread(guest_thread_capsule(store, caller));
+    if (native_thread_cancellation_pending(current)) {
+        native_store_cancel_thread_join(store);
+        return guest_posix_result(-POSIX_ECANCELED, results, result_count);
+    }
+    exec_error ignored = {0};
+    if (args[1].i32 && exec_memory_prepare_write(caller->memory, (uint32_t)args[1].i32, 4, &ignored) != EXEC_OK) {
+        native_store_cancel_thread_join(store);
+        return guest_posix_result(ignored.status == EXEC_ERROR_RESOURCE ? -POSIX_ENOMEM : -POSIX_EFAULT,
+            results, result_count);
+    }
+    wasm_value value = {.type = WASM_VALTYPE_I32};
+    int status = native_store_join_thread(store, (uint64_t)args[0].i64, &value);
+    if (status == -POSIX_EAGAIN) {
+        error->status = EXEC_YIELD;
+        error->yield_reason = EXEC_YIELD_THREAD_JOIN;
+        return EXEC_YIELD;
+    }
+    if (status) return guest_posix_result(status, results, result_count);
+    if (args[1].i32) {
+        uint8_t bytes[4];
+        guest_posix_le32(bytes, (uint32_t)value.i32);
+        if (!guest_posix_write_guest(caller->memory, (uint32_t)args[1].i32, bytes, sizeof(bytes)))
+            return guest_posix_result(-POSIX_EFAULT, results, result_count);
+    }
+    return guest_posix_result(0, results, result_count);
+}
+
+static exec_status guest_posix_thread_detach_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_store *store = data;
+    (void)error;
+    if (!guest_thread_capsule(store, caller)) return guest_posix_result(-POSIX_ENOSYS, results, result_count);
+    return guest_posix_result(count == 1 ? native_store_detach_thread(store, (uint64_t)args[0].i64) : -POSIX_EINVAL,
+        results, result_count);
+}
+
+static exec_status guest_posix_thread_self_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_process_capsule *capsule = guest_thread_capsule(data, caller);
+    (void)args;
+    if (!capsule || count) return exec_fail(error, EXEC_ERROR_UNSUPPORTED, "thread identity requires a shared-v1 application");
+    results[0] = (wasm_value){.type = WASM_VALTYPE_I64, .i64 = (int64_t)capsule->selected_tid};
+    *result_count = 1;
+    return EXEC_OK;
+}
+
+static exec_status guest_posix_thread_exit_v1(void *data, const wasm_value *args, int count,
+        wasm_value *results, int *result_count, exec_error *error, const waste_exec_engine *caller) {
+    native_store *store = data;
+    (void)results;
+    if (!guest_thread_capsule(store, caller) || count != 1 || store->execution_control.synchronous_callbacks ||
+        native_store_request_thread_exit(store, args))
+        return exec_fail(error, EXEC_ERROR_UNSUPPORTED, "thread exit requires a live shared-v1 thread");
+    *result_count = 0;
+    error->status = EXEC_YIELD;
+    error->yield_reason = EXEC_YIELD_THREAD_EXIT;
+    return EXEC_YIELD;
+}
+
 /* Return the active image's fixed-width startup block pointer.  This is the
  * only guest-facing way to discover argv/envp storage; the block itself stays
  * in the process image and never crosses the host boundary as a pointer. */
@@ -3143,6 +4815,21 @@ static exec_status guest_posix_executable_path_v1(void *data,
 
 /* ---- dynamic loading host functions ---- */
 
+/* Resolve each parked thread's current blocker from its dependency path.
+ * Notification ends a wait edge even before the thread gets scheduled. */
+static int guest_posix_loader_wait_cycle(native_store *store, native_process_capsule *capsule,
+        uint64_t waiter, uint64_t owner) {
+    for (uint32_t step = 0; owner && step < capsule->thread_count; step++) {
+        if (owner == waiter) return 1;
+        const native_thread_execution *peer = native_process_capsule_find_thread(capsule, owner);
+        if (!peer || peer->state == NATIVE_PROCESS_EXITED || !peer->library_waiting ||
+            peer->atomic_kind != NATIVE_WORD_WAIT_LOADER || peer->atomic_state != NATIVE_ATOMIC_WAITING)
+            return 0;
+        owner = native_store_library_wait_owner(store, peer->tid, peer->library_wait_dependency);
+    }
+    return owner != 0;
+}
+
 /* dlopen_v1(path_ptr, path_len, flags) -> handle
  * Handle is 1-based library index; 0 means failure. */
 static exec_status guest_posix_dlopen_v1(void *data, const wasm_value *args,
@@ -3163,7 +4850,14 @@ static exec_status guest_posix_dlopen_v1(void *data, const wasm_value *args,
     if (!capsule) return guest_posix_result(0, results, result_count);
     uint32_t path_ptr = (uint32_t)args[0].i32;
     uint32_t path_len = (uint32_t)args[1].i32;
-    /* int flags = args[2].i32; -- reserved for RTLD_* flags */
+    int flags = args[2].i32;
+    int binding = flags & 3;
+    if ((flags & ~0x103) || (binding != 1 && binding != 2))
+        return guest_posix_result(0, results, result_count);
+    if (!path_ptr && !path_len) {
+        int handle = native_store_open_main_library(store);
+        return guest_posix_result(handle > 0 ? handle : 0, results, result_count);
+    }
     if (path_len == 0 || path_len >= NATIVE_EXEC_PATH_MAX)
         return guest_posix_result(0, results, result_count);
     char path[NATIVE_EXEC_PATH_MAX];
@@ -3179,20 +4873,100 @@ static exec_status guest_posix_dlopen_v1(void *data, const wasm_value *args,
         if (status != 0) return guest_posix_result(0, results, result_count);
         load_path = resolved;
     }
-    /* Check if already loaded — return existing handle. */
-    for (uint32_t i = 0; i < capsule->loaded_library_count; i++) {
-        if (capsule->loaded_libraries[i].engine &&
-            strcmp(capsule->loaded_libraries[i].path, load_path) == 0) {
-            capsule->loaded_libraries[i].ref_count++;
-            return guest_posix_result((int32_t)(i + 1), results,
-                                       result_count);
+    native_thread_execution *thread = native_process_capsule_thread(capsule);
+    uint32_t depth = caller && caller->evaluator.active_call_depth ?
+        caller->evaluator.active_call_depth - 1 : UINT32_MAX;
+    uint64_t token = depth < EXEC_MAX_CALL_DEPTH ?
+        caller->evaluator.host_call_tokens[depth] : 0;
+    if (thread && thread->library_waiting) {
+        int same_wait = thread->library_wait_caller == caller &&
+            thread->library_wait_depth == depth &&
+            thread->library_wait_token == token &&
+            strcmp(thread->library_wait_path, load_path) == 0;
+        if (same_wait && thread->atomic_kind == NATIVE_WORD_WAIT_LOADER) {
+            if (thread->atomic_state == NATIVE_ATOMIC_WAITING) {
+                if (error) {
+                    error->status = EXEC_YIELD;
+                    error->yield_reason = EXEC_YIELD_ATOMIC_WAIT;
+                }
+                return EXEC_YIELD;
+            }
+            thread->library_waiting = 0;
+            thread->library_wait_caller = NULL;
+            thread->library_wait_path[0] = '\0';
+            thread->library_wait_dependency[0] = '\0';
+            thread->library_wait_token = 0;
+            thread->atomic_state = NATIVE_ATOMIC_IDLE;
+            thread->atomic_kind = NATIVE_WORD_WAIT_WASM;
+            thread->atomic_memory = NULL;
+        } else if (thread->atomic_kind == NATIVE_WORD_WAIT_LOADER &&
+                   thread->atomic_state == NATIVE_ATOMIC_WAITING) {
+            return guest_posix_result(0, results, result_count);
         }
     }
-    status = native_store_load_library(store, load_path, error);
+    char wait_dependency[NATIVE_EXEC_PATH_MAX];
+    uint64_t owner = thread ? native_store_library_wait_owner(store, thread->tid, load_path) : 0;
+    if (owner) {
+        snprintf(wait_dependency, sizeof(wait_dependency), "%s", load_path);
+        goto park_library;
+    }
+    native_library_load_activation previous_activation = store->library_load_activation;
+    store->library_load_activation = (native_library_load_activation){
+        .caller = (waste_exec_engine *)caller,
+        .depth = depth,
+        .dlopen_flags = (uint32_t)flags,
+        .tid = thread ? thread->tid : 0,
+        .token = token,
+        .active = 1
+    };
+    status = native_store_load_library_with_flags(store, load_path,
+                                                   (flags & 0x100) != 0,
+                                                   error);
+    if (status == -POSIX_EBUSY)
+        snprintf(wait_dependency, sizeof(wait_dependency), "%s", store->library_load_activation.blocked_path);
+    store->library_load_activation = previous_activation;
+    if (status == EXEC_YIELD) return EXEC_YIELD;
+    if (capsule->loader_error.status != EXEC_OK) {
+        *error = capsule->loader_error;
+        return error->status;
+    }
+    if (status == -POSIX_EBUSY && thread && wait_dependency[0]) {
+        owner = native_store_library_wait_owner(store, thread->tid, wait_dependency);
+        if (owner) goto park_library;
+    }
     if (status != 0) return guest_posix_result(0, results, result_count);
-    /* The library was appended at the end of the loaded list. */
-    return guest_posix_result((int32_t)capsule->loaded_library_count,
-                               results, result_count);
+    /* A constructor can append another library. Resolve the requested path,
+     * rather than returning the final slot of a reentrant load. */
+    for (uint32_t i = 0; i < capsule->loaded_library_count; i++)
+        if (capsule->loaded_libraries[i].engine && !capsule->loaded_libraries[i].failed &&
+            strcmp(capsule->loaded_libraries[i].path, load_path) == 0)
+            return guest_posix_result((int32_t)(i + 1), results, result_count);
+    return exec_fail(error, EXEC_ERROR_TRAP, "loaded library lost its published handle");
+
+park_library:
+    {
+        if (thread->atomic_state != NATIVE_ATOMIC_IDLE ||
+            guest_posix_loader_wait_cycle(store, capsule, thread->tid, owner))
+            return guest_posix_result(0, results, result_count);
+        thread->library_wait_caller = (waste_exec_engine *)caller;
+        thread->library_wait_depth = depth;
+        thread->library_wait_token = token;
+        snprintf(thread->library_wait_path, sizeof(thread->library_wait_path),
+                 "%s", load_path);
+        snprintf(thread->library_wait_dependency, sizeof(thread->library_wait_dependency),
+                 "%s", wait_dependency);
+        thread->library_waiting = 1;
+        thread->atomic_memory = NULL;
+        thread->atomic_width = 0;
+        thread->atomic_has_deadline = 0;
+        thread->atomic_kind = NATIVE_WORD_WAIT_LOADER;
+        thread->atomic_state = NATIVE_ATOMIC_WAITING;
+        if (error) {
+            error->status = EXEC_YIELD;
+            error->yield_reason = EXEC_YIELD_ATOMIC_WAIT;
+        }
+        return EXEC_YIELD;
+    }
 }
 
 /* dlsym_v1(handle, name_ptr, name_len) -> address
@@ -3201,76 +4975,43 @@ static exec_status guest_posix_dlopen_v1(void *data, const wasm_value *args,
  * For global exports: returns the global's i32 value (typically a
  * relocated memory address).  Returns 0 on failure. */
 static exec_status guest_posix_dlsym_v1(void *data, const wasm_value *args,
-                                          int arg_count, wasm_value *results,
-                                          int *result_count,
-                                          exec_error *error,
-                                          const waste_exec_engine *caller) {
-    native_store *store = (native_store *)data;
-    exec_memory *memory = (void *)0;
-    native_process_capsule *capsule;
-    if (!store || arg_count < 3)
-        return guest_posix_result(0, results, result_count);
-    if (guest_posix_memory(caller, &memory, error) != EXEC_OK)
-        return error->status;
-    capsule = native_store_active_capsule(store);
-    if (!capsule) return guest_posix_result(0, results, result_count);
-    uint32_t handle = (uint32_t)args[0].i32;
-    uint32_t name_ptr = (uint32_t)args[1].i32;
-    uint32_t name_len = (uint32_t)args[2].i32;
-    if (handle == 0 || handle > capsule->loaded_library_count ||
-        name_len == 0 || name_len >= WAST_MAX_EXPORT_NAME)
-        return guest_posix_result(0, results, result_count);
-    native_loaded_library *lib = &capsule->loaded_libraries[handle - 1];
-    if (!lib->engine) return guest_posix_result(0, results, result_count);
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    native_store *store = data;
+    (void)error;
+    if (argc != 3 || !caller || !caller->memory || !args[0].i32 ||
+        args[2].i32 <= 0 || (uint32_t)args[2].i32 >= WAST_MAX_EXPORT_NAME)
+        return guest_posix_result(0, results, count);
     char name[WAST_MAX_EXPORT_NAME];
-    if (!guest_posix_read_guest(memory, name_ptr, name, name_len))
-        return guest_posix_result(0, results, result_count);
-    name[name_len] = '\0';
-    /* Try function export first. */
-    uint32_t func_idx = 0;
-    exec_error lookup_err = {0};
-    if (exec_find_export(lib->engine, name, &func_idx, &lookup_err) ==
-        EXEC_OK) {
-        /* Search the shared table for an existing entry matching this
-         * engine + function index. */
-        exec_table *shared_table = capsule->engine &&
-            capsule->engine->table_count > 0 ?
-            capsule->engine->tables[0] : NULL;
-        if (shared_table) {
-            for (uint64_t i = 0; i < shared_table->size; i++) {
-                if (shared_table->elements[i].owner == lib->engine &&
-                    shared_table->elements[i].func_idx == func_idx)
-                    return guest_posix_result((int32_t)i, results,
-                                               result_count);
-            }
-            /* Not found in table — grow the table and install it. */
-            uint64_t slot = shared_table->size;
-            exec_table_element *grown = realloc(
-                shared_table->elements,
-                (size_t)(slot + 1) * sizeof(*grown));
-            if (!grown)
-                return guest_posix_result(0, results, result_count);
-            shared_table->elements = grown;
-            shared_table->elements[slot].owner = lib->engine;
-            shared_table->elements[slot].func_idx = func_idx;
-            shared_table->elements[slot].type = WASM_VALTYPE_FUNCREF;
-            shared_table->elements[slot].dynamic_type = WASM_VALTYPE_FUNCREF;
-            shared_table->size = slot + 1;
-            if (!shared_table->has_max ||
-                shared_table->max_size < slot + 1)
-                shared_table->max_size = slot + 1;
-            return guest_posix_result((int32_t)slot, results, result_count);
-        }
-        return guest_posix_result(0, results, result_count);
-    }
-    /* Try global export (data symbol). */
-    exec_global *global = NULL;
-    memset(&lookup_err, 0, sizeof(lookup_err));
-    if (exec_find_export_global(lib->engine, name, &global, &lookup_err) ==
-        EXEC_OK && global) {
-        return guest_posix_result(global->value.i32, results, result_count);
-    }
-    return guest_posix_result(0, results, result_count);
+    uint32_t address = 0;
+    if (!guest_posix_read_guest(caller->memory, (uint32_t)args[1].i32, name, (uint32_t)args[2].i32) ||
+        native_store_lookup_symbol(store, (uint32_t)args[0].i32, name, (uint32_t)args[2].i32, &address))
+        return guest_posix_result(0, results, count);
+    return guest_posix_result((int32_t)address, results, count);
+}
+
+static exec_status guest_posix_dlsym_v2(void *data, const wasm_value *args,
+        int argc, wasm_value *results, int *count, exec_error *error,
+        const waste_exec_engine *caller) {
+    (void)error;
+    if (argc != 4 || !caller || !caller->memory || args[2].i32 <= 0 ||
+        (uint32_t)args[2].i32 >= WAST_MAX_EXPORT_NAME)
+        return guest_posix_result(-POSIX_EINVAL, results, count);
+    char name[WAST_MAX_EXPORT_NAME];
+    uint32_t length = (uint32_t)args[2].i32, output = (uint32_t)args[3].i32;
+    if (!args[1].i32 || !guest_posix_read_guest(caller->memory, (uint32_t)args[1].i32, name, length))
+        return guest_posix_result(-POSIX_EFAULT, results, count);
+    exec_error access = {0};
+    if (!output || exec_memory_prepare_write(caller->memory, output, 4, &access) != EXEC_OK)
+        return guest_posix_result(access.status == EXEC_ERROR_RESOURCE ? -POSIX_ENOMEM : -POSIX_EFAULT,
+                                   results, count);
+    uint32_t address = 0;
+    int status = native_store_lookup_symbol(data, (uint32_t)args[0].i32, name, length, &address);
+    if (status) return guest_posix_result(status, results, count);
+    uint8_t bytes[4]; guest_posix_le32(bytes, address);
+    if (!guest_posix_write_guest(caller->memory, output, bytes, sizeof(bytes)))
+        return guest_posix_result(-POSIX_EFAULT, results, count);
+    return guest_posix_result(0, results, count);
 }
 
 /* dlclose_v1(handle) -> status (0 success, negative errno on failure) */
@@ -3281,18 +5022,38 @@ static exec_status guest_posix_dlclose_v1(void *data, const wasm_value *args,
                                             const waste_exec_engine *caller) {
     native_store *store = (native_store *)data;
     native_process_capsule *capsule;
-    (void)error; (void)caller;
     if (!store || arg_count < 1)
         return guest_posix_result(-POSIX_EINVAL, results, result_count);
     capsule = native_store_active_capsule(store);
     if (!capsule) return guest_posix_result(-POSIX_EINVAL, results,
                                               result_count);
     uint32_t handle = (uint32_t)args[0].i32;
+    if (handle == NATIVE_DL_MAIN_HANDLE)
+        return guest_posix_result(native_store_close_main_library(store), results, result_count);
     if (handle == 0 || handle > capsule->loaded_library_count)
         return guest_posix_result(-POSIX_EINVAL, results, result_count);
-    return guest_posix_result(
-        native_store_unload_library(store, handle - 1), results,
-        result_count);
+    native_thread_execution *thread = native_process_capsule_thread(capsule);
+    uint32_t depth = caller && caller->evaluator.active_call_depth ?
+        caller->evaluator.active_call_depth - 1 : UINT32_MAX;
+    uint64_t token = depth < EXEC_MAX_CALL_DEPTH ?
+        caller->evaluator.host_call_tokens[depth] : 0;
+    native_library_load_activation previous_activation = store->library_load_activation;
+    store->library_load_activation = (native_library_load_activation){
+        .caller = (waste_exec_engine *)caller,
+        .depth = depth,
+        .tid = thread ? thread->tid : 0,
+        .token = token,
+        .active = token != 0
+    };
+    int status = native_store_unload_library_with_error(store, handle - 1,
+                                                         error);
+    store->library_load_activation = previous_activation;
+    if (status == EXEC_YIELD) return EXEC_YIELD;
+    if (capsule->loader_error.status != EXEC_OK) {
+        *error = capsule->loader_error;
+        return error->status;
+    }
+    return guest_posix_result(status, results, result_count);
 }
 
 /* ---- Host upload/download yields ---- */
@@ -3587,10 +5348,53 @@ static exec_status guest_posix_host_clipboard_copy_v1(
 static exec_host_func guest_posix_function(const char *module,
                                              const char *name) {
     if (strcmp(module, "waste_kernel") == 0) {
+        if (strcmp(name, "call_depth_remaining_v1") == 0) return guest_posix_call_depth_remaining_v1;
+        if (strcmp(name, "thread_info_v1") == 0) return guest_posix_thread_info_v1;
+        if (strcmp(name, "probe_read32_v1") == 0) return guest_posix_probe_read32_v1;
+        if (strcmp(name, "memory_budget_v1") == 0) return guest_posix_memory_budget_v1;
+        if (strcmp(name, "spawn_v1") == 0) return guest_posix_spawn_v1;
+        if (strcmp(name, "callback_retain_v1") == 0) return guest_posix_callback_retain_v1;
+        if (strcmp(name, "callback_retain_exit_v1") == 0) return guest_posix_callback_retain_exit_v1;
+        if (strcmp(name, "callback_publish_exit_v1") == 0) return guest_posix_callback_publish_exit_v1;
+        if (strcmp(name, "callback_claim_exit_v1") == 0) return guest_posix_callback_claim_exit_v1;
+        if (strcmp(name, "call_scalar_v1") == 0) return guest_posix_call_scalar_v1;
+        if (strcmp(name, "callback_retain_dso_v1") == 0) return guest_posix_callback_retain_dso_v1;
+        if (strcmp(name, "callback_release_v1") == 0) return guest_posix_callback_release_v1;
+        if (strcmp(name, "thread_set_finalizer_v1") == 0) return guest_posix_thread_set_finalizer_v1;
+        if (strcmp(name, "thread_set_finalizer_v2") == 0) return guest_posix_thread_set_finalizer_v2;
+        if (strcmp(name, "thread_create_v1") == 0) return guest_posix_thread_create_v1;
+        if (strcmp(name, "thread_sigmask_v1") == 0) return guest_posix_thread_sigmask_v1;
+        if (strcmp(name, "thread_kill_v1") == 0) return guest_posix_thread_kill_v1;
+        if (strcmp(name, "thread_cancel_v1") == 0) return guest_posix_thread_cancel_v1;
+        if (strcmp(name, "thread_cancel_state_v1") == 0) return guest_posix_thread_cancel_state_v1;
+        if (strcmp(name, "thread_cancel_wait_v1") == 0) return guest_posix_thread_cancel_wait_v1;
+        if (strcmp(name, "thread_testcancel_v1") == 0) return guest_posix_thread_testcancel_v1;
+        if (strcmp(name, "thread_sigwait_v1") == 0) return guest_posix_thread_sigwait_v1;
+        if (strcmp(name, "thread_sigwaitinfo_v1") == 0) return guest_posix_thread_sigwaitinfo_v1;
+        if (strcmp(name, "thread_join_v1") == 0) return guest_posix_thread_join_v1;
+        if (strcmp(name, "sched_yield_v1") == 0) return guest_posix_sched_yield_v1;
+        if (strcmp(name, "pread_v1") == 0) return guest_posix_pread_v1;
+        if (strcmp(name, "pwrite_v1") == 0) return guest_posix_pwrite_v1;
+        if (strcmp(name, "seek_v1") == 0) return guest_posix_seek_v1;
+        if (strcmp(name, "fcntl64_v1") == 0) return guest_posix_fcntl64_v1;
+        if (strcmp(name, "fallocate_v1") == 0) return guest_posix_fallocate_v1;
+        if (strcmp(name, "fadvise_v1") == 0) return guest_posix_fadvise_v1;
+        if (strcmp(name, "thread_detach_v1") == 0) return guest_posix_thread_detach_v1;
+        if (strcmp(name, "thread_self_v1") == 0) return guest_posix_thread_self_v1;
+        if (strcmp(name, "mutation_enter_v1") == 0) return guest_posix_mutation_enter_v1;
+        if (strcmp(name, "once_begin_v1") == 0) return guest_posix_once_begin_v1;
+        if (strcmp(name, "once_owned_v1") == 0) return guest_posix_once_owned_v1;
+        if (strcmp(name, "once_end_v1") == 0) return guest_posix_once_end_v1;
+        if (strcmp(name, "once_wait_v1") == 0) return guest_posix_once_wait_v1;
+        if (strcmp(name, "mutation_leave_v1") == 0) return guest_posix_mutation_leave_v1;
+        if (strcmp(name, "thread_exit_v1") == 0) return guest_posix_thread_exit_v1;
+        if (strcmp(name, "wait_word_v1") == 0) return guest_posix_wait_word_v1;
+        if (strcmp(name, "wake_word_v1") == 0) return guest_posix_wake_word_v1;
         if (strcmp(name, "abort_v1") == 0) return guest_posix_abort;
         if (strcmp(name, "sigaction_v1") == 0) return guest_posix_sigaction_v1;
         if (strcmp(name, "alarm_v1") == 0) return guest_posix_alarm_v1;
         if (strcmp(name, "waitpid_until_v1") == 0) return guest_posix_waitpid_until_v1;
+        if (strcmp(name, "waitid_v1") == 0) return guest_posix_waitid_v1;
         if (strcmp(name, "posix_madvise_v1") == 0) return guest_posix_posix_madvise;
         if (strcmp(name, "startup_v1") == 0) return guest_posix_startup_v1;
         if (strcmp(name, "executable_path_v1") == 0) return guest_posix_executable_path_v1;
@@ -3600,12 +5404,23 @@ static exec_host_func guest_posix_function(const char *module,
         if (strcmp(name, "setsid_v1") == 0) return guest_posix_setsid_v1;
         if (strcmp(name, "tcgetpgrp_v1") == 0) return guest_posix_tcgetpgrp_v1;
         if (strcmp(name, "open_v1") == 0) return guest_posix_open;
+        if (strcmp(name, "io_result_v1") == 0) return guest_posix_io_result_v1;
+        if (strcmp(name, "message_v1") == 0) return guest_posix_message_v1;
+        if (strcmp(name, "mqueue_v1") == 0) return guest_posix_mqueue_v1;
+        if (strcmp(name, "aio_v1") == 0) return guest_posix_aio_v1;
         if (strcmp(name, "fsync_v1") == 0) return guest_posix_fsync;
         if (strcmp(name, "ftruncate_v1") == 0) return guest_posix_ftruncate;
         if (strcmp(name, "openat_v1") == 0) return guest_posix_openat_v1;
         if (strcmp(name, "fstatat_v1") == 0) return guest_posix_fstatat_v1;
         if (strcmp(name, "fstatat_v2") == 0) return guest_posix_fstatat_v2;
         if (strcmp(name, "getrandom_v1") == 0) return guest_posix_getrandom_v1;
+        if (strcmp(name, "credentials_v1") == 0) return guest_posix_credentials_v1;
+        if (strcmp(name, "getrlimit_v1") == 0) return guest_posix_getrlimit_v1;
+        if (strcmp(name, "setrlimit_v1") == 0) return guest_posix_setrlimit_v1;
+        if (strcmp(name, "setdtablesize_v1") == 0) return guest_posix_setdtablesize_v1;
+        if (strcmp(name, "groups_get_v1") == 0) return guest_posix_groups_get_v1;
+        if (strcmp(name, "groups_set_v1") == 0) return guest_posix_groups_set_v1;
+        if (strcmp(name, "shm_open_v1") == 0) return guest_posix_shm_open_v1;
         if (strcmp(name, "realtime_v1") == 0) return guest_posix_realtime_v1;
         if (strcmp(name, "clock_gettime_v1") == 0) return guest_posix_clock_gettime_v1;
         if (strcmp(name, "select_v1") == 0) return guest_posix_select;
@@ -3619,7 +5434,7 @@ static exec_host_func guest_posix_function(const char *module,
         if (strcmp(name, "tcsetattr_v1") == 0) return guest_posix_tcsetattr;
         if (strcmp(name, "tcflow_v1") == 0) return guest_posix_tcflow;
         if (strcmp(name, "ioctl_v1") == 0) return guest_posix_ioctl;
-        if (strcmp(name, "getcwd") == 0) return guest_posix_getcwd;
+        if (strcmp(name, "getcwd") == 0) return guest_posix_kernel_getcwd;
         if (strcmp(name, "chdir") == 0) return guest_posix_chdir;
         if (strcmp(name, "lseek") == 0) return guest_posix_lseek;
         if (strcmp(name, "readlink_v1") == 0) return guest_posix_readlink;
@@ -3634,6 +5449,7 @@ static exec_host_func guest_posix_function(const char *module,
         if (strcmp(name, "pipe_v1") == 0) return guest_posix_pipe_v1;
         if (strcmp(name, "dlopen_v1") == 0) return guest_posix_dlopen_v1;
         if (strcmp(name, "dlsym_v1") == 0) return guest_posix_dlsym_v1;
+        if (strcmp(name, "dlsym_v2") == 0) return guest_posix_dlsym_v2;
         if (strcmp(name, "dlclose_v1") == 0) return guest_posix_dlclose_v1;
         if (strcmp(name, "test_suite_v1") == 0) return guest_posix_test_suite_v1;
         if (strcmp(name, "render_test_v1") == 0) return guest_posix_render_test_v1;
@@ -3726,13 +5542,32 @@ static exec_host_func guest_posix_function(const char *module,
     if (strcmp(name, "waitpid") == 0) return guest_posix_waitpid;
     if (strcmp(name, "execve") == 0) return guest_posix_execve;
     if (strcmp(name, "getdtablesize") == 0)
-        return guest_posix_i32_sixty_four;
+        return guest_posix_getdtablesize;
     return (void *)0;
 }
 
 static exec_host_control guest_posix_control(const char *module,
                                               const char *name) {
+    if (!strcmp(module, "waste_kernel") && !strcmp(name, "sched_yield_v1"))
+        return EXEC_HOST_CONTROL_YIELD;
+    /* Loader calls can outlive one host callback invocation when a guest
+     * constructor or destructor reaches a wait. Keep activation tokens so
+     * dlopen/dlclose can resume their engine-owned transactions on reentry. */
+    if (!strcmp(module, "waste_kernel") && !strcmp(name, "dlopen_v1"))
+        return EXEC_HOST_CONTROL_STATEFUL_CALL;
+    if (!strcmp(module, "waste_kernel") && !strcmp(name, "dlclose_v1"))
+        return EXEC_HOST_CONTROL_STATEFUL_CALL;
+    if (!strcmp(module, "waste_kernel") && !strcmp(name, "call_scalar_v1"))
+        return EXEC_HOST_CONTROL_STATEFUL_CALL;
+    if (strcmp(module, "waste_kernel") == 0 &&
+        (!strcmp(name, "call_depth_remaining_v1") || !strcmp(name, "probe_read32_v1") || !strcmp(name, "memory_budget_v1") || !strcmp(name, "mutation_enter_v1") || !strcmp(name, "mutation_leave_v1") ||
+         !strcmp(name, "thread_self_v1") || !strcmp(name, "thread_info_v1") || !strcmp(name, "wake_word_v1") ||
+         !strcmp(name, "callback_release_v1") || !strcmp(name, "callback_publish_exit_v1") || !strcmp(name, "callback_claim_exit_v1") || !strcmp(name, "thread_set_finalizer_v1") ||
+         !strcmp(name, "thread_set_finalizer_v2") ||
+         !strcmp(name, "once_begin_v1") || !strcmp(name, "once_end_v1") || !strcmp(name, "once_owned_v1")))
+        return EXEC_HOST_CONTROL_MUTATION_SAFE;
     if (strcmp(module, "env") != 0) return EXEC_HOST_CONTROL_NONE;
+    if (strcmp(name, "getpid") == 0) return EXEC_HOST_CONTROL_MUTATION_SAFE;
     if (strcmp(name, "sigsetjmp") == 0)
         return EXEC_HOST_CONTROL_SIGSETJMP;
     if (strcmp(name, "siglongjmp") == 0 || strcmp(name, "longjmp") == 0)
@@ -3746,11 +5581,103 @@ static exec_host_control guest_posix_control(const char *module,
 
 int guest_posix_host_resolver(const char *module, const char *name,
                            void *context, native_host_binding *out) {
+    static const wasm_valtype wait_params[] = {
+        WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I64};
+    static const wasm_valtype wake_params[] = {WASM_VALTYPE_I32, WASM_VALTYPE_I32};
+    static const wasm_valtype word_result[] = {WASM_VALTYPE_I32};
+    static const exec_scalar_signature wait_signature = {wait_params, word_result, 4, 1};
+    static const exec_scalar_signature wake_signature = {wake_params, word_result, 2, 1};
+    static const wasm_valtype credential_result[] = {WASM_VALTYPE_I64};
+    static const exec_scalar_signature credential_signature = {wake_params, credential_result, 2, 1};
+    static const wasm_valtype seek_params[] = {WASM_VALTYPE_I32, WASM_VALTYPE_I64,
+                                               WASM_VALTYPE_I32, WASM_VALTYPE_I64};
+    static const wasm_valtype io_params[] = {WASM_VALTYPE_I32, WASM_VALTYPE_I32,
+        WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I64, WASM_VALTYPE_I32, WASM_VALTYPE_I32};
+    static const exec_scalar_signature io_signature = {io_params, word_result, 7, 1};
+    static const wasm_valtype message_params[] = {WASM_VALTYPE_I32, WASM_VALTYPE_I32,
+        WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I64, WASM_VALTYPE_I32};
+    static const exec_scalar_signature message_signature = {message_params, word_result, 6, 1};
+    static const wasm_valtype mqueue_params[] = {WASM_VALTYPE_I32, WASM_VALTYPE_I32,
+        WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32};
+    static const exec_scalar_signature mqueue_signature = {mqueue_params, word_result, 7, 1};
+    static const wasm_valtype aio_params[] = {WASM_VALTYPE_I32, WASM_VALTYPE_I32,
+        WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32};
+    static const exec_scalar_signature aio_signature = {aio_params, word_result, 5, 1};
+    static const wasm_valtype lookup_params[] = {WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32};
+    static const exec_scalar_signature lookup_signature = {lookup_params, word_result, 4, 1};
+    static const exec_scalar_signature seek_signature = {seek_params, credential_result, 4, 1};
+    static const wasm_valtype allocate_params[] = {WASM_VALTYPE_I32, WASM_VALTYPE_I64, WASM_VALTYPE_I64};
+    static const wasm_valtype advise_params[] = {WASM_VALTYPE_I32, WASM_VALTYPE_I64, WASM_VALTYPE_I64, WASM_VALTYPE_I32};
+    static const exec_scalar_signature allocate_signature = {allocate_params, word_result, 3, 1};
+    static const exec_scalar_signature advise_signature = {advise_params, word_result, 4, 1};
+    static const wasm_valtype create_params[] = {WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32};
+    static const wasm_valtype state_param[] = {WASM_VALTYPE_I32};
+    static const wasm_valtype join_params[] = {WASM_VALTYPE_I64, WASM_VALTYPE_I32};
+    static const wasm_valtype info_params[] = {WASM_VALTYPE_I64, WASM_VALTYPE_I32, WASM_VALTYPE_I32};
+    static const wasm_valtype tid_param[] = {WASM_VALTYPE_I64}, pointer_param[] = {WASM_VALTYPE_I32};
+    static const exec_scalar_signature create_signature = {create_params, word_result, 3, 1};
+    static const exec_scalar_signature join_signature = {join_params, word_result, 2, 1};
+    static const exec_scalar_signature info_signature = {info_params, word_result, 3, 1};
+    static const exec_scalar_signature detach_signature = {tid_param, word_result, 1, 1};
+    static const exec_scalar_signature self_signature = {NULL, tid_param, 0, 1};
+    static const exec_scalar_signature mutation_signature = {NULL, word_result, 0, 1};
+    static const exec_scalar_signature state_signature = {state_param, word_result, 1, 1};
+    static const exec_scalar_signature testcancel_signature = {NULL, word_result, 0, 1};
+    static const exec_scalar_signature exit_signature = {pointer_param, NULL, 1, 0};
+    static const exec_scalar_signature callback_dso_signature = {create_params, word_result, 2, 1};
+    static const exec_scalar_signature callback_signature = {pointer_param, word_result, 1, 1};
     exec_host_func func = guest_posix_function(module, name);
     if (!func) return 0;
     out->function = func;
     out->host_data = context;
     out->control = guest_posix_control(module, name);
+    if (strcmp(module, "waste_kernel") == 0) {
+        if (strcmp(name, "io_result_v1") == 0) out->scalar_signature = &io_signature;
+        if (strcmp(name, "message_v1") == 0) out->scalar_signature = &message_signature;
+        if (strcmp(name, "mqueue_v1") == 0) out->scalar_signature = &mqueue_signature;
+        if (strcmp(name, "aio_v1") == 0) out->scalar_signature = &aio_signature;
+        if (strcmp(name, "call_depth_remaining_v1") == 0) out->scalar_signature = &mutation_signature;
+        if (strcmp(name, "thread_info_v1") == 0) out->scalar_signature = &info_signature;
+        if (strcmp(name, "probe_read32_v1") == 0) out->scalar_signature = &wake_signature;
+        if (strcmp(name, "memory_budget_v1") == 0) out->scalar_signature = &wake_signature;
+        if (!strcmp(name, "callback_retain_v1") || !strcmp(name, "callback_release_v1") || !strcmp(name, "callback_publish_exit_v1") || !strcmp(name, "callback_claim_exit_v1") ||
+            !strcmp(name, "thread_set_finalizer_v1") || !strcmp(name, "thread_set_finalizer_v2"))
+            out->scalar_signature = &callback_signature;
+        if (strcmp(name, "callback_retain_dso_v1") == 0) out->scalar_signature = &callback_dso_signature;
+        if (strcmp(name, "callback_retain_exit_v1") == 0) out->scalar_signature = &create_signature;
+        if (strcmp(name, "call_scalar_v1") == 0) out->scalar_signature = &wake_signature;
+        if (strcmp(name, "thread_create_v1") == 0) out->scalar_signature = &create_signature;
+        if (strcmp(name, "spawn_v1") == 0) out->scalar_signature = &create_signature;
+        if (strcmp(name, "thread_sigmask_v1") == 0) out->scalar_signature = &create_signature;
+        if (strcmp(name, "thread_kill_v1") == 0) out->scalar_signature = &join_signature;
+        if (strcmp(name, "thread_cancel_v1") == 0) out->scalar_signature = &detach_signature;
+        if (strcmp(name, "thread_cancel_state_v1") == 0) out->scalar_signature = &state_signature;
+        if (strcmp(name, "thread_cancel_wait_v1") == 0) out->scalar_signature = &state_signature;
+        if (strcmp(name, "thread_testcancel_v1") == 0) out->scalar_signature = &testcancel_signature;
+        if (strcmp(name, "thread_sigwait_v1") == 0) out->scalar_signature = &wake_signature;
+        if (strcmp(name, "thread_sigwaitinfo_v1") == 0) out->scalar_signature = &create_signature;
+        if (strcmp(name, "shm_open_v1") == 0) out->scalar_signature = &create_signature;
+        if (strcmp(name, "thread_join_v1") == 0) out->scalar_signature = &join_signature;
+        if (strcmp(name, "thread_detach_v1") == 0) out->scalar_signature = &detach_signature;
+        if (strcmp(name, "thread_self_v1") == 0) out->scalar_signature = &self_signature;
+        if (strcmp(name, "sched_yield_v1") == 0) out->scalar_signature = &mutation_signature;
+        if (!strcmp(name, "pread_v1") || !strcmp(name, "pwrite_v1")) out->scalar_signature = &wait_signature;
+        if (!strcmp(name, "seek_v1")) out->scalar_signature = &seek_signature;
+        if (!strcmp(name, "dlsym_v2")) out->scalar_signature = &lookup_signature;
+        if (!strcmp(name, "fcntl64_v1")) out->scalar_signature = &create_signature;
+        if (!strcmp(name, "fallocate_v1")) out->scalar_signature = &allocate_signature;
+        if (!strcmp(name, "fadvise_v1")) out->scalar_signature = &advise_signature;
+        if (!strcmp(name, "mutation_enter_v1") || !strcmp(name, "mutation_leave_v1") ||
+            !strcmp(name, "once_begin_v1") || !strcmp(name, "once_end_v1") || !strcmp(name, "once_wait_v1") || !strcmp(name, "once_owned_v1"))
+            out->scalar_signature = &mutation_signature;
+        if (strcmp(name, "thread_exit_v1") == 0) out->scalar_signature = &exit_signature;
+        if (strcmp(name, "wait_word_v1") == 0) out->scalar_signature = &wait_signature;
+        if (strcmp(name, "wake_word_v1") == 0) out->scalar_signature = &wake_signature;
+        if (strcmp(name, "credentials_v1") == 0) out->scalar_signature = &credential_signature;
+        if (!strcmp(name, "getrlimit_v1") || !strcmp(name, "setrlimit_v1")) out->scalar_signature = &wake_signature;
+        if (!strcmp(name, "setdtablesize_v1")) out->scalar_signature = &detach_signature;
+        if (!strcmp(name, "groups_get_v1") || !strcmp(name, "groups_set_v1")) out->scalar_signature = &wake_signature;
+    }
     /* Legacy fixed-width env.fcntl probes use the kernel ABI rather than
      * libc's C varargs entrypoint. */
     out->prefer_over_module = strcmp(module, "env") == 0 &&

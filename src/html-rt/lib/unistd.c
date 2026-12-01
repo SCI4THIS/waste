@@ -42,8 +42,8 @@ char *getcwd(char *buffer, u32 capacity) {
     if (!buffer) { *__errno_location() = 12; return 0; }
   }
   i32 result = waste_kernel_getcwd(buffer, (i32)capacity);
-  if (result < -1) { *__errno_location() = -result; return 0; }
-  return result ? buffer : 0;
+  if (result < 0) { *__errno_location() = -result; return 0; }
+  return buffer;
 }
 i32 fcntl(i32 fd, i32 cmd, ...) {
   /* Keep record pointers distinct from integer flags and argument-free calls. */

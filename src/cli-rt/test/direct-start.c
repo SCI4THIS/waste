@@ -95,7 +95,7 @@ static void failures(void) {
         check(error.message[0] != 0, "startup failure has a diagnostic");
         native_process_capsule *capsule = native_store_active_capsule(store);
         check(store->kernel == original && !capsule->engine && !capsule->image &&
-            !store->module_count && !store->orphan_count && !store->call_blocks &&
+            !native_store_registry(store)->module_count && !native_store_registry(store)->orphan_count && !native_store_registry(store)->call_blocks &&
             !driver->active_engine && !driver->image_active &&
             capsule->pending_transition == NATIVE_PROCESS_TRANSITION_NONE,
             "failed startup restores the empty store");
@@ -196,7 +196,7 @@ static void standalone_context(void) {
           "missing context library fails");
     native_process_capsule *capsule = native_store_active_capsule(store);
     check(store->kernel == original && !capsule->engine && !capsule->image &&
-          !capsule->loaded_library_count && !store->module_count &&
+          !capsule->loaded_library_count && !native_store_registry(store)->module_count &&
           !store->kernel_terminal && !store->kernel->fds[0].ofd &&
           !store->kernel->fds[1].ofd && !store->kernel->fds[2].ofd,
           "failed context restores empty store and descriptors");
@@ -214,6 +214,9 @@ static void standalone_context(void) {
         native_loaded_library *libc = native_store_find_library(store, "libc");
         check(runtime && libc && runtime->engine->memory == libc->engine->memory &&
               runtime->engine->tables[0] == libc->engine->tables[0], "context DSO shares C-owned resources");
+        check(libc && libc->executable_owner && libc->ref_count == 1 &&
+              native_store_unload_library(store, (uint32_t)(libc - capsule->loaded_libraries)) == -POSIX_EBUSY,
+              "standalone context keeps its libc until process teardown");
         posix_ofd *terminal = store->kernel->fds[0].ofd;
         check(store->kernel_terminal && terminal && terminal == store->kernel->fds[1].ofd &&
               terminal == store->kernel->fds[2].ofd &&
@@ -377,7 +380,7 @@ static void stream_descriptors(void) {
     check(posix_kernel_attach_stream(kernel, 5, 0, 0, -1, 0010600) == -POSIX_EBUSY,
           "stream attachment rejects occupied descriptor");
     char bytes[4] = {0};
-    check(posix_kernel_read(kernel, 5, bytes, 3) == -POSIX_EAGAIN && kernel->wait.active,
+    check(posix_kernel_read(kernel, 5, bytes, 3) == -POSIX_EAGAIN && posix_kernel_thread(kernel)->wait.active,
           "empty inherited input registers a wait");
     check(!posix_kernel_terminal_enqueue(kernel, 5, (const uint8_t *)"abc", 3), "enqueue inherited input");
     check(posix_kernel_query_readiness(kernel, 5) & POSIX_POLL_IN, "inherited input readiness");

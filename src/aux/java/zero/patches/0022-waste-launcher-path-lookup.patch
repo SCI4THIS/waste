@@ -1,0 +1,12 @@
+--- a/src/java.base/unix/native/libjli/java_md_common.c
++++ b/src/java.base/unix/native/libjli/java_md_common.c
+@@ -100,1 +100,5 @@
++#ifdef WASTE
++    (void) buf; (void) bufsize;
++    return JNI_FALSE;
++#else
+     /* try to find ourselves instead */
+@@ -108,2 +112,3 @@
+     return JNI_FALSE;
++#endif
+ }

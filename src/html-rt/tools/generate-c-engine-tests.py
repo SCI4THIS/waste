@@ -113,7 +113,7 @@ def run_wasm_as(module, wasm_as: str) -> str:
 def build_diy_spec(wast_file: Path, wasm_as: str) -> dict:
     """Use shared WAST execution for audited DIY fixtures; retain compatibility."""
     if wast_file.name in {"bulk-operations.wast", "spectest-isolation-a.wast",
-                          "spectest-isolation-b.wast"}:
+                          "spectest-isolation-b.wast", "vfs-mounted-paths.wast"}:
         wast_text = wast_file.read_text(encoding="utf-8")
         return {
             "file": wast_file.name,

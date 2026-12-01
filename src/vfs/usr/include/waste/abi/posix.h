@@ -18,6 +18,8 @@ typedef struct { uint32_t sig[4]; } waste_sigset_t;
 #define WASTE_NODE_SYMLINK 3
 /* Kernel-owned null character device; never an archive payload. */
 #define WASTE_NODE_NULL 4
+/* Current materialized file storage is bounded independently of wide cursors. */
+#define WASTE_FILE_MAX_BYTES UINT32_MAX
 
 typedef struct {
   uint64_t st_dev; uint64_t st_ino;

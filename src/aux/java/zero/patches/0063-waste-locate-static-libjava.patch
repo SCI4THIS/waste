@@ -1,0 +1,16 @@
+--- a/src/hotspot/share/runtime/os.cpp
++++ b/src/hotspot/share/runtime/os.cpp
+@@ -307,4 +307,13 @@ bool os::dll_locate_lib(char *buffer, size_t buflen,
+                         const char* pname, const char* fname) {
+   bool retval = false;
++#ifdef WASTE
++  // The launcher statically embeds these JDK native libraries.
++  if (fname != nullptr && (strcmp(fname, "java") == 0 ||
++      strcmp(fname, "zip") == 0 || strcmp(fname, "verify") == 0 ||
++      strcmp(fname, "net") == 0 || strcmp(fname, "nio") == 0 ||
++      strcmp(fname, "jimage") == 0 || strcmp(fname, "syslookup") == 0)) {
++    return jio_snprintf(buffer, buflen, "/lib/lib%s.so.wasm", fname) > 0;
++  }
++#endif
+ 
+   size_t fullfnamelen = strlen(JNI_LIB_PREFIX) + strlen(fname) + strlen(JNI_LIB_SUFFIX);

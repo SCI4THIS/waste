@@ -417,6 +417,8 @@ MEMOP       (i32\.load|i64\.load|f32\.load|f64\.load|i32\.load8_s|i32\.load8_u|i
         expect_numeric(context, 2, 64, 1);
     else if (strcmp(yylval->str_val, "v128.const") == 0)
         context->v128_const_pending = 1;
+    if (wast_atomic_lookup(yylval->str_val, NULL))
+        RETURN_PAREN_TOKEN(FOLD_ATOMIC_START);
     wast_simd_info simd;
     if (wast_simd_lookup(yylval->str_val, &simd)) {
         if (simd.immediate == WAST_SIMD_IMM_MEMARG)
@@ -522,6 +524,7 @@ MEMOP       (i32\.load|i64\.load|f32\.load|f64\.load|i32\.load8_s|i32\.load8_u|i
         expect_numeric(context, 2, 64, 1);
     else if (strcmp(yylval->str_val, "v128.const") == 0)
         context->v128_const_pending = 1;
+    if (wast_atomic_lookup(yylval->str_val, NULL)) return FOLD_ATOMIC_START;
     wast_simd_info simd;
     if (wast_simd_lookup(yylval->str_val, &simd)) {
         if (simd.immediate == WAST_SIMD_IMM_MEMARG)
@@ -707,6 +710,7 @@ import       { return KW_IMPORT; }
 export       { return KW_EXPORT; }
 table        { return KW_TABLE; }
 memory       { return KW_MEMORY; }
+shared       { return KW_SHARED; }
 global       { return KW_GLOBAL; }
 data         { return KW_DATA; }
 elem         { return KW_ELEM; }
@@ -827,6 +831,7 @@ inf             { if (context->numeric_kind == 2) consume_numeric(context); retu
     if (n >= sizeof(yylval->str_val)) n = sizeof(yylval->str_val) - 1;
     memcpy(yylval->str_val, yytext, n);
     yylval->str_val[n] = '\0';
+    if (wast_atomic_lookup(yylval->str_val, NULL)) return ATOMIC_OP;
     wast_simd_info simd;
     if (wast_simd_lookup(yylval->str_val, &simd) &&
         simd.immediate == WAST_SIMD_IMM_SHUFFLE)

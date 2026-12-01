@@ -22,7 +22,7 @@ typedef struct {
 
 /* ---- Validation stack and control types ---- */
 
-#define WASM_VALIDATION_STACK 256
+#define WASM_VALIDATION_STACK 512
 #define WASM_BOTTOM_TYPE ((wasm_valtype)0x7fff)
 
 typedef struct {

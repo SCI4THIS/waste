@@ -1,6 +1,6 @@
 # Independent binary-command profile: no WAT/WAST parser or browser shell API.
 COMMAND_BUILD := $(BUILD_DIR)/command
-COMMAND_ENGINE_SOURCES := process_driver.c guest_posix.c store.c checkpoint.c process.c source.c \
+COMMAND_ENGINE_SOURCES := process_driver.c thread_storage.c thread_tls.c guest_posix.c store.c checkpoint.c process.c source.c \
 	session/session.c lib/kernel.c lib/select.c lib/path.c wasm/load.c wasm/opcode.c \
 	wasm/leb.c wasm/reader.c wasm/module.c wasm/decode.c instantiate.c instance.c \
 	op/validate.c op/execute.c op/execute_memory.c op/execute_numeric.c op/execute_simd.c \

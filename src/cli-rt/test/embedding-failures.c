@@ -132,8 +132,14 @@ int main(int argc, char **argv) {
     uint8_t *libc = load(argv[1], &libc_size), *module = load(argv[2], &module_size);
     size_t total = exercise(SIZE_MAX, libc, libc_size, module, module_size);
     CHECK(total > 0 && total < 4096);
-    for (size_t i = 0; i < total; i++) exercise(i, libc, libc_size, module, module_size);
+    for (size_t i = 0; i < total; i++) {
+        exercise(i, libc, libc_size, module, module_size);
+        /* The embedding process must remain usable after every refused
+         * allocation, including failures during construction and output. */
+        (void)exercise(SIZE_MAX, libc, libc_size, module, module_size);
+    }
     free(libc); free(module);
-    printf("embedding allocation failures: %zu failure points, %u checks passed\n", total, checks);
+    printf("embedding allocation failures: %zu failure points, %zu recovery sessions, %u checks passed\n",
+           total, total, checks);
     return 0;
 }

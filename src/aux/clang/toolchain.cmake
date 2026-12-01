@@ -18,6 +18,14 @@ endif()
 # while LIBCXX_ENABLE_RTTI/LLVM_ENABLE_RTTI keep the clients without RTTI.
 set(CMAKE_CXX_FLAGS_INIT "${CMAKE_C_FLAGS_INIT} -fno-exceptions")
 string(APPEND CMAKE_CXX_FLAGS_INIT " -isystem $ENV{WASTE_CLANG_SOURCE}/libunwind/include")
+if("$ENV{WASTE_CLANG_THREADED}" STREQUAL "1")
+  # The threaded archives use the same Wasm shared-memory and libc profile as
+  # guest pthread clients. Without this define the SDK deliberately marks its
+  # shared-v1 pthread declarations unavailable.
+  set(WASTE_THREAD_FLAGS "-matomics -mbulk-memory -ftls-model=local-exec -DWASTE_SHARED_MEMORY_V1")
+  string(APPEND CMAKE_C_FLAGS_INIT " ${WASTE_THREAD_FLAGS}")
+  string(APPEND CMAKE_CXX_FLAGS_INIT " ${WASTE_THREAD_FLAGS}")
+endif()
 if(DEFINED ENV{WASTE_CLANG_CXX_HEADERS})
   # libc++ uses include_next to reach the guest C headers. Its wrappers must
   # precede those headers, including for LLVM's configure-time probes.

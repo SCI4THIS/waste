@@ -1666,6 +1666,27 @@ static uint32_t resolve_tag(wast_script *script, const char *s) {
  * ATOM opcode table — returns 1 if handled, 0 if unknown
  * --------------------------------------------------------------------- */
 
+static void emit_atomic(wast_script *script, const char *name,
+                        const char *memory, const wast_memarg *arg,
+                        int line, int column) {
+    wasm_atomic_info info;
+    if (!wast_atomic_lookup(name, &info)) {
+        report_validation_error(script, "unknown atomic instruction");
+        return;
+    }
+    emit_byte(script, 0xfe);
+    emit_leb_u32(script, info.opcode);
+    if (info.kind == WASM_ATOMIC_FENCE) {
+        if (memory || arg) report_validation_error(script, "atomic fence has no memory immediate");
+        emit_byte(script, 0);
+        return;
+    }
+    uint32_t align = arg && arg->has_alignment ? arg->alignment : info.natural_alignment;
+    emit_leb_u32(script, align | (memory ? 0x40u : 0));
+    if (memory) emit_index_ref(script, IDX_MEMORY, memory, line, column);
+    emit_leb_u64(script, arg ? arg->offset : 0);
+}
+
 static int emit_atom_op(wast_script *script, const char *name) {
     /* Memory size/grow carry the reserved memory index immediate even in the
      * single-memory encoding.  They arrive here in folded form after their
@@ -2247,6 +2268,7 @@ static void emit_blocktype(wast_script *script, int bt) {
 %token FOLD_CATCH_ALL_START FOLD_CATCH_ALL_REF_START
 %token FOLD_THROW_START FOLD_THROW_REF_START
 %token <str_val> FOLD_ATOM_START FOLD_MEMOP_START
+%token <str_val> ATOMIC_OP FOLD_ATOMIC_START
 %token <str_val> FOLD_SIMD_MEM_START FOLD_SIMD_MEM_LANE_START
 %token <str_val> FOLD_SIMD_LANE_START FOLD_SIMD_SHUFFLE_START
 %token <str_val> SIMD_SHUFFLE_OP
@@ -2279,7 +2301,7 @@ static void emit_blocktype(wast_script *script, int bt) {
 %token KW_STRUCT_GET KW_STRUCT_GET_S KW_STRUCT_GET_U KW_STRUCT_SET
 %token KW_FUNCREF KW_EXTERNREF KW_ANYREF KW_EQREF KW_I31REF KW_STRUCTREF KW_ARRAYREF KW_EXNREF
 %token KW_NULLREF KW_NULLFUNCREF KW_NULLEXNREF KW_NULLEXTERNREF
-%token KW_V128 KW_I32 KW_I64 KW_F32 KW_F64
+%token KW_V128 KW_I32 KW_I64 KW_F32 KW_F64 KW_SHARED
 %token KW_ANY KW_EQ KW_I31 KW_STRUCT KW_ARRAY KW_FIELD KW_I8 KW_I16
 %token KW_NONE KW_NOFUNC KW_NOEXN KW_NOEXTERN
 %token KW_I8X16 KW_I16X8 KW_I32X4 KW_I64X2 KW_F32X4 KW_F64X2
@@ -2308,7 +2330,7 @@ static void emit_blocktype(wast_script *script, int bt) {
 %type <int_val>       module_assert_body
 %type <int_val>       global_fields
 %type <int_val>       constexpr_expr
-%type <limits_val>    limits
+%type <limits_val>    limits memory_limits
 %type <memarg_val>    memarg_nonempty
 
 %%
@@ -2774,6 +2796,10 @@ plain_instr:
             }
         }
     }
+  | ATOMIC_OP { emit_atomic(script, $1, NULL, NULL, @1.first_line, @1.first_column); }
+  | ATOMIC_OP memarg_nonempty { emit_atomic(script, $1, NULL, &$2, @1.first_line, @1.first_column); }
+  | ATOMIC_OP index_ref { emit_atomic(script, $1, $2, NULL, @2.first_line, @2.first_column); }
+  | ATOMIC_OP index_ref memarg_nonempty { emit_atomic(script, $1, $2, &$3, @2.first_line, @2.first_column); }
   | KW_TABLE_SIZE           { emit_byte(script,0xFC); emit_leb_u32(script,16); emit_byte(script,0x00); }
   | KW_TABLE_SIZE any_idx   { emit_byte(script,0xFC); emit_leb_u32(script,16); emit_index_ref(script,IDX_TABLE,$2,@2.first_line,@2.first_column); }
   | KW_TABLE_GET  any_idx   { emit_byte(script,0x25); emit_index_ref(script,IDX_TABLE,$2,@2.first_line,@2.first_column); }
@@ -3212,6 +3238,18 @@ fold_instr:
         emit_byte(script,0xFD); emit_leb_u32(script,simd.opcode);
         emit_leb_u32(script,$3.alignment|0x40u);
         emit_index_ref(script,IDX_MEMORY,$2,@2.first_line,@2.first_column); emit_leb_u64(script,$3.offset); emit_byte(script,(uint8_t)$4);
+    }
+  | FOLD_ATOMIC_START fold_arg_list RPAREN {
+        emit_atomic(script, $1, NULL, NULL, @1.first_line, @1.first_column);
+    }
+  | FOLD_ATOMIC_START memarg_nonempty fold_arg_list RPAREN {
+        emit_atomic(script, $1, NULL, &$2, @1.first_line, @1.first_column);
+    }
+  | FOLD_ATOMIC_START index_ref fold_arg_list RPAREN {
+        emit_atomic(script, $1, $2, NULL, @2.first_line, @2.first_column);
+    }
+  | FOLD_ATOMIC_START index_ref memarg_nonempty fold_arg_list RPAREN {
+        emit_atomic(script, $1, $2, &$3, @2.first_line, @2.first_column);
     }
   | FOLD_MEMOP_START index_ref fold_arg_list RPAREN {
         uint8_t op = memop_by_name($1);
@@ -3940,6 +3978,7 @@ elem_reftype:
   | KW_I31REF    { $$ = WASM_VALTYPE_I31REF; }
   | KW_STRUCTREF { $$ = WASM_VALTYPE_STRUCTREF; }
   | KW_ARRAYREF  { $$ = WASM_VALTYPE_ARRAYREF; }
+  | KW_EXNREF    { $$ = WASM_VALTYPE_EXNREF; }
   | LPAREN KW_REF_TYPE KW_NULL KW_FUNC RPAREN { $$ = WASM_VALTYPE_FUNCREF; }
   | LPAREN KW_REF_TYPE KW_NULL KW_EXTERN RPAREN { $$ = WASM_VALTYPE_EXTERNREF; }
   | LPAREN KW_REF_TYPE KW_NULL KW_ANY RPAREN { $$ = WASM_VALTYPE_ANYREF; }
@@ -3947,6 +3986,7 @@ elem_reftype:
   | LPAREN KW_REF_TYPE KW_NULL KW_I31 RPAREN { $$ = WASM_VALTYPE_I31REF; }
   | LPAREN KW_REF_TYPE KW_NULL KW_STRUCT RPAREN { $$ = WASM_VALTYPE_STRUCTREF; }
   | LPAREN KW_REF_TYPE KW_NULL KW_ARRAY RPAREN { $$ = WASM_VALTYPE_ARRAYREF; }
+  | LPAREN KW_REF_TYPE KW_NULL KW_EXN RPAREN { $$ = WASM_VALTYPE_EXNREF; }
   | LPAREN KW_REF_TYPE KW_NULL KW_NONE RPAREN { $$ = WASM_VALTYPE_NULLREF; }
   | LPAREN KW_REF_TYPE KW_NULL KW_NOFUNC RPAREN { $$ = WASM_VALTYPE_NULLFUNCREF; }
   | LPAREN KW_REF_TYPE KW_NULL KW_NOEXN RPAREN { $$ = WASM_VALTYPE_NULLEXNREF; }
@@ -3958,6 +3998,7 @@ elem_reftype:
   | LPAREN KW_REF_TYPE KW_I31 RPAREN { $$ = WASM_VALTYPE_I31REF_NONNULL; }
   | LPAREN KW_REF_TYPE KW_STRUCT RPAREN { $$ = WASM_VALTYPE_STRUCTREF_NONNULL; }
   | LPAREN KW_REF_TYPE KW_ARRAY RPAREN { $$ = WASM_VALTYPE_ARRAYREF_NONNULL; }
+  | LPAREN KW_REF_TYPE KW_EXN RPAREN { $$ = WASM_VALTYPE_EXNREF_NONNULL; }
   | LPAREN KW_REF_TYPE KW_NONE RPAREN { $$ = WASM_VALTYPE_NULLREF; }
   | LPAREN KW_REF_TYPE KW_NOFUNC RPAREN { $$ = WASM_VALTYPE_NULLFUNCREF; }
   | LPAREN KW_REF_TYPE KW_NOEXN RPAREN { $$ = WASM_VALTYPE_NULLEXNREF; }
@@ -4000,13 +4041,13 @@ any_nat:
     ;
 
 memarg:
-    /* empty */              { $$.offset = 0; $$.alignment = 0; }
+    /* empty */              { $$.offset = 0; $$.alignment = 0; $$.has_alignment = 0; }
   | memarg_nonempty          { $$ = $1; }
     ;
 
 memarg_nonempty:
     OFFSET_IMM               {
-        $$.offset = $1; $$.alignment = 0;
+        $$.offset = $1; $$.alignment = 0; $$.has_alignment = 0;
         wast_lex_state *ls = (wast_lex_state *)yyget_extra(scanner);
         if (ls && ls->offset_overflow) {
             report_validation_error(script, "offset out of range");
@@ -4014,7 +4055,7 @@ memarg_nonempty:
         }
     }
   | ALIGN_IMM                {
-        $$.offset = 0; $$.alignment = explicit_align_exponent($1);
+        $$.offset = 0; $$.alignment = explicit_align_exponent($1); $$.has_alignment = 1;
         wast_lex_state *ls = (wast_lex_state *)yyget_extra(scanner);
         if (ls && ls->offset_overflow) {
             report_validation_error(script, "alignment must not be larger than natural");
@@ -4022,7 +4063,7 @@ memarg_nonempty:
         }
     }
   | OFFSET_IMM ALIGN_IMM     {
-        $$.offset = $1; $$.alignment = explicit_align_exponent($2);
+        $$.offset = $1; $$.alignment = explicit_align_exponent($2); $$.has_alignment = 1;
         wast_lex_state *ls = (wast_lex_state *)yyget_extra(scanner);
         if (ls && ls->offset_overflow) {
             report_validation_error(script, "offset out of range");
@@ -4030,7 +4071,7 @@ memarg_nonempty:
         }
     }
   | ALIGN_IMM  OFFSET_IMM    {
-        $$.offset = $2; $$.alignment = explicit_align_exponent($1);
+        $$.offset = $2; $$.alignment = explicit_align_exponent($1); $$.has_alignment = 1;
         wast_lex_state *ls = (wast_lex_state *)yyget_extra(scanner);
         if (ls && ls->offset_overflow) {
             report_validation_error(script, "offset out of range");
@@ -4261,7 +4302,7 @@ import_desc:
         WAT_STATE(in_func) = 1; /* trick commit_func into registering it */
         commit_func(script);
     }
-  | MODULE_MEMORY_START opt_id limits RPAREN {
+  | MODULE_MEMORY_START opt_id memory_limits RPAREN {
         wast_module *mod = &cur_group(script)->module;
         if (mod->memory_count < WAST_MAX_MEMORIES) {
             wast_memory *m = &mod->memories[mod->memory_count++];
@@ -4329,7 +4370,7 @@ import_func_attrs:
 /* --- memory --- */
 memory_item:
     MODULE_MEMORY_START opt_id LPAREN KW_EXPORT STRING RPAREN
-    LPAREN KW_IMPORT STRING STRING RPAREN limits RPAREN {
+    LPAREN KW_IMPORT STRING STRING RPAREN memory_limits RPAREN {
         wast_module *mod = &cur_group(script)->module;
         if (mod->memory_count < WAST_MAX_MEMORIES) {
             wast_memory *m = &mod->memories[mod->memory_count++];
@@ -4346,7 +4387,7 @@ memory_item:
         }
     }
   |
-    MODULE_MEMORY_START opt_id LPAREN KW_IMPORT STRING STRING RPAREN limits RPAREN {
+    MODULE_MEMORY_START opt_id LPAREN KW_IMPORT STRING STRING RPAREN memory_limits RPAREN {
         wast_module *mod = &cur_group(script)->module;
         if (mod->memory_count < WAST_MAX_MEMORIES) {
             wast_memory *m = &mod->memories[mod->memory_count++];
@@ -4359,7 +4400,7 @@ memory_item:
             if (WAT_STATE(memory_name_count) < WAST_MAX_MEMORIES) snprintf(WAT_STATE(memory_names)[WAT_STATE(memory_name_count)++],WAST_MAX_EXPORT_NAME,"%s",$2);
         }
     }
-  | MODULE_MEMORY_START opt_id LPAREN KW_EXPORT STRING RPAREN limits RPAREN {
+  | MODULE_MEMORY_START opt_id LPAREN KW_EXPORT STRING RPAREN memory_limits RPAREN {
         wast_module *mod = &cur_group(script)->module;
         if (mod->memory_count < WAST_MAX_MEMORIES) {
             wast_memory *m = &mod->memories[mod->memory_count++];
@@ -4371,7 +4412,7 @@ memory_item:
             if (WAT_STATE(memory_name_count) < WAST_MAX_MEMORIES) snprintf(WAT_STATE(memory_names)[WAT_STATE(memory_name_count)++],WAST_MAX_EXPORT_NAME,"%s",$2);
         }
     }
-  | MODULE_MEMORY_START opt_id limits RPAREN {
+  | MODULE_MEMORY_START opt_id memory_limits RPAREN {
         wast_module *mod = &cur_group(script)->module;
         if (mod->memory_count < WAST_MAX_MEMORIES) {
             wast_memory *m = &mod->memories[mod->memory_count++];
@@ -4436,6 +4477,11 @@ memory_item:
             WAT_STATE(cur_data).bytes = NULL;
         }
     }
+    ;
+
+memory_limits:
+    limits { $$ = $1; }
+  | limits KW_SHARED { $$ = $1; $$.is_shared = 1; }
     ;
 
 limits:

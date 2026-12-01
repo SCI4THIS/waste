@@ -1,0 +1,85 @@
+--- a/src/java.base/unix/native/libjava/ProcessImpl_md.c
++++ b/src/java.base/unix/native/libjava/ProcessImpl_md.c
+@@ -530,6 +530,56 @@
+     return resultPid;
+ }
+ 
++#ifdef WASTE
++static pid_t
++wasteSpawnChild(ChildStuff *c) {
++    posix_spawn_file_actions_t actions;
++    posix_spawnattr_t attributes;
++    sigset_t defaults;
++    pid_t resultPid = -1;
++    int status = posix_spawn_file_actions_init(&actions);
++    if (status != 0) { errno = status; return -1; }
++    status = posix_spawnattr_init(&attributes);
++    if (status != 0) {
++        (void)posix_spawn_file_actions_destroy(&actions);
++        errno = status;
++        return -1;
++    }
++
++    int input = c->in[0];
++    int output = c->out[1];
++    int error = c->redirectErrorStream ? c->out[1] : c->err[1];
++    if (input < 0 || output < 0 || (!c->redirectErrorStream && error < 0))
++        status = EINVAL;
++    if (!status) status = posix_spawn_file_actions_adddup2(&actions, input, STDIN_FILENO);
++    if (!status) status = posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO);
++    if (!status) status = posix_spawn_file_actions_adddup2(&actions, error, STDERR_FILENO);
++
++    /* The child receives only the three standard streams. */
++    const int descriptors[][2] = { { c->in[0], c->in[1] },
++        { c->out[0], c->out[1] }, { c->err[0], c->err[1] },
++        { c->fail[0], c->fail[1] }, { c->childenv[0], c->childenv[1] } };
++    for (size_t i = 0; !status && i < sizeof(descriptors) / sizeof(descriptors[0]); i++)
++        for (size_t j = 0; !status && j < 2; j++)
++            if (descriptors[i][j] > STDERR_FILENO)
++                status = posix_spawn_file_actions_addclose(&actions, descriptors[i][j]);
++
++    /* Match childProcess's reset of inherited caught signal dispositions. */
++    if (!status) status = sigfillset(&defaults);
++    if (!status) status = sigdelset(&defaults, SIGKILL);
++    if (!status) status = sigdelset(&defaults, SIGSTOP);
++    if (!status) status = posix_spawnattr_setsigdefault(&attributes, &defaults);
++    if (!status) status = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGDEF);
++    if (!status) status = posix_spawn(&resultPid, c->argv[0], &actions, &attributes,
++                                      (char * const *)c->argv, (char * const *)c->envv);
++
++    (void)posix_spawnattr_destroy(&attributes);
++    (void)posix_spawn_file_actions_destroy(&actions);
++    if (status != 0) { errno = status; return -1; }
++    return resultPid;
++}
++#endif
++
+ static pid_t
+ spawnChild(JNIEnv *env, jobject process, ChildStuff *c, const char *helperpath) {
+     pid_t resultPid;
+@@ -668,7 +718,13 @@
+       case MODE_FORK:
+         return forkChild(c);
+       case MODE_POSIX_SPAWN:
++#ifdef WASTE
++        if (c->pdir == NULL && c->fds[0] == -1 && c->fds[1] == -1 && c->fds[2] == -1)
++            return wasteSpawnChild(c);
++        return forkChild(c);
++#else
+         return spawnChild(env, process, c, helperpath);
++#endif
+       default:
+         return -1;
+     }
+@@ -766,7 +822,11 @@
+      *
+      * Note that we could do this additional handshake in all modes but for
+      * prudence only do it when it is needed (in posix_spawn mode). */
++#ifdef WASTE
++    c->sendAlivePing = 0;
++#else
+     c->sendAlivePing = (mode == MODE_POSIX_SPAWN) ? 1 : 0;
++#endif
+ 
+     resultPid = startChild(env, process, c, phelperpath);
+     assert(resultPid != 0);

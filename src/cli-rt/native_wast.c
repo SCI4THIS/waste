@@ -325,9 +325,9 @@ static exec_status native_assertion_invoke(void *opaque,
             function, args, count, results, result_count, error);
         if (status != EXEC_YIELD || error->yield_reason != EXEC_YIELD_SELECT ||
             !context->store->kernel) return status;
-        posix_wait_record *wait = &context->store->kernel->wait;
-        if (!wait->active || !wait->has_deadline) return status;
-        /* Only finite kernel SELECT waits can progress without terminal input.
+        uint64_t remaining;
+        if (!native_process_driver_wait_timeout(context->store, &remaining)) return status;
+        /* Finite syscall and atomic waits share the ordinary clock boundary.
          * Keep the assertion's arguments/results live across ordinary returns;
          * the engine owns evaluator and process continuation state. */
         for (;;) {
@@ -335,9 +335,8 @@ static exec_status native_assertion_invoke(void *opaque,
             if (status != EXEC_OK) return status;
             uint64_t now;
             if (native_monotonic_ns(&now))
-                return exec_fail(error, EXEC_ERROR_UNSUPPORTED, "native monotonic clock failed");
-            if (now >= wait->deadline_ns) break;
-            uint64_t remaining = wait->deadline_ns - now;
+                return exec_fail(error, EXEC_ERROR_UNSUPPORTED, "native monotonic clock unavailable");
+            if (!native_process_driver_wait_timeout(context->store, &remaining) || !remaining) break;
             if (remaining > UINT64_C(5000000)) remaining = UINT64_C(5000000);
             struct __kernel_timespec delay = {0, (int64_t)remaining};
             long slept = sys_nanosleep(&delay);
@@ -403,8 +402,8 @@ static void native_forget(native_wast_context *context, wast_script *script) {
 
 static void native_release_anonymous(native_wast_context *context) {
     wast_script *script = context->current_anonymous;
-    if (!script || !context->store->module_count) return;
-    native_linked_module *current = &context->store->modules[context->store->module_count - 1];
+    if (!script || !native_store_registry(context->store)->module_count) return;
+    native_linked_module *current = &native_store_registry(context->store)->modules[native_store_registry(context->store)->module_count - 1];
     if (current->id[0] || current->registered[0]) {
         context->current_anonymous = NULL;
         return;
@@ -422,7 +421,7 @@ static void native_release_anonymous(native_wast_context *context) {
         }
     } else exec_free(current->engine);
     memset(current, 0, sizeof(*current));
-    context->store->module_count--;
+    native_store_registry(context->store)->module_count--;
     context->current_anonymous = NULL;
     native_forget(context, script);
 }
@@ -547,10 +546,10 @@ static int native_command(wast_stream_command_kind kind, const char *bytes,
         context->stopped = 1;
         return 0;
     }
-    int before = context->store->module_count;
+    int before = native_store_registry(context->store)->module_count;
     for (int i = 0; i < script->group_count && !context->stopped; i++)
         native_module(context, &script->groups[i]);
-    if (context->store->module_count == before && !script->groups[0].module.is_definition)
+    if (native_store_registry(context->store)->module_count == before && !script->groups[0].module.is_definition)
         native_forget(context, script);
     else if (script->group_count == 1 && !script->groups[0].module.is_definition &&
         !script->groups[0].module.id[0] && !script->groups[0].module.register_name[0])

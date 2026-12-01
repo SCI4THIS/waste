@@ -1,0 +1,22 @@
+--- a/src/hotspot/share/utilities/elfFile.hpp
++++ b/src/hotspot/share/utilities/elfFile.hpp
+@@ -25,7 +25,7 @@
+ #ifndef SHARE_UTILITIES_ELFFILE_HPP
+ #define SHARE_UTILITIES_ELFFILE_HPP
+ 
+-#if !defined(_WINDOWS) && !defined(__APPLE__) && !defined(_AIX)
++#if !defined(_WINDOWS) && !defined(__APPLE__) && !defined(_AIX) && !defined(WASTE)
+ 
+ #if defined(__OpenBSD__)
+ #include <sys/exec_elf.h>
+--- a/src/hotspot/share/prims/whitebox.cpp
++++ b/src/hotspot/share/prims/whitebox.cpp
+@@ -2457,7 +2457,7 @@
+ 
+ // Elf decoder
+ WB_ENTRY(void, WB_DisableElfSectionCache(JNIEnv* env))
+-#if !defined(_WINDOWS) && !defined(__APPLE__) && !defined(_AIX)
++#if !defined(_WINDOWS) && !defined(__APPLE__) && !defined(_AIX) && !defined(WASTE)
+   ElfFile::_do_not_cache_elf_section = true;
+ #endif
+ WB_END

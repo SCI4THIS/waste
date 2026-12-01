@@ -4,6 +4,7 @@
 #include <waste/abi/availability.h>
 
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct { int quot, rem; } div_t;
 typedef struct { long quot, rem; } ldiv_t;
@@ -13,10 +14,11 @@ typedef struct { long long quot, rem; } lldiv_t;
 extern "C" {
 #endif
 
-#define MB_CUR_MAX 1
+#define MB_CUR_MAX ((size_t)__ctype_get_mb_cur_max())
 #define RAND_MAX 2147483647
 
 void *malloc(size_t);
+int __ctype_get_mb_cur_max(void);
 void *aligned_alloc(size_t, size_t);
 void *calloc(size_t, size_t);
 void *realloc(void *, size_t);
@@ -42,6 +44,7 @@ double atof(const char *);
 double strtod(const char *, char **);
 float strtof(const char *, char **);
 long double strtold(const char *, char **);
+size_t wcstombs(char *, const wchar_t *, size_t);
 int abs(int);
 long labs(long);
 long long llabs(long long);
@@ -50,12 +53,13 @@ ldiv_t ldiv(long, long);
 lldiv_t lldiv(long long, long long);
 int rand(void);
 void srand(unsigned int);
+uint32_t arc4random(void);
 char *getenv(const char *);
 char *secure_getenv(const char *);
 extern char **environ;
 int setenv(const char *, const char *, int);
 int unsetenv(const char *);
-int putenv(char *) WASTE_UNAVAILABLE("No WASTE runtime provider; declaration only, not a supported guest capability");
+int putenv(char *);
 char *canonicalize_file_name(const char *) WASTE_UNAVAILABLE("Package-owned gnulib API; not provided by WASTE guest libc");
 char *realpath(const char *, char *);
 int mkstemp(char *);

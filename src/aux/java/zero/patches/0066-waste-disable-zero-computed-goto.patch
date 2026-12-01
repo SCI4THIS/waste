@@ -1,0 +1,5 @@
+--- a/src/hotspot/share/interpreter/zero/bytecodeInterpreter.cpp
++++ b/src/hotspot/share/interpreter/zero/bytecodeInterpreter.cpp
+@@ -73,1 +73,1 @@
+-#ifdef __GNUC__
++#if defined(__GNUC__) && !defined(WASTE)

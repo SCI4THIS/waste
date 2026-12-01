@@ -104,19 +104,46 @@ u32 mbsnrtowcs(u32 *destination, const char **source, u32 bytes, u32 capacity, v
 }
 
 u32 wcsrtombs(char *destination, const u32 **source, u32 capacity, void *state) {
-  (void)state; if (!source || !*source) return 0; u32 written = 0;
-  while (**source) {
-    unsigned char encoded[4]; i32 count = utf8_encode(encoded, **source);
-    if (count < 0) return 0xffffffffU;
-    if (destination && written + (u32)count > capacity) break;
+  (void)state;
+  if (!source || !*source) { *__errno_location() = 14; return 0xffffffffU; }
+  const u32 *cursor = *source;
+  u32 written = 0;
+  for (;;) {
+    if (destination && written == capacity) break;
+    unsigned char encoded[4]; i32 count = utf8_encode(encoded, *cursor);
+    if (count < 0) {
+      if (destination) *source = cursor;
+      *__errno_location() = 84; return 0xffffffffU;
+    }
+    if (destination && (u32)count > capacity - written) break;
+    if (!*cursor) {
+      if (destination) { destination[written] = 0; *source = 0; }
+      return written;
+    }
+    if (written > 0xffffffffU - (u32)count) {
+      *__errno_location() = 75; return 0xffffffffU;
+    }
     if (destination) bytes_copy(destination + written, encoded, (u32)count);
-    written += (u32)count; (*source)++;
+    written += (u32)count; cursor++;
   }
-  if (**source == 0) { if (destination && written < capacity) destination[written] = 0; *source = 0; }
+  *source = cursor;
   return written;
 }
 
+u32 wcstombs(char *destination, const u32 *source, u32 capacity) {
+  return wcsrtombs(destination, &source, capacity, 0);
+}
+
 u32 wcslen(const u32 *text) { u32 n = 0; while (text[n]) n++; return n; }
+i32 *wcscat(i32 *destination, const i32 *source) {
+  i32 *end = destination;
+  while (*end) end++;
+  for (;;) {
+    i32 value = *source++;
+    *end++ = value;
+    if (!value) return destination;
+  }
+}
 i32 wcscmp(const i32 *a, const i32 *b) { while (*a && *a == *b) { a++; b++; } return *a < *b ? -1 : *a > *b; }
 i32 wcsncmp(const i32 *a, const i32 *b, u32 n) { while (n && *a && *a == *b) { a++; b++; n--; } return !n ? 0 : *a < *b ? -1 : *a > *b; }
 i32 wcscoll(const i32 *a, const i32 *b) { return wcscmp(a, b); }

@@ -1,0 +1,27 @@
+--- a/src/jdk.management/unix/native/libmanagement_ext/OperatingSystemImpl.c
++++ b/src/jdk.management/unix/native/libmanagement_ext/OperatingSystemImpl.c
+@@ -41,12 +41,12 @@
+ #include <sys/proc_info.h>
+ #include <libproc.h>
+ #endif
+-#elif !defined(_AIX)
++#elif !defined(_AIX) && !defined(WASTE_WASM)
+ #include <sys/swap.h>
+ #endif
+ #include <sys/resource.h>
+ #include <sys/times.h>
+-#ifndef _ALLBSD_SOURCE
++#if !defined(_ALLBSD_SOURCE) && !defined(WASTE_WASM)
+ #include <sys/sysinfo.h>
+ #endif
+ #include <ctype.h>
+@@ -66,1 +66,1 @@
+-#if defined(_ALLBSD_SOURCE) || defined(_AIX)
++#if defined(_ALLBSD_SOURCE) || defined(_AIX) || defined(WASTE_WASM)
+@@ -88,1 +88,5 @@
+-#if defined(__linux__)
++#if defined(WASTE_WASM)
++    (void)env;
++    (void)available;
++    return 0;
++#elif defined(__linux__)

@@ -26,6 +26,7 @@ const examples = {
   m4: {executable: "/usr/bin/m4", stdin: "define(`name', `WASTE')name\n"},
   dot: {executable: "/usr/bin/dot", args: ["-Tsvg", "-o", "/work/graph.svg"],
     stdin: "digraph { a -> b }", outputPaths: ["/work/graph.svg"]},
+  java: {executable: "/usr/bin/java", args: ["-version"]},
   bash: {executable: "/usr/bin/bash", args: ["-c", "printf 'hello from Bash\\n'"]}
 };
 let runtime, active, svgURL;
@@ -58,7 +59,8 @@ cancelButton.onclick = () => active?.abort();
 downloadButton.onclick = () => { const link = document.createElement("a"); link.href = svgURL; link.download = "graph.svg"; link.click(); };
 window.embedding = {ready: false, run, examples, cancel: () => active?.abort()};
 try {
-  runtime = await createWasteWorker({engine: unbase64(embedded.engine), files, workerSource: embedded.workerSource});
+  runtime = await createWasteWorker({engine: unbase64(embedded.engine), files, limits: embedded.limits,
+    workerSource: embedded.workerSource});
   for (const name of embedded.tools) {
     const button = document.createElement("button"); button.textContent = `Run ${name.toUpperCase()}`;
     button.onclick = () => { run(examples[name]).catch(() => {}); };

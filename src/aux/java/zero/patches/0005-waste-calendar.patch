@@ -1,0 +1,45 @@
+--- a/src/hotspot/share/runtime/os.cpp
++++ b/src/hotspot/share/runtime/os.cpp
+@@ -164,7 +164,10 @@
+   // No offset when dealing with UTC
+   time_t UTC_to_local = 0;
+   if (!utc) {
+-#if (defined(_ALLBSD_SOURCE) || defined(_GNU_SOURCE)) && !defined(AIX)
++#if defined(WASTE)
++    // The guest libc's declared calendar profile is fixed UTC, with no DST.
++    UTC_to_local = 0;
++#elif (defined(_ALLBSD_SOURCE) || defined(_GNU_SOURCE)) && !defined(AIX)
+     UTC_to_local = -(time_struct.tm_gmtoff);
+ #elif defined(_WINDOWS)
+     long zone;
+@@ -1193,8 +1196,18 @@
+   const int secs_per_min  = 60;
+ 
+   time_t tloc;
++#ifdef WASTE
++  bool have_time = time(&tloc) != (time_t)-1;
++  char date_buffer[26];
++  char* timestring = have_time ? ctime_r(&tloc, date_buffer) : nullptr;
++  if (timestring == nullptr) {
++    jio_snprintf(date_buffer, sizeof(date_buffer), "<time unavailable>");
++    timestring = date_buffer;
++  }
++#else
+   (void)time(&tloc);
+   char* timestring = ctime(&tloc);  // ctime adds newline.
++#endif
+   // edit out the newline
+   char* nl = strchr(timestring, '\n');
+   if (nl != nullptr) {
+@@ -1202,7 +1215,11 @@
+   }
+ 
+   struct tm tz;
++#ifdef WASTE
++  if (have_time && localtime_pd(&tloc, &tz) != nullptr) {
++#else
+   if (localtime_pd(&tloc, &tz) != nullptr) {
++#endif
+     wchar_t w_buf[80];
+     size_t n = ::wcsftime(w_buf, 80, L"%Z", &tz);
+     if (n > 0 && ::wcstombs(buf, w_buf, buflen) != (size_t)-1) {

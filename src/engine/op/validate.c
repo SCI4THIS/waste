@@ -1136,6 +1136,7 @@ wasm_validation_status validate_op_call(wasm_validate_context *ctx,
             return WASM_VALIDATION_INVALID;
         callee = &eng->types[eng->funcs[index].type_index];
     }
+    if (callee->param_count > EXEC_MAX_CALL_ARGS) return WASM_VALIDATION_UNSUPPORTED;
     for (int i = callee->param_count; i > 0; i--)
         if (!validation_pop_type(
                 ctx->stack, ctx->top, control, callee->params[i - 1]))
@@ -1161,6 +1162,7 @@ wasm_validation_status validate_op_call_indirect(wasm_validate_context *ctx,
                 WASM_VALTYPE_I64 : WASM_VALTYPE_I32))
         return WASM_VALIDATION_INVALID;
     const exec_func_type *callee = &eng->types[instr->u32_imm];
+    if (callee->param_count > EXEC_MAX_CALL_ARGS) return WASM_VALIDATION_UNSUPPORTED;
     for (int i = callee->param_count; i > 0; i--)
         if (!validation_pop_type(
                 ctx->stack, ctx->top, control, callee->params[i - 1]))
@@ -1188,6 +1190,7 @@ wasm_validation_status validate_op_call_ref(wasm_validate_context *ctx,
               eng, WASM_VALTYPE_TYPE_REF_INDEX(reference),
               eng, instr->u32_imm))))
         return WASM_VALIDATION_INVALID;
+    if (callee->param_count > EXEC_MAX_CALL_ARGS) return WASM_VALIDATION_UNSUPPORTED;
     for (int i = callee->param_count; i > 0; i--)
         if (!validation_pop_type(
                 ctx->stack, ctx->top, control, callee->params[i - 1]))
@@ -1999,4 +2002,31 @@ wasm_validation_result wasm_validate_function(
         function->validated = 1;
     }
     return result;
+}
+
+wasm_validation_status validate_op_atomic(wasm_validate_context *ctx, const exec_instr *instr) {
+    wasm_atomic_info info;
+    if (!wasm_atomic_get_info(instr->simd_op, &info)) return WASM_VALIDATION_INVALID;
+    if (info.kind == WASM_ATOMIC_FENCE) return WASM_VALIDATION_CONTINUE;
+    const waste_exec_engine *engine = ctx->engine;
+    if (instr->memory_index >= engine->memory_count ||
+        instr->alignment != info.natural_alignment)
+        return WASM_VALIDATION_INVALID;
+    const exec_memory *memory = engine->memories[instr->memory_index];
+    if (!memory->is_64 && instr->u64_imm > UINT32_MAX) return WASM_VALIDATION_INVALID;
+    wasm_validation_control *control = &ctx->controls[*ctx->control_top];
+    if (info.kind == WASM_ATOMIC_WAIT && !validation_pop_type(ctx->stack, ctx->top,
+            control, WASM_VALTYPE_I64)) return WASM_VALIDATION_INVALID;
+    if (info.kind == WASM_ATOMIC_CMPXCHG && !validation_pop_type(ctx->stack, ctx->top,
+            control, (wasm_valtype)info.value_type)) return WASM_VALIDATION_INVALID;
+    if (info.kind != WASM_ATOMIC_LOAD && !validation_pop_type(ctx->stack, ctx->top,
+            control, (wasm_valtype)info.value_type)) return WASM_VALIDATION_INVALID;
+    if (!validation_pop_type(ctx->stack, ctx->top, control,
+            memory->is_64 ? WASM_VALTYPE_I64 : WASM_VALTYPE_I32))
+        return WASM_VALIDATION_INVALID;
+    if (info.kind != WASM_ATOMIC_STORE && !validation_push(ctx->stack, ctx->top,
+            info.kind == WASM_ATOMIC_WAIT || info.kind == WASM_ATOMIC_NOTIFY ?
+                WASM_VALTYPE_I32 : (wasm_valtype)info.value_type))
+        return WASM_VALIDATION_UNSUPPORTED;
+    return WASM_VALIDATION_CONTINUE;
 }

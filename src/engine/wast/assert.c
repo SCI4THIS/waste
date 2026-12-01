@@ -78,6 +78,10 @@ static int value_matches(const wasm_value *actual, const wasm_value *expected) {
     if (expected->type == WASM_VALTYPE_EXTERNREF_NONNULL && expected->ref == UINT32_MAX)
         return (actual->type == WASM_VALTYPE_EXTERNREF || actual->type == WASM_VALTYPE_EXTERNREF_NONNULL)
                && actual->ref != UINT32_MAX;
+    if (expected->type == WASM_VALTYPE_EXNREF_NONNULL && expected->ref == UINT32_MAX)
+        return (actual->type == WASM_VALTYPE_EXNREF ||
+                actual->type == WASM_VALTYPE_EXNREF_NONNULL) &&
+               actual->ref != UINT32_MAX;
     if (expected->type == WASM_VALTYPE_I31REF_NONNULL && expected->ref == UINT32_MAX)
         return (actual->type == WASM_VALTYPE_I31REF ||
                 actual->type == WASM_VALTYPE_I31REF_NONNULL) &&
@@ -113,7 +117,9 @@ static int value_matches(const wasm_value *actual, const wasm_value *expected) {
         (actual->type == WASM_VALTYPE_STRUCTREF_NONNULL &&
          expected->type == WASM_VALTYPE_STRUCTREF) ||
         (actual->type == WASM_VALTYPE_ARRAYREF_NONNULL &&
-         expected->type == WASM_VALTYPE_ARRAYREF))
+         expected->type == WASM_VALTYPE_ARRAYREF) ||
+        (actual->type == WASM_VALTYPE_EXNREF_NONNULL &&
+         expected->type == WASM_VALTYPE_EXNREF))
         return actual->ref == expected->ref;
     if ((actual->type == WASM_VALTYPE_ANYREF ||
          actual->type == WASM_VALTYPE_ANYREF_NONNULL) &&
@@ -247,7 +253,9 @@ exec_status wast_run_assertion_with_invoke(
     }
     if (assertion->kind == WAST_ASSERT_TRAP ||
         assertion->kind == WAST_ASSERT_EXHAUSTION) {
-        if (st == EXEC_ERROR_TRAP) {
+        if (st == EXEC_ERROR_TRAP ||
+            (assertion->kind == WAST_ASSERT_EXHAUSTION &&
+             st == EXEC_ERROR_RESOURCE)) {
             if (error) memset(error, 0, sizeof(*error));
             return EXEC_OK;
         }

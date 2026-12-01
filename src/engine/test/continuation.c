@@ -173,7 +173,7 @@ static void run_cross_instance_case(waste_exec_engine *provider,
     trampoline.function = provider_function;
     import = (exec_host_import){"provider", "run", trampoline_host,
                                 &trampoline, provider, provider_type, 1,
-                                EXEC_HOST_CONTROL_NONE};
+                                EXEC_HOST_CONTROL_NONE, NULL};
     imports.functions = &import;
     imports.function_count = 1;
     CHECK(exec_load_with_imports(bytes, size, &imports, &consumer, &error) == EXEC_OK,
@@ -226,14 +226,14 @@ int main(int argc, char **argv) {
     pause_state pause = {0};
     exec_host_import host = {
         "host", "pause", pause_host, &pause, NULL, 0, 0,
-        EXEC_HOST_CONTROL_NONE
+        EXEC_HOST_CONTROL_NONE, NULL
     };
     exec_host_import controls[] = {
         host,
         {"env", "sigsetjmp", unexpected_control, &pause, NULL, 0, 0,
-         EXEC_HOST_CONTROL_SIGSETJMP},
+         EXEC_HOST_CONTROL_SIGSETJMP, NULL},
         {"env", "siglongjmp", unexpected_control, &pause, NULL, 0, 0,
-         EXEC_HOST_CONTROL_SIGLONGJMP},
+         EXEC_HOST_CONTROL_SIGLONGJMP, NULL},
     };
     exec_imports imports = {.functions = controls, .function_count = 3};
     waste_exec_engine *engine = NULL;

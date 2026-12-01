@@ -2,7 +2,8 @@
 #define WASTE_CONFIG_H
 
 #define VFS_MAX_ENTRIES 2048
-#define VFS_MAX_BYTES (128 * 1024 * 1024)
+#define VFS_MAX_BYTES (384 * 1024 * 1024)
+#define SESSION_DEFAULT_FILESYSTEM_BYTES (128 * 1024 * 1024)
 #define VFS_RUNTIME_NODE_RESERVE 64
 #define VFS_INVENTORY_MAX_BYTES (2 * 1024 * 1024)
 #define VFS_PATH_MAX_BYTES 256
@@ -20,7 +21,10 @@
 /* The linked guest Clang reaches 2205 explicit blocks (LLVM disassembly). */
 #define EXECUTION_MAX_CONTROL_DEPTH 4096
 #define TERMINAL_INPUT_CAPACITY 4096
-#define POSIX_KERNEL_FD_MAX 64
+#define POSIX_KERNEL_FD_MAX 256
+#define POSIX_KERNEL_THREAD_MAX 64
+/* Live callback lifetime leases per process image, before pthread/JNI use. */
+#define NATIVE_CALLBACK_PIN_MAX 1024
 /* Per-inode records and owners visited by record-lock deadlock detection. */
 #define POSIX_RECORD_LOCK_MAX 64
 #define SOURCE_SHEBANG_MAX_BYTES 4096

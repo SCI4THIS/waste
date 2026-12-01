@@ -86,17 +86,23 @@ async function loadWebappFiles() {
     "root/app/app.js",
   ]) {
     const source = await loadText(filename);
-    const url = URL.createObjectURL(new Blob([source], {type: "text/javascript"}));
+    /* The archive already owns these bytes. A second Blob for a large font
+     * script can exhaust Chromium's Blob quota before the worker starts. */
+    const script = document.createElement("script");
+    const sourceName = "waste-vfs:///" + filename;
+    let failure = null;
+    const onError = event => {
+      if (event.filename === sourceName)
+        failure = event.error || new Error(event.message || "Unable to load " + filename);
+    };
+    script.textContent = source + "\n//# sourceURL=" + sourceName;
+    window.addEventListener("error", onError);
     try {
-      await new Promise((resolve, reject) => {
-        const script = document.createElement("script");
-        script.src = url;
-        script.onload = resolve;
-        script.onerror = () => reject(new Error("Unable to load " + filename));
-        document.head.appendChild(script);
-      });
+      document.head.appendChild(script);
+      if (failure) throw failure;
     } finally {
-      URL.revokeObjectURL(url);
+      window.removeEventListener("error", onError);
+      script.remove();
     }
   }
 }
@@ -199,6 +205,17 @@ function packageTarReader() {
   })();
 }
 
+/* Keep views of the one decoded archive, rather than copying every installed
+ * file into Chromium's separately quota-limited Blob store. Callers receive
+ * an owned buffer so transferring or modifying it cannot change boot inputs. */
+function packageFile(bytes) {
+  return Object.freeze({
+    size: bytes.byteLength,
+    arrayBuffer: async () => bytes.slice().buffer,
+    text: async () => new TextDecoder().decode(bytes),
+  });
+}
+
 /* Boot: inflate the compressed tar archive, populate tar_hash (the VFS),
  * then call the application callback.  In staging mode, skip straight to
  * the callback — files are served directly by the dev server.
@@ -252,7 +269,7 @@ async function boot(callback, onProgress) {
     if (name.startsWith("/") || name.split("/").some(part => !part || part === "." || part === "..") ||
         /[\x00-\x1f\\]/.test(name) || Object.prototype.hasOwnProperty.call(g.tar_hash, name))
       throw new Error("Unsafe or duplicate tar path");
-    g.tar_hash[name] = tar.getFileBlob(entries[j].name);
+    g.tar_hash[name] = packageFile(tar.getFileBinary(entries[j].name));
     g.tar_meta[name] = {type: entries[j].type, size: entries[j].size};
     fileCount++;
   }

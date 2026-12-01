@@ -1,0 +1,8 @@
+--- a/make/common/JdkNativeCompilation.gmk
++++ b/make/common/JdkNativeCompilation.gmk
+@@ -78,0 +79,5 @@
++# Static JDK images produce archives rather than shared library prerequisites.
++ifeq ($(STATIC_BUILD), true)
++  FindLib =
++  FindStaticLib =
++endif

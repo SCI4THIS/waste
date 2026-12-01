@@ -2,6 +2,7 @@
 #define WASTE_STDIO_H
 
 #include <waste/abi/availability.h>
+#include <waste/abi/limits.h>
 
 #include <stddef.h>
 #include <stdarg.h>
@@ -12,6 +13,7 @@
 typedef struct WasteFile FILE;
 
 #define EOF (-1)
+#define FILENAME_MAX WASTE_PATH_MAX_BYTES
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,6 +32,10 @@ int snprintf(char *, size_t, const char *, ...);
 int vsnprintf(char *, size_t, const char *, va_list);
 ptrdiff_t vaszprintf(char **, const char *, va_list);
 ptrdiff_t aszprintf(char **, const char *, ...);
+/* Preserve the old i32 exports for installed guests; new source uses the
+ * corrected 64-bit result ABI through separate symbols. */
+#define vfzprintf vfzprintf64
+#define vzprintf vzprintf64
 off64_t vfzprintf(FILE *, const char *, va_list);
 off64_t vzprintf(const char *, va_list);
 ptrdiff_t vsnzprintf(char *, size_t, const char *, va_list);
@@ -65,13 +71,28 @@ char *fgets(char *, int, FILE *);
 FILE *freopen(const char *, const char *, FILE *) WASTE_UNAVAILABLE("No WASTE runtime provider; declaration only, not a supported guest capability");
 int fclose(FILE *);
 int fflush(FILE *);
+#ifdef WASTE_SHARED_MEMORY_V1
+#define WASTE_STDIO_LOCKING
+#else
+#define WASTE_STDIO_LOCKING WASTE_UNAVAILABLE("Stream locking requires the shared-v1 guest profile")
+#endif
+void flockfile(FILE *) WASTE_STDIO_LOCKING;
+int ftrylockfile(FILE *) WASTE_STDIO_LOCKING;
+void funlockfile(FILE *) WASTE_STDIO_LOCKING;
+#undef WASTE_STDIO_LOCKING
 int setvbuf(FILE *, char *, int, size_t);
 void setbuf(FILE *, char *);
 int fpurge(FILE *);
 int fseek(FILE *, long, int);
+#if defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64
+#define fseeko fseeko64
+#define ftello ftello64
+#endif
 int fseeko(FILE *, off_t, int);
+int fseeko64(FILE *, off64_t, int);
 long ftell(FILE *);
 off_t ftello(FILE *);
+off64_t ftello64(FILE *);
 void rewind(FILE *);
 int getc(FILE *);
 int fgetc(FILE *);

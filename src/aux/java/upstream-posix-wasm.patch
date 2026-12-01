@@ -1,0 +1,22 @@
+--- a/conformance/interfaces/pthread_create/1-1.c
++++ b/conformance/interfaces/pthread_create/1-1.c
+@@ -22,7 +22,7 @@
+ 
+ static int pid;
+ 
+-static void *a_thread_func()
++static void *a_thread_func(void *unused PTS_ATTRIBUTE_UNUSED)
+ {
+ 	pid = getpid();
+ 
+--- a/conformance/interfaces/pthread_join/1-1.c
++++ b/conformance/interfaces/pthread_join/1-1.c
+@@ -24,7 +24,7 @@
+ 
+ static int end_exec;
+ 
+-static void *a_thread_func()
++static void *a_thread_func(void *unused PTS_ATTRIBUTE_UNUSED)
+ {
+ 	int i;
+ 

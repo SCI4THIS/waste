@@ -1,6 +1,7 @@
 /* string.c — String and memory operations for the WASTE guest libc. */
 
 #include "include/helper.h"
+#include "include/thread-local.h"
 
 u32 strlen(const char*s){return c_length(s);}
 u32 strnlen(const char*s,u32 n){u32 i=0;while(i<n&&s[i])i++;return i;}
@@ -45,14 +46,27 @@ char *strtok_r(char *text, const char *delimiters, char **saved) {
 }
 
 char *strtok(char *text, const char *delimiters) {
-  static char *saved;
+  static WASTE_LIBC_THREAD_LOCAL char *saved;
   return strtok_r(text, delimiters, &saved);
 }
 
 /* ---- Error/signal name formatting ---- */
 
+#ifdef WASTE_SHARED_MEMORY_V1
+_Thread_local char error_text[32];
+#else
 char error_text[32];
-char *number_text(const char*prefix,i32 number){u32 n=0;while(prefix[n]){error_text[n]=prefix[n];n++;}if(number<0){error_text[n++]='-';number=-number;}char digits[12];u32 d=0;do{digits[d++]=(char)('0'+number%10);number/=10;}while(number);while(d)error_text[n++]=digits[--d];error_text[n]=0;return error_text;}
+#endif
+char *number_text(const char *prefix,i32 number){
+  u32 magnitude=number<0?0u-(u32)number:(u32)number;
+  char digits[10];u32 count=0,n=0;
+  do{digits[count++]=(char)('0'+magnitude%10);magnitude/=10;}while(magnitude);
+  u32 prefix_limit=sizeof(error_text)-count-(number<0)-1;
+  while(n<prefix_limit&&prefix[n]){error_text[n]=prefix[n];n++;}
+  if(number<0)error_text[n++]='-';
+  while(count)error_text[n++]=digits[--count];
+  error_text[n]=0;return error_text;
+}
 static const char *error_message(i32 error){
   switch(error){
     case 1:return "Operation not permitted";

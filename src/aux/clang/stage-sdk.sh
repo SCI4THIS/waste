@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Stage upstream-owned portable/Wasm headers and the existing guest CRT.
+# Stage upstream-owned portable/Wasm headers and the guest CRT objects.
 set -euo pipefail
 CLANG_SDK_CMAKE="$1"
 CLANG_SDK_NATIVE="$(realpath -- "$2")"
 CLANG_SDK_CRT="$(realpath -- "$3")"
-CLANG_SDK_TEMPLATE="$(realpath -- "$4")"
-CLANG_SDK_OUTPUT="$(realpath -m -- "$5")"
-CLANG_SDK_LICENSE="$(realpath -- "$6")"
+CLANG_SDK_DSO_CRT="$(realpath -- "$4")"
+CLANG_SDK_TEMPLATE="$(realpath -- "$5")"
+CLANG_SDK_OUTPUT="$(realpath -m -- "$6")"
+CLANG_SDK_LICENSE="$(realpath -- "$7")"
 CLANG_SDK_REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
 case "$CLANG_SDK_OUTPUT" in
   "$CLANG_SDK_REPO"/build/*/sdk) ;;
@@ -30,6 +31,7 @@ mkdir -p "$CLANG_SDK_TEMP/usr/bin" "$CLANG_SDK_TEMP/usr/lib/waste/cc"
 sed "s|@RESOURCE_DIR@|$CLANG_SDK_RESOURCE|g" "$CLANG_SDK_TEMPLATE" > "$CLANG_SDK_TEMP/usr/bin/clang.cfg"
 chmod 644 "$CLANG_SDK_TEMP/usr/bin/clang.cfg"
 install -m 644 "$CLANG_SDK_CRT" "$CLANG_SDK_TEMP/usr/lib/waste/cc/crt1.o"
+install -m 644 "$CLANG_SDK_DSO_CRT" "$CLANG_SDK_TEMP/usr/lib/waste/cc/dso-crt.o"
 mkdir -p "$CLANG_SDK_TEMP/usr/share/licenses/clang"
 install -m 644 "$CLANG_SDK_LICENSE" "$CLANG_SDK_TEMP/usr/share/licenses/clang/LICENSE.TXT"
 rm -rf -- "$CLANG_SDK_OUTPUT"

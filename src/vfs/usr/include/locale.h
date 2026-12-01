@@ -38,12 +38,18 @@ struct lconv {
   char p_sign_posn, n_sign_posn;
 };
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 char *setlocale(int, const char *);
 const struct lconv *localeconv(void);
 locale_t newlocale(int, const char *, locale_t) WASTE_UNAVAILABLE("Package-owned gnulib API; not provided by WASTE guest libc");
 locale_t duplocale(locale_t) WASTE_UNAVAILABLE("Package-owned gnulib API; not provided by WASTE guest libc");
 void freelocale(locale_t) WASTE_UNAVAILABLE("Package-owned gnulib API; not provided by WASTE guest libc");
 locale_t uselocale(locale_t);
+#ifdef __cplusplus
+}
+#endif
 
 #define int_p_cs_precedes p_cs_precedes
 #define int_p_sign_posn p_sign_posn

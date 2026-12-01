@@ -1,0 +1,39 @@
+--- a/src/java.base/share/native/libjava/NativeLibraries.c
++++ b/src/java.base/share/native/libjava/NativeLibraries.c
+@@ -139,6 +139,11 @@
+             jniVersion = (*JNI_OnLoad)(jvm, NULL);
+         } else {
+             jniVersion = 0x00010001;
++#ifdef WASTE
++            // Statically linked WASTE libraries without an OnLoad hook are
++            // valid built-ins; there is no dynamic object to initialize.
++            if (isBuiltin) jniVersion = JNI_VERSION_1_8;
++#endif
+         }
+ 
+         cause = (*env)->ExceptionOccurred(env);
+@@ -283,6 +288,24 @@
+     // Strip SUFFIX
+     libName[strlen(libName)-suffixLen] = '\0';
+ 
++#ifdef WASTE
++    // All Java base native libraries are linked into the WASTE launcher.
++    // Mark these names built-in before the filesystem/dynamic-library path
++    // check, which cannot find host .so files in a Wasm guest.
++    static const char *const wasteBuiltins[] = {
++        "java", "jimage", "zip", "verify", "net", "nio",
++        "syslookup", "jli", "awt", "awt_headless", "fontmanager",
++        "freetype", "javajpeg", "lcms", "mlib_image"
++    };
++    for (size_t i = 0; i < sizeof(wasteBuiltins) / sizeof(wasteBuiltins[0]); i++) {
++        if (strcmp(libName, wasteBuiltins[i]) == 0) {
++            lib = JNU_NewStringPlatform(env, libName);
++            free(libName);
++            return lib;
++        }
++    }
++#endif
++
+     // Check for JNI_OnLoad_libname function
+     ret = findJniFunction(env, procHandle, libName, JNI_TRUE);
+     if (ret != NULL) {

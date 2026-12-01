@@ -1,0 +1,10 @@
+--- a/src/java.base/unix/native/libnio/ch/NativeThread.c
++++ b/src/java.base/unix/native/libnio/ch/NativeThread.c
+@@ -42,6 +42,8 @@
+   /* Also defined in net/bsd_close.c */
+   #define INTERRUPT_SIGNAL SIGIO
++#elif defined(WASTE_WASM)
++  #define INTERRUPT_SIGNAL SIGUSR1
+ #else
+   #error "missing platform-specific definition here"
+ #endif

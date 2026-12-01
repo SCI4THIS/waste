@@ -32,7 +32,7 @@ WASM_CC_FLAGS := --target=wasm32 -O2 -std=c11 -Wall -Wextra \
 	-I$(ENGINE_DIR) -I$(ENGINE_DIR)/lib/include -I$(WAST_GEN_DIR)
 
 # Engine core sources (platform-independent)
-ENGINE_SOURCES := $(ENGINE_DIR)/wasm/load.c \
+ENGINE_SOURCES := $(ENGINE_DIR)/wasm/load.c $(ENGINE_DIR)/thread_storage.c $(ENGINE_DIR)/thread_tls.c \
 	$(ENGINE_DIR)/vfs.c \
 	$(ENGINE_DIR)/source.c \
 	$(ENGINE_DIR)/wasm/opcode.c $(ENGINE_DIR)/wasm/encode.c \
@@ -72,6 +72,9 @@ ENGINE_HEADERS += ../vfs/usr/include/waste/abi/mman.h
 ENGINE_HEADERS += ../vfs/usr/include/waste/abi/fcntl.h
 ENGINE_HEADERS += ../vfs/usr/include/waste/abi/resource.h
 ENGINE_HEADERS += ../vfs/usr/include/waste/abi/posix.h
+ENGINE_HEADERS += ../vfs/usr/include/waste/abi/wait.h
+ENGINE_HEADERS += ../vfs/usr/include/waste/abi/credentials.h
+ENGINE_HEADERS += ../vfs/usr/include/waste/abi/message.h ../vfs/usr/include/waste/abi/io.h
 ENGINE_HEADERS += $(ENGINE_DIR)/lib/include/kernel.h \
 	$(ENGINE_DIR)/lib/include/select.h $(ENGINE_DIR)/lib/include/path.h
 
@@ -83,7 +86,7 @@ LIB_SHARED_SRC := ../aux/libc/runtime/string.c ../aux/libc/runtime/stdio.c \
 LIB_WASM_SRC := lib/stdlib.c lib/stdio.c lib/unistd.c
 
 # Object files
-ENGINE_OBJS := $(BUILD_DIR)/session.o $(BUILD_DIR)/process_driver.o $(BUILD_DIR)/guest_posix.o $(BUILD_DIR)/store.o $(BUILD_DIR)/checkpoint.o $(BUILD_DIR)/process.o $(BUILD_DIR)/kernel.o $(BUILD_DIR)/select.o $(BUILD_DIR)/path.o \
+ENGINE_OBJS := $(BUILD_DIR)/session.o $(BUILD_DIR)/process_driver.o $(BUILD_DIR)/thread_storage.o $(BUILD_DIR)/thread_tls.o $(BUILD_DIR)/guest_posix.o $(BUILD_DIR)/store.o $(BUILD_DIR)/checkpoint.o $(BUILD_DIR)/process.o $(BUILD_DIR)/kernel.o $(BUILD_DIR)/select.o $(BUILD_DIR)/path.o \
 	$(BUILD_DIR)/source.o $(BUILD_DIR)/vfs.o \
 	$(BUILD_DIR)/wasm_load.o \
 	$(BUILD_DIR)/wast_runner.o $(BUILD_DIR)/wasm_encode.o \
@@ -140,6 +143,14 @@ $(BUILD_DIR)/checkpoint.o: $(ENGINE_DIR)/checkpoint.c $(ENGINE_HEADERS)
 	clang $(WASM_CC_FLAGS) -c $< -o $@
 
 $(BUILD_DIR)/process.o: $(ENGINE_DIR)/process.c $(ENGINE_HEADERS)
+	mkdir -p $(BUILD_DIR)
+	clang $(WASM_CC_FLAGS) -c $< -o $@
+
+$(BUILD_DIR)/thread_storage.o: $(ENGINE_DIR)/thread_storage.c $(ENGINE_HEADERS)
+	mkdir -p $(BUILD_DIR)
+	clang $(WASM_CC_FLAGS) -c $< -o $@
+
+$(BUILD_DIR)/thread_tls.o: $(ENGINE_DIR)/thread_tls.c $(ENGINE_HEADERS)
 	mkdir -p $(BUILD_DIR)
 	clang $(WASM_CC_FLAGS) -c $< -o $@
 
@@ -292,6 +303,46 @@ wast-browser: gen $(WAST_WASM_TARGET)
 .PHONY: direct-start-probe
 direct-start-probe: gen $(BUILD_DIR)/direct-start-check.wasm
 
+# Same process/thread ownership checks with the browser allocator and C core.
+.PHONY: process-lifecycle-probe
+process-lifecycle-probe: gen $(BUILD_DIR)/process-lifecycle-check.wasm
+
+.PHONY: thread-lifecycle-probe thread-lifecycle-browser
+include $(ENGINE_DIR)/test/java-runtime/tls-context-fixtures.mk
+thread-lifecycle-probe: gen $(BUILD_DIR)/thread-lifecycle-check.wasm
+
+thread-lifecycle-browser: thread-lifecycle-probe embedding
+	node test/process-lifecycle.cjs "$(abspath $(BUILD_DIR)/thread-lifecycle-check.wasm)"
+	node test/embedding-browser.cjs "$(abspath $(BUILD_DIR)/embedding/embedding.html)" \
+		--thread-lifecycle="$(abspath $(BUILD_DIR)/thread-lifecycle-check.wasm)"
+
+$(BUILD_DIR)/thread-lifecycle-check.o: $(ENGINE_DIR)/test/thread-lifecycle.c \
+		$(ENGINE_DIR)/test/message-queue-fixture.h \
+		$(ENGINE_DIR)/test/io-result-fixture.h \
+		$(ENGINE_DIR)/test/late-tls-fixture.h \
+		$(ENGINE_DIR)/test/memory-probe-fixture.h \
+		$(ENGINE_DIR)/test/thread-info-fixture.h \
+		$(ENGINE_DIR)/test/java-runtime/spawn-fixture.h \
+		$(ENGINE_DIR)/test/thread-fixture.h $(ENGINE_DIR)/test/java-runtime/scalar-fixture.h $(JAVA_TLS_FIXTURE_HEADER) $(ENGINE_HEADERS)
+	mkdir -p $(BUILD_DIR)
+	clang $(WASM_CC_FLAGS) -I$(JAVA_TLS_FIXTURE_DIR) -c $< -o $@
+
+$(BUILD_DIR)/thread-lifecycle-check.wasm: $(BUILD_DIR)/thread-lifecycle-check.o $(ENGINE_OBJS) \
+		$(WASM_LIB_SHARED_O) $(WASM_LIB_WASM_O) $(WAST_TAB_WASM_O) $(WAST_LEX_WASM_O)
+	env LD_LIBRARY_PATH=$(WASM_LD_LIB) $(WASM_LD) --no-entry --export-memory \
+		--export=main --initial-memory=67108864 --max-memory=$(HTML_RUNTIME_MAX_MEMORY) \
+		-z stack-size=8388608 $^ -o $@
+
+$(BUILD_DIR)/process-lifecycle-check.o: $(ENGINE_DIR)/test/process-lifecycle.c $(ENGINE_HEADERS)
+	mkdir -p $(BUILD_DIR)
+	clang $(WASM_CC_FLAGS) -c $< -o $@
+
+$(BUILD_DIR)/process-lifecycle-check.wasm: $(BUILD_DIR)/process-lifecycle-check.o $(ENGINE_OBJS) \
+		$(WASM_LIB_SHARED_O) $(WASM_LIB_WASM_O) $(WAST_TAB_WASM_O) $(WAST_LEX_WASM_O)
+	env LD_LIBRARY_PATH=$(WASM_LD_LIB) $(WASM_LD) --no-entry --export-memory \
+		--export=main --initial-memory=67108864 --max-memory=$(HTML_RUNTIME_MAX_MEMORY) \
+		-z stack-size=8388608 $^ -o $@
+
 $(BUILD_DIR)/direct-start-check.o: ../cli-rt/test/direct-start.c $(ENGINE_HEADERS)
 	mkdir -p $(BUILD_DIR)
 	clang $(WASM_CC_FLAGS) -c $< -o $@
@@ -351,6 +402,7 @@ guest-sdk-install:
 
 guest-sdk-check:
 	$(PYTHON) tools/build-guest-sdk.py --audit
+	$(PYTHON) $(REPO_ROOT)/src/aux/libc/test/sdk/providers.py
 	$(PYTHON) $(REPO_ROOT)/src/aux/libc/test/sdk/check.py
 	$(PYTHON) tools/audit-guest-providers.py
 

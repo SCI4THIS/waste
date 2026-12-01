@@ -1,0 +1,5 @@
+--- a/src/hotspot/share/prims/nativeLookup.cpp
++++ b/src/hotspot/share/prims/nativeLookup.cpp
+@@ -158,1 +158,1 @@
+-      else               st->print("_%.5x", c);
++      else               st->print("_%05x", c);

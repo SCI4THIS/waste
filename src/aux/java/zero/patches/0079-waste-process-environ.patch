@@ -1,0 +1,12 @@
+--- a/src/java.base/unix/native/libjava/childproc.h
++++ b/src/java.base/unix/native/libjava/childproc.h
+@@ -31,6 +31,9 @@
+ #ifdef __APPLE__
+ #include <crt_externs.h>
+ #define environ (*_NSGetEnviron())
++#elif defined(WASTE)
++#include <waste/environment.h>
++#define environ (*waste_environ_location())
+ #else
+ /* This is one of the rare times it's more portable to declare an
+  * external symbol explicitly, rather than via a system header.

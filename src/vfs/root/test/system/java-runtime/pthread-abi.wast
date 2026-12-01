@@ -1,0 +1,22 @@
+;; Lifecycle imports have exact scalar signatures and require an application
+;; in the shared-v1 profile. A raw legacy sandbox cannot create threads.
+(module $closed
+  (import "waste_kernel" "thread_create_v1" (func $create (param i32 i32 i32) (result i32)))
+  (import "waste_kernel" "thread_join_v1" (func $join (param i64 i32) (result i32)))
+  (import "waste_kernel" "thread_detach_v1" (func $detach (param i64) (result i32)))
+  (memory 1)
+  (data (i32.const 64) "\88\77\66\55\44\33\22\11")
+  (func (export "create") (result i32) i32.const 0 i32.const 32 i32.const 64 call $create)
+  (func (export "join") (result i32) i64.const 1 i32.const 64 call $join)
+  (func (export "detach") (result i32) i64.const 1 call $detach)
+  (func (export "untouched") (result i64) i32.const 64 i64.load))
+(assert_return (invoke $closed "create") (i32.const -38))
+(assert_return (invoke $closed "join") (i32.const -38))
+(assert_return (invoke $closed "detach") (i32.const -38))
+(assert_return (invoke $closed "untouched") (i64.const 0x1122334455667788))
+(assert_unlinkable (module (import "waste_kernel" "thread_create_v1" (func (param i32 i64 i32) (result i32)))) "function import type mismatch")
+(assert_unlinkable (module (import "waste_kernel" "thread_create_v1" (func (param i32 i32 i32) (result i64)))) "function import type mismatch")
+(assert_unlinkable (module (import "waste_kernel" "thread_join_v1" (func (param i32 i32) (result i32)))) "function import type mismatch")
+(assert_unlinkable (module (import "waste_kernel" "thread_detach_v1" (func (param i32) (result i32)))) "function import type mismatch")
+(assert_unlinkable (module (import "waste_kernel" "thread_self_v1" (func (result i32)))) "function import type mismatch")
+(assert_unlinkable (module (import "waste_kernel" "thread_exit_v1" (func (param i64)))) "function import type mismatch")

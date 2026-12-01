@@ -163,8 +163,11 @@ See [the libc package notes](../src/aux/libc/README.md) and
 [system test instructions](../docs/system-tests.md).
 
 `src/aux/libc/sources.mk` supplies the ordered C helper list; Make adds
-`allocator.c`. There is one production library, with no static fixture profile
-or generated WAST concatenation. `tools/shared_libc.py` also serves Bash,
+`allocator.c`. Legacy and `shared-v1` memory profiles build from that same
+source list into separate object/output directories; neither is a static
+fixture or generated WAST concatenation. See
+[guest-memory-profiles.md](guest-memory-profiles.md) for typed runtime selection,
+matching provider paths and executable gates. `tools/shared_libc.py` also serves Bash,
 Coreutils and ncurses. SDK policy and generic Wasm inspection remain tools in
 `src/html-rt/tools`; SDK/sysroot tests live under `src/aux/libc/test/sdk`.
 Complete VFS installation before running tests that mount the source tree:
@@ -175,6 +178,32 @@ installations through their prerequisites.
 `make -C src/aux sysroot` stages the installed headers and CRT under
 `build/system-tests/guest-sdk/sysroot`. This compiler fixture is independent
 of building libc.
+
+Shared guest heap mutation uses a static mutex and private engine mutation
+scopes; see [guest threads](guest-threads.md#allocator-mutation-scopes). Enter
+the scope before attempting the lock, leave before contention waits, and
+unlock before the final leave. Internal allocator calls use unlocked helpers
+under one acquisition. Never disable host pumps/cancellation to protect a
+heap update: defer only peers in that process and caught handlers while other
+processes retain their scheduling share. Engine host-import roles reject
+blocking/nonlocal effects before invocation; direct atomic waits are checked
+at their scheduler boundary. Keep these roles immutable and extend the allowed
+set only for operations proven unable to block or escape the scope. Private
+ownership probes force pumps inside nested scopes, while compiled C/C++ heap
+stress keeps allocation expectations in canonical WAST.
+
+Stream state is shared by both libc profiles in `stdio-streams.c`; byte
+formatting stays in `stdio.c`. The shared profile adds recursive per-FILE locks,
+held across whole calls and blocking I/O. Use mutation scopes only for pure
+metadata/lock publication, never across descriptor I/O. The registry lock must
+not span allocation, guest callbacks or waiting for a stream. Global flush
+pins a snapshot, unlocks the registry, visits streams one at a time and unpins;
+close drops its base reference only after unlocking its unlinked FILE. This
+avoids freed traversal pointers and lock inversions while a stream suspends.
+Preserve the eager-output profile explicitly, reconcile input prefetch when
+seeking/telling and reject buffer configuration errors before replacing live
+storage. See [stream locking](guest-threads.md#stream-locking-and-buffering)
+for the profile and compiled concurrency gates.
 
 ## Browser File Transfer
 
@@ -264,13 +293,39 @@ previous mapping topology unchanged.
 Treat these states separately: a virtual page reserved but not mapped; a
 mapped page protected by `PROT_NONE`; an unmapped address; and a mapped file
 page whose backing file has since been truncated. The last case is a
-structured engine memory fault annotated for the process signal boundary; it
-is not a host signal and must not be converted into an ordinary out-of-range
-error. `fork` and checkpoints retain backing-page and alias identity, while
+structured engine memory fault annotated for the process signal boundary when
+access touches a whole page past current EOF. The valid prefix and final partial
+page remain accessible. This is not a host signal and must not be converted into
+an ordinary out-of-range error. `fork` and checkpoints retain backing-page and
+alias identity, while
 `execve` builds a replacement graph transactionally.
 
 Use the native lifecycle/checkpoint fixtures and the offline browser harness
 after changing any of these ownership or commit rules.
+
+Fixed replacement prepares region fragments, retained file records, incoming
+backing and page mappings before a nonallocating commit. Retire replaced backing
+and atomic/scalar interests only after preparation succeeds. Preserve outside
+fragments and fork peers. Keep addresses/lengths unsigned across the i32 ABI;
+the high bit is not an invalid pointer or negative size. Validate all protection
+bits before narrowing them. Publish anonymous PROT_NONE directly, rather than
+allocating a second permission transaction after publication. See
+[guest virtual memory](guest-virtual-memory.md) for the current profile and
+the separately compiled/executed Zero backend.
+
+Prepare private file copies and shared-file/anonymous page interests before
+publishing any region. Stage enlarged virtual page/protection tables separately;
+their old-page entries are borrowed until commit, so aborting a candidate must
+free only its metadata. Transfer incoming page entries and one retained inode
+only on success. Run outgoing shared-file writeback through a non-yielding,
+nonallocating commit hook after all fallible preparations. Invalidate old wait
+and result interests while their bytes are still live, then release old backing
+and publish all three metadata views. Same-inode replacement must hold its
+prepared page reference across old-page release. Inject allocation refusal in
+private/shared files, shared anonymous pages, same-inode reuse and table growth,
+and verify old bytes, dirty flags, references, permissions, pointers and extents
+before retry. Shared anonymous identity must exist before an untouched page is
+forked. A backing quota can require temporary headroom while old pages remain.
 
 Guest `posix_madvise` goes through shared libc to the process capsule's mapping
 metadata. Validate alignment, advice, rounded bounds and every mapped page;
@@ -286,6 +341,47 @@ capsule and check their captured observations in WAST. An exec'd WAST handler
 has no application engine bound to its capsule; directly importing memory
 does not give it process mapping ownership. The unchanged LLVM mapping-method
 fixture under `src/aux/clang/test/advice` demonstrates this boundary.
+
+Keep shared file backing in the inode through generic stable byte views with
+owned release hooks, independently of the creating store. Descriptor reads and
+snapshots publish overlapping valid file bytes from those views; descriptor
+writes refresh only their changed range. Synchronize before inode-data resize,
+zero discarded view bytes on shrink and refresh newly exposed bytes on growth.
+Do not let writes into a partial page's non-file tail grow the inode or reappear
+after regrowth. Detached namespace snapshots copy current content without
+copying view ownership. Private checks should verify page identity, original
+store teardown, snapshot isolation and charge return; compiled guest observers
+should compare descriptor/mapping bytes before explicit writeback in both
+runtimes. File ownership records cover rounded pages; check the accessed overlap
+against the page-rounded current EOF, including nonzero file offsets and empty
+files. Clamp writeback to existing file bytes and skip wholly absent pages,
+without touching them through a memory read. Retain cross-page output/write
+preservation checks and public child-SIGBUS/parent-reuse probes. See
+[the current mapping profile](guest-virtual-memory.md) for compiled-backend
+and live JVM file-heap/NIO acceptance.
+
+Give backing acquisition an explicit owned-reference contract, with one inode
+interest and separate temporary/bound-memory interests. A generic callback on
+release to the final owner can publish valid bytes and retire unused resident
+backing without a store cache. It may free the page, so perform no later page
+access in the release routine. Clear its borrowed inode context before inode
+destruction while external page interests survive. Verify final unmap, fork-peer
+retention, linked-file content, deleted-file charges and orphaned C interests in
+native sanitizers and the browser. Keep the session budget alive until every
+backing interest has retired.
+
+Fresh shared aliases reset non-file tails only at a nonallocating commit after
+their ownership records exist. Preserve existing shared dirty state throughout
+preparation; clearing a fresh alias's dirty flags would also clear its peer's
+dirty page. Inject every metadata/registration allocation failure, compare the
+old bytes and topology, then retry in the same process. Private aliases use
+their own zeroed tail and must not reset shared non-file bytes.
+
+Check write admission at `mmap` and `mprotect`, rather than at shared-page
+writeback: a read-only alias can observe backing dirtied by a writable alias,
+and must still synchronize or unmap successfully. Exercise that case after
+descriptor close, together with refusal to add write permission to the
+read-only shared mapping.
 
 ## Deterministic WAST Command Framing
 
@@ -320,6 +416,29 @@ Release a failed command's retained parse after the dispatch loop finishes
 reading it. A module-processing callback must not free the script whose groups
 its caller is iterating. Keep engines from failed starts alive through store
 teardown when imported tables may contain their funcrefs.
+
+## Fatal command results and stopped-process reclamation
+
+Keep guest traps/signals separate from host termination. A successful public
+session-step call can still produce a terminal trap; callers inspect the
+result state and its optional guest signal. Preserve the signal for annotated
+traps as well as ordinary signal termination, without inventing a signal for
+an unannotated Wasm trap. Keep owned diagnostics/output available until session
+destruction and prove a fresh command can run after failure.
+
+Stop all guest threads and cancel waits before host-side reclamation. Reaping a
+killed/exited process or discarding a stopped capsule must never run its guest
+destructors in the parent/host context. Spawn abort must stop its unpublished
+candidate before releasing libraries. Normal guest exit owns registered
+finalization before the kernel stops it; retain separate C/C++ DSO compatibility
+checks so suppressing post-stop callbacks cannot hide lost normal finalizers.
+
+Test actual JVM failure/reuse through both the browser command consumer and a
+native public-API host process. Separate CLI launches alone do not establish
+same-host reuse. Pair host allocation refusal with a successful fresh session
+after every injected failure and check all tracked interests retire. See
+[Java failure containment](guest-java-failures.md) for the native/browser
+matrix, artifact audit and the boundary for genuine native host faults.
 
 ## Process-Continuation Diagnostics
 
@@ -665,6 +784,25 @@ on every return. A yielded constructor
 cannot resume a loader C activation that has already returned; do not report a
 cooperative timeslice as `dlopen` failure. Verify through the installed browser
 batch runner, which enables the pump, as well as direct engine calls.
+
+Publish a DSO's namespace and stable loaded-library slot before invoking
+exported relocation/constructor hooks. Callback admission must see a live owner,
+not a special unchecked constructor exception. Validate hook signatures before
+publication. Preserve the caller's complete relocation context across nested
+loads, and resolve the requested path's handle after a constructor loads a
+child. Final close/fork/checkpoint must reject an initializing owner.
+
+A failed exported hook can already have registered callbacks or loaded other
+modules. Retain its code, store the first failure on the image and propagate
+process termination; do not return an ordinary NULL and free its code. Skip
+failed/incomplete teardown, and reject later execution/initialization of that
+image. Recoverable errors before publication must clear references written to
+imported tables before disposing a partial instance. Preserve the distinct
+Wasm trap-instance retention contract. Exercise every allocation along this
+path: several failures occur after active element installation. The compiled
+`test-java-constructor-keys` gate checks actual constructors and separate
+trap/wait/exit/nested-trap outputs in native and browser C runtimes; its positive
+stream alone cannot establish failed-hook ownership.
 
 Exec bootstrap must find the process-local libc through the loaded-library
 catalogue before using legacy `env` fallback. Reset the allocator beyond the
@@ -1072,6 +1210,15 @@ scope before the outer checkpoint restores its mask. Verify jumps after sleep,
 out of handlers, with newly unblocked pending signals, and after fork using
 actual compiled C/C++ observations.
 
+Synchronous callbacks can also originate at an opcode checkpoint or an atomic
+wait hook. Set the context's PC before those callbacks and pass their nonlocal
+results through the same owning-frame check as call opcodes. A matching restore
+continues after the saved setjmp instruction; an unmatched frame propagates the
+result normally. Retire any abandoned native word interest before another wait
+can reuse that thread. Test both a forced opcode checkpoint and delivery from
+the wait hook, followed by a timeout-zero instruction that proves the old
+registration is gone.
+
 Link actual LLVM crash recovery against the complete Support/C++ archives;
 compiled jumps alone do not establish this integration. Check disabled/enabled
 and nested contexts, explicit Process::Exit, caught guest signals, reverse
@@ -1109,7 +1256,291 @@ across the yield, or infer the blocked operation in JavaScript.  The POSIX
 runtime should attach an explicit wait reason, stable handles, deadline, and
 cancellation generation as described by the active `select`/`pselect` plan.
 
+## Atomic instructions and waits
+
+Preserve Wasm memory sharedness independently of POSIX shared-page flags.
+Validate exact natural atomic alignment and strict memory import types; do not
+relax sharedness to make a legacy provider link. Atomic load/store/RMW may use
+unshared memory. Wait on unshared memory traps even for a mismatch/zero timeout;
+notify validates the access and returns zero there. Packed compare-exchange
+truncates the expected value as well as the replacement to the access width.
+Use the [threads specification](https://webassembly.github.io/threads/core/exec/instructions.html)
+and compiler-emitted bytes as independent checks on encoder/executor agreement.
+
+On the single worker, complete each atomic instruction through the ordinary
+protected page accessors between scheduler checkpoints. Keep comparison and
+registration indivisible. Pending wait completion belongs to its original
+thread; on resume consume the stored notification/timeout without comparing
+the word again. Expire timed waiters before counting notifications. Match
+copied memory/backing identity plus offset without holding a page reference
+that would alter copy-on-write behavior. Invalidate borrowed memory interests
+before unmap, backing replacement, permission loss or release. Clear waits on
+thread/process completion, exec and teardown before any identities can be
+reused. A future parallel backend must serialize ordinary, atomic, bulk, host
+and growth access paths together.
+
+Aggregate finite atomic deadlines with existing syscall/alarm deadlines and
+expose the ordinary host timer boundary. Keep internal wait reasons separate
+from external packets; an infinite wait with no runnable peer or external
+source must produce the explicit scheduler diagnostic. Reject blocking
+synchronous callbacks and active-wait checkpoint capture/restore before
+changing existing state. A synchronous callback naming a suspended thread's
+word is a new invocation: immediate mismatch/expiry may succeed, but must not
+consume the outer invocation's completion.
+
+The [versioned libc word wait ABI](word-waits.md) shares this queue. Retain the
+absolute deadline and selected clock across retries; recompute realtime
+remaining time from its own callback rather than retaining one monotonic
+translation. An unavailable clock completes explicitly. Let the resumed
+import claim an eligible signal and deliver its handler before returning
+EINTR; scheduler readiness scans must not consume signals for an evaluator
+they have not selected. Suppress generic opcode signal delivery while that
+import owns the pending decision. These are negative-error primitives without
+errno changes, not pthread cancellation points or full pthread conformance.
+
+`atomic-memory.wast` owns the portable expectations for all 67 standard atomic
+instructions, narrow values, malformed encodings, memory types and wait
+outcomes. Run it natively and through the actual offline Bash page. The private
+`thread-lifecycle` C probe adds controlled queue races, mapping lifetime and
+deadline/capability checks in both runtimes. `make -C src/cli-rt atomic-reference`
+encodes the first canonical module with WASTE and replays its authored integer
+assertions in V8, checking opcode agreement independently of the interpreter.
+`make -C src/aux test-java-abi` adds the actual Clang/LLD C11 atomic executable
+and canonical observation file; its `atomic-browser.json` scenario runs the
+same bytes in the production worker. Matched provider artifacts have their
+separate [memory-profile gate](guest-memory-profiles.md). Threaded C/C++
+publication and TLS require further acceptance.
+Use the separate [native TLS template gate](guest-tls.md) to verify actual
+linker initialization in compiled C and C++ modules before implementing
+automatic per-module thread storage. A successful ordinary TLS DSO link may
+hide its metadata/initializer; explicit exports and runtime observations are
+required.
+
+## Resumable scalar-call ownership
+
+For a stateful dynamic call import, validate the actual guest table type and
+copy every wire descriptor/value before entering guest code. Retain caller and
+target code independently of later edits to the table slot. Key saved requests
+by caller engine, evaluator depth and a monotonic activation token; a loop can
+reach the same import at the same depth with a different request. Preserve
+tokens in continuations and thread contexts, retire terminal/abandoned tokens
+and prune their owned requests after ordinary C returns. Fatal process stops
+must mark a record with a live C activation for later retirement rather than
+freeing memory still used by the returning import.
+
+Captured result addresses need mapping identity as well as a final writable
+range check. Unmapping/replacement must invalidate a pending result even if a
+new mapping covers the same address. Preserve identity through copy-on-write
+and pure permission changes. Fork copies only caller records, remaps both
+engine references and leaves the parent's spare pool behind. Warm request
+storage can be cached after clearing code interests; inject allocation failure
+to prove valid warmed admission reaches a real wait without allocating.
+See [the scalar-call contract](guest-scalar-calls.md).
+
+Keep unsupported arity controls in a separate module when the loader validates
+every body eagerly. Export and inspect the compiled oversized signature:
+`noinline` alone does not stop compiler elimination of unused parameters.
+Check both positive boundary execution and rejection above it before argument
+frame writes; keep parser, typed-block metadata, validator and executor bounds
+consistent.
+
 ## Process continuation and scheduling
+
+Keep invocation state in engine-owned thread records, separate from process
+images, libraries and address-space metadata. Use the selected thread accessor
+for pending results and wait/entry state. Each kernel context owns its syscall
+wait and signal-mask/delivery scope; dispositions, process-pending signals and
+alarms retain process ownership. Readiness scans may temporarily select a kernel
+context, but must restore it before committing an evaluator graph switch.
+Rotate processes before their thread cursors, and aggregate deadlines across
+all contexts without changing selection. Destroy inactive evaluator states
+before their borrowed provider engines. Fork copies only the calling thread,
+starts without an inherited external wait and preserves explicit imported-memory
+aliases separately.
+
+Exchange module evaluator ownership only after ordinary C returns; reject a
+switch while any provider still has live calls. Preallocate graph slots at
+thread admission and provider growth, including dynamic loading. Do not copy
+ordinary mutable globals: save/restore only explicitly identified, checked
+compiler stack aliases and each module's explicitly identified TLS base. Save
+all module bases before restoring any target values, including explicit aliases.
+Prepared admission requires one binding per distinct TLS global; a new alias
+can copy existing per-thread contexts, while an independent template requires
+storage/init for every peer before publication. Keep non-local-jump tokens unique across contexts.
+Check all dormant thread states before unloading a provider. A completed thread
+entry retains its return value for lifecycle handling while siblings continue.
+Live imports may admit a thread or reap an inactive completed thread without
+switching the selected evaluator. Keep join claims in copied TIDs, reject cycles
+before publishing an edge, and release a departing joiner's claim. Consume
+explicit thread exit only after C returns, then discard that thread's frames;
+never retry the nonreturning import. Reap detached records only after another
+context is selected. Stop every sibling on application return or a fatal process
+action. These mechanisms support lifecycle operations; complete TLS lifetime,
+synchronization and remaining exec/startup
+interactions remain open. Engine-owned arenas provide checked stack/TLS allocation.
+
+Automatic secondary-thread creation must leave the creator's live context
+untouched. Discover and validate linker TLS metadata before admission, retain a
+private initialization plan and run it on the candidate evaluator through normal
+driver yields. Return the handle only after all templates complete. Restrict
+initializer effects so failure can discard the arena without rolling back
+shared process writes. Pin every plan owner until commit, including completed
+entries. Keep concurrent creators' results separate; creator removal, exec and
+teardown must release unpublished candidates. Defer caught handlers until the
+phase completes while preserving fatal signal and host cancellation checks.
+
+Prepare a shared-v1 image's main TLS before running startup consumers. Defer
+preloaded constructors, validate all template owners, and rebind only explicit
+imports of the resource provider's temporary stack to the executable's stack
+global. Reserve an owned guarded main arena before startup publication; run its
+templates through normal driver pump/resume before the startup hook, libc
+bootstrap, DSO constructors and CRT entry. Keep the same path after exec, and
+route post-commit initialization failures through process completion instead of
+returning through a discarded caller. Metadata failure at fresh startup must
+restore its empty store/kernel. Arbitrary Wasm start functions and yielding
+hooks/constructors still need their own resumable loader contract.
+
+The public shared-v1 lifecycle uses a CRT trampoline over the ordinary typed
+indirect-call path. Check the actual routine type and process memory/control,
+pin its provider before activation, and set detached state before scheduling.
+Keep output preparation before publication/join consumption. Capture worker
+return values independently of host application result buffers; process entries
+often discard Wasm results while pthread join still needs a pointer value.
+Use libc's per-module TLS errno slot for every selected thread, including host
+syscall error helpers. Pthread APIs return their error numbers without changing
+errno. See [guest-threads.md](guest-threads.md); broader libc mutation/locking
+and cancellation/destructor paths remain separate acceptance work.
+
+Keep [thread finalization](guest-thread-finalization.md) in the driver, before
+join publication or detached stack/TLS reclamation. Save the routine result
+separately from the dispatcher's void result. Discard the ended invocation only
+after C returns, preserving TLS and storage while cleanup yields through normal
+evaluator calls. A sole thread can hold provider frames without scheduler slots;
+check and clear that whole process graph too. Fork must copy the phase/result,
+including a provider dispatcher with no root invocation frame. Exec and whole-
+process stops abandon the old phase. A new CRT alone cannot finalize existing
+thread trampolines. Keep callback code lifetime separate from registry/value
+lifetime; the engine dispatcher does not implement pthread key iterations.
+
+Use one cancellation-delivery predicate across explicit tests, word/descriptor
+waits, join and scheduler readiness. A selected explicit exit, an acted-on
+request or an active dispatcher already owns the termination result; new
+requests must not recursively exit from cleanup. Clear pending/wait interests
+only after dispatcher preflight succeeds. Destruction starts with cancellation
+disabled and the runtime's deferred-only type; accepted explicit/canceled exit
+requests disable cancellation immediately. Preserve failed-preflight inputs. Test normal return with disabled pending cancellation as well as
+explicit/canceled exit, and queue new requests while each destructor stage is
+actually waiting. Include a stale-bit private probe and invalid-SP rollback.
+
+Distinguish an operation's cancellation admission from its resource commit.
+After a semaphore token, completed join or new descriptor is committed, return
+success to its caller before delivering a later request. Otherwise cancellation
+can hide ownership and leak the consumed resource. Keep pre-commit cancellation
+checks live; stage exact post-commit request hooks and require either caller-owned
+success or a rolled-back resource. The
+[handoff audit](java-cancellation-audit.md#committed-resource-handoff) restores
+the former late checks as a negative control. Similarly, each recursive FILE
+lock level and temporary formatter buffer needs its own cleanup ownership when
+nested stream I/O reaches a cancellation point. Check locks from a different
+thread after join and compare quiescent live allocations; a recursive try-lock
+from the canceled owner's own cleanup cannot detect a retained outer level.
+
+
+Keep [key definitions](guest-pthread-keys.md) stable while captured destructors
+run outside the registry lock. Retire a deleted definition until its last
+invocation returns; reserve that capacity separately from the advertised live
+key limit. Tag TLS values with opaque generations so slot reuse needs no walk
+through peer TLS. Repair a fork child's orphan borrows using process-resident
+metadata and the calling thread's TLS interest, never pointers into discarded
+peer stacks. Repair before new callback admission and public close. Sample
+PID after entering the mutation scope: a caught handler can fork between an
+earlier sample and entry. Keep the scope's getpid operation read-only.
+
+Retain imported code addresses as well as ordinary linked calls. A PIC module
+can take a function's address solely through `GOT.func`, without a function
+import or a table import of its own. Capture the resolved process-table slot
+independently of the mutable GOT global, and resolve its owner through fork
+bindings before allowing final unload. Test the actual imported-address object;
+a source prototype alone does not prove what Clang/LLD emitted.
+
+When an evaluator frame uses separately allocated operand and control buffers,
+test each owned pointer before allocating its replacement. One successful
+allocation does not imply that its partner succeeded. Inject failure at every
+first-dispatch allocation, retry in the same store and verify tracked ownership
+through teardown; a success-only execution misses the overwrite leak and null
+partner on partial allocation.
+
+The private thread gate compiles actual C/C++ TLS/stack inputs into one shared
+generated header consumed by both C runtimes. Keep these ownership checks on
+the real emitted frames, rather than replacing compiler output with hand-written
+stack operations alone. See [guest-tls.md](guest-tls.md). Multi-context snapshots
+remain unsupported until capture/restore includes every dormant evaluator and
+thread lifecycle record; reject before changing the old snapshot or live graph.
+Arena metadata also needs explicit snapshot ownership. Prepare backing and VM
+metadata together without retaining existing pages merely to stage the change;
+extra references could change COW or word-wait identities. Keep VMAs ordered,
+precommit/charge stack and TLS pages, and leave guards unbacked. Release only
+after evaluator teardown, invalidate old waits before address reuse and compact
+split VMAs without allocating during reaping. Check ABI stack-pointer writes
+before publication so a large decrement cannot jump over a guard.
+
+Prepare replacement exec region arrays separately, including resident DSO
+ranges, before touching the original memory access callback or reservations.
+Commit only after C returns and all allocation/layout checks succeed. At that
+boundary cancel every kernel wait, destroy old inactive evaluator graphs and
+collapse both thread lists to the caller. A heap caller must move safely into
+the embedded slots even if the old initial thread has exited. Transfer its
+existing budget charge rather than reserving another slot; release only the
+discarded siblings' charges. Preserve its TID/mask, the next-TID cursor and the
+process alarm. Apply close-on-exec and signal-disposition effects only after
+successful preparation. Use the same rule for Wasm images and WAST handlers;
+validate pending results on the selected caller.
+
+Prepare replacement dependencies in a fresh process-owned module registry and
+resource provider, using a private kernel view. Restore the original selected
+process after every loader return, including allocation failures. A candidate
+image (or pending WAST request) owns that preparation until disposal or commit;
+never expose its registrations through the old namespace. Publish the complete
+prepared namespace only after final layout validation. Rebind its memory access
+contexts to the stable committed capsule. Defer library constructors until the
+new libc allocator/environment/stdio have been initialized, and publish driver
+selection before initialization can fault. WAST replacement needs an owned
+temporary runtime image for that same initialization; release it afterward.
+Wasm start functions and optional startup hooks still execute during preflight;
+this memory/namespace isolation does not promise rollback of their external I/O.
+
+Forked namespace registries copy names and retain canonical engine instances,
+their source root and parent call-binding storage. Instance retention is distinct
+from the immutable-code reference count used by evaluator clones. Roll back every
+partial retain on admission failure. Resolve child imports through its cloned
+graph, and remove inherited registrations only from that child's namespace on
+dlclose. Check all process registries and live graphs during checkpoint capture.
+Publish the next PID only after fork admission succeeds, reject exhausted IDs
+without recycling and preserve the caller's output parameter on failure.
+
+`make -C src/cli-rt process-lifecycle` runs private kernel/thread/evaluator
+ownership checks under ASan/UBSan, including actual linked Wasm calls. Build the
+same C probe with `make -C src/html-rt process-lifecycle-probe` and run
+`node src/html-rt/test/process-lifecycle.cjs`. Follow shared changes with the
+continuation/checkpoint/session gates and actual offline browser acceptance.
+
+`make -C src/cli-rt thread-lifecycle` adds live-admission/join/exit and controlled
+CPU-bound fairness and threaded exec checks, plus allocation injection at every
+admission/provider slot-growth and image-region commit allocation. The latter's
+wrappers are private native test support;
+they track only allocations inside the selected operation and verify complete
+release and same-store recovery. Build the portable lifecycle cases with
+`make -C src/html-rt thread-lifecycle-probe`, then pass
+`build/html-rt/thread-lifecycle-check.wasm` to the same Node probe runner.
+
+Attach a session thread budget once to its existing records; repeated attachment
+must not charge again. A newly published record owns its reservation and releases
+it on destruction, including failure rollback. Keep completed joinable records
+and zombie child initial records charged until their actual reaping boundary.
+Fresh-store startup rollback replaces the root charge rather than losing or
+duplicating it. Leave page/file charges on backing objects. Host ABI extensions
+use additional configuration/query methods and versioned Wasm reserved fields
+so existing native record layouts and ABI 1.0 wire behavior stay compatible.
 
 Fork captures the parent evaluator/provider graph, clones process-private
 state, and resumes the parent with the child PID immediately. The child starts
@@ -1152,6 +1583,18 @@ preserve enough decoded information for validation to reject invalid modules
 before execution.
 
 ## Browser Packaging
+
+Keep extracted archive members as byte views over the decoded tar buffer.
+Creating another Blob for every file can exhaust Chromium's Blob quota once
+the installed Java image is included, even when extraction and Node worker
+checks succeed. Return an owned copy from binary reads so transfer/mutation
+cannot alter future boot inputs. Execute installed frontend script text as
+inline classic scripts; preserve order and report execution errors without a
+second Blob for large font scripts. Check this boundary with
+`node src/html-rt/test/vfs-tar-loader.cjs` under its quota fixture and with the
+actual offline page. A page startup timeout should record JavaScript exceptions
+and failed network requests so a packaging/resource failure is distinguishable
+from a guest failure.
 
 Generate browser pages by embedding the exact C-engine Wasm and original WAST
 or application source.  The worker instantiates the engine, copies source into
@@ -1876,6 +2319,66 @@ an ASan use-after-free when a replacement program inherited a destructor from
 its freed predecessor. Explicit DSO tokens do not prove automatic dlclose
 finalization, concurrent registration or buffered stream flushing.
 
+For process atexit callbacks, keep their code lease until invocation returns.
+Removing a pending registration is not the end of its code lifetime. Publish
+claimed nodes on an owner-tagged running list so fork can discard a vanished
+peer's lease without following its stack; preserve the survivor's active nodes.
+Repair the allocator before freeing abandoned nodes and keep list mutation
+separate from allocation/callback execution. The compiled exit-pin gate covers
+pending inheritance, a waiting peer callback and close after drain; broader
+registration/fork admission windows remain separate work. See
+[process callback ownership](guest-callback-lifetimes.md#process-atexit-integration).
+
+For static finalization that can exit or be canceled inside a callback,
+retire its owner-tagged running nodes at common thread-finalizer entry, after
+the driver has discarded the abandoned evaluator frames. Release every
+recursive dispatch-lock interest before user cleanup runs. Reuse existing
+ownership metadata instead of allocating a cleanup record/lease: the callback
+pool may already be full. Bind the common finalizer only for a nonempty drain,
+outside mutation, then rescan pending work to preserve LIFO order. Do not
+replace private custom dispatcher contracts. A cleanup that itself drains the
+remaining static registrations and a bare-thread nested exit catch orphaned
+locks, leaked interests and missing initial binding.
+
+For scoped static destruction, retain both actual callback code and the
+module home. A DSO-local plain-atexit adapter should pass the typed callback
+directly to the registrar; hiding it in a wrapper argument prevents the code
+lease from seeing a foreign provider. Separate unpublished, pending and
+running interests: only published pending work with an exact CRT home and
+valid teardown can be drained by close. Claim inside the registry mutation
+scope before invocation, so a callback executing in foreign code still keeps
+its home alive. Permit reentrant registration only while its home hook is
+still draining, including the serialized process finalizer if another close
+waits on it. Check for remaining leases after the hook and fail the image
+without freeing code/data if the declared hook did not drain them. Reacquire
+library metadata after every guest hook or dependency teardown that may grow
+the loader vector. `test-java-dso-profile` checks separate code/home DSOs,
+overlapping drains, rejected registrars and complete lease-pool recovery.
+
+Serialize provisional exit-node allocation, key creation and termination
+callback retain/publication against fork with a shared guest admission mutex;
+short mutation scopes
+cannot cover an allocating retain import. Keep that mutex out of callback
+invocation and dispatch-lock acquisition. Include post-callback retirement/free
+in the same snapshot boundary. The fork parent releases it even on failure;
+the child repairs the allocator and exit registry before releasing its inherited
+ownership. A staged gate can stop exactly before publication and observe the
+fork thread's real mutex waiter count. After releasing the gate, require the
+child to execute the copied callback and recover the full lease pool. Removing
+only admission locking gives a useful negative control: a missing callback
+and orphaned code leases. The seven schedules include both halves of paired
+once cleanup, with process/key retention and peer TLS/cleanup discard checked
+separately. See `test-java-callback-fork-schedules` and its browser companion.
+
+Do not hold that mutex across a kernel wait for once initialization: an active
+initializer may need to register nested cleanup before it can drain. The
+read-only `once_owned_v1` query identifies the caller's existing protection.
+Callback admission returns a stack token for mutex ownership or once protection;
+release uses that token. It never treats a peer's active initializer as caller
+protection. The engine lifecycle checks validate arity, profile, nonmutation
+and caller identity, while an always-mutex staged provider must reproduce the
+nested-once/fork deadlock under the same deadline that production completes.
+
 Audit the actual formatter provider before replacing a missing C++ stream.
 The guest narrow `snprintf` currently lacks floating conversions, and LLVM's
 raw double stream uses exponent formatting. Neither reproduces Mustache's
@@ -2041,6 +2544,16 @@ Memory/table and kernel imports remain runtime bindings. Installation checks
 actual provider signatures and serializes VFS publication; it does not require
 stored source hashes or package approval reports. Generic SDK, ABI and VFS
 Python helpers remain shared infrastructure.
+
+Unresolved-import links can make Autoconf falsely detect absent functions.
+Record truthful cross answers in the owning package's `config.site` and select
+actual Gnulib replacements. Keep package-owned declarations, such as Coreutils'
+`memrchr`, in private headers rather than exposing an unsupported public libc
+API. The forced compatibility header must remain macro-only: declarations in
+it contaminate Gnulib's preprocessor-based warning-flag extraction. Preserve
+SDK large-file aliases when Gnulib undefines its own replacement macros; the
+two redirections have different owners. Verify a fresh stage/configure/build,
+not only cached objects, before accepting corresponding-source generation.
 
 Install commands as extensionless `/usr/bin/NAME` files; `/bin` resolves to
 `/usr/bin`. Keep the engine-owned `wat` and `wast` handlers. Packaging reads the
@@ -2326,9 +2839,11 @@ WAST does not remove the need to test private state or the browser boundary:
 
 Keep private NULL/overflow guards, raw readiness bits, injected credentials or
 clocks, object/reference identity and independent-kernel checks even where
-guest calls cover corresponding visible effects. Direct mapping reads reject
-ranges beyond EOF; ordinary POSIX reads may return partial bytes. Preserve
-these distinct contracts. [Retained kernel checks](posix-kernel-retained-coverage.md)
+guest calls cover corresponding visible effects. Exact file-input reads through
+`posix_kernel_file_read_at` reject byte ranges beyond EOF; ordinary POSIX reads
+may return partial bytes, while mapped memory exposes the final partial page.
+Preserve these distinct contracts.
+[Retained kernel checks](posix-kernel-retained-coverage.md)
 and the compiler/private boundaries above retain these distinct contracts.
 
 Tests must call the production implementation to establish its coverage. The
@@ -2679,6 +3194,15 @@ data and EOF retain their ordinary behavior. Free scratch input before invoking
 the callback and revalidate the guest buffer on SA_RESTART. SELECT/pselect return
 EINTR even when SA_RESTART is set.
 
+Claim an interrupted signal together with its effective entry mask before
+cancelling the wait. Cancellation restores pselect's caller mask; handler entry
+must still use the copied temporary mask plus its action/self mask. Pass this
+scope explicitly with the consumed delivery rather than leaving temporary state
+for a later nested callback to discover. Test distinct original, temporary and
+action bits across all four words: a fixture whose original mask contains only
+the handler's own bit cannot distinguish premature restoration from correct
+handler entry. Check both already-pending and post-yield delivery.
+
 Compiled C function pointers identify shared table slots, not function indices.
 Resolve the slot's owning process instance and validate `(i32) -> ()` before
 invocation. Table-free legacy WAT probes retain their local function-index ABI
@@ -2860,3 +3384,375 @@ Indexed reference encodings must also leave disjoint ranges for real nullable
 and non-null references, parser-only recursive fixups and validation bottom;
 check high GC indices and typed function references after widening the type
 capacity. Resource limits do not make otherwise valid Wasm malformed.
+
+## Named-handle dependency lookup
+
+For named-handle `dlsym`, walk the retained dynamic dependency graph in
+breadth-first import order rather than registry/load order or recursive depth
+order. Mark stable library slots when enqueueing, so diamonds do not duplicate
+work and malformed cycles stay bounded. Keep local dependencies in the handle
+scope without leaking unrelated global modules. Reuse the ordinary typed
+function/data resolver and preserve output on failure; do not manufacture new
+lifetime interests for a lookup. Public compiled graphs should distinguish
+direct from deeper definitions, equal-depth order, data relocation, pointer
+identity, fork isolation and last-reference unload/reload in both libc profiles.
+Retain corrupt-count/edge and full-worklist guards in private C probes. Cyclic
+load admission and relocation interposition remain separate requirements.
+
+Keep declared search dependencies separate from additional retained symbol
+providers. Freeze `scope_dependency_count` from the prepared source graph before
+binding; never derive it from the total retained count after a constructor
+resumes, because binding may already have appended provider interests. Lookup,
+relocation traversal and promotion follow the prefix; rollback and retirement
+release the entire array. Validate the prefix against the total count, preserve
+both across fork, and test named-handle isolation before and after closing the
+interposed provider's user handle.
+
+Global reopen promotes the retained group without adding dependency references.
+Validate every edge before committing any flag or acquiring the new user
+reference. For fresh runtime loads, keep dependencies local and preserve global
+intent across yields until the parent finishes initialization. An unpublished
+failure must not promote a previously local provider. Publish owned dependency
+edges before invoking constructors so an explicit self-reopen sees its whole
+group. Prepared executable namespaces commit their isolated startup group after
+relocation. Exercise sticky visibility, child-only promotion, diamond lifetimes,
+failed parent loads and constructor self-reopen in both libc profiles.
+
+Track global publication order separately from physical module registration:
+providers load before their importer, but a new global group searches its root
+before breadth-first dependencies. Append only previously local members and
+preserve ranks of earlier global owners. Validate graph and rank capacity
+before changing either visibility or references; copy ranks privately across
+fork and clear them at retirement. Default/main lookup must still discover
+published registry members so an importer retained during yielding provider
+teardown cannot reappear after unpublication. Keep startup/runtime providers
+ahead of dynamic groups. Verify conflicting definitions with a native reference
+using the same provider source in fresh processes; avoid inferring guest
+retirement from host `RTLD_DEFAULT` calls that may retain providers.
+
+Use the same ordered process-scope traversal for PIC GOT bindings. After globals,
+search the consumer and its retained dependencies breadth-first; never use an
+unfiltered registry scan that exposes unrelated local modules. Bind hidden/local
+self definitions before globals, but reject foreign hidden/local/undefined
+definitions. Validate the selected export's kind, address width, mutability, TLS
+class and relocation overflow before acquiring a provider interest. Retain actual
+code owners as well as data owners, deduplicate dependency references and let
+unpublished-load rollback release them. Promotion changes future bindings, not
+already published GOT entries. Test pointer identity, user-handle close, fork,
+failure and direct-versus-deep conflicts with real PIC output. Explicit default
+visibility is necessary to test self GOT interposition when Wasm Clang defaults
+definitions to hidden/module-relative code. Whole-group staging and forward
+parent/sibling bindings are distinct requirements from this consumer scope walk.
+
+For group preparation, inspect the selected linker's actual `dylink.0` NEEDED
+names; do not infer them from SONAME. The pinned Wasm LLD records shared-input
+basenames. Capture new source bytes and discover the bounded graph before
+constructors, order declared dependencies before additional named imports and
+deduplicate resolved paths. Parse all metadata subsections regardless of order;
+memory info is optional. Reject malformed lengths, names and alignment
+exponents before hooks. Separate dependency search edges from explicit Wasm
+imports that need an instantiated provider. In a declared cycle, materialize
+outside dependencies first, then follow explicit import constraints within the
+cycle. Reject a cycle of explicit instance imports before linking. Snapshot
+ownership must survive explicit loader yields,
+cancellation and teardown; keep each C call's temporary reference separate from
+transaction references. Clear the borrowed plan selection before returning.
+An overlapping root must retain its requested-path activation identity while
+waiting on the dependency that blocks it. Test the wake after final plan release.
+Check for a cycle before recording a loader wait. Walk the current owners of
+blocked paths and stop at a notified thread. A nested open that would close
+the cycle returns the normal load failure value, leaving its outer hook free
+to finish or exit.
+Source capture alone does not materialize the group, acquire all warm providers
+or enable forward bindings. Stream captured code through the ordinary Wasm
+validator with private placeholder imports before any dependency can run guest
+code. Inspect lifecycle export kinds and signatures on that private instance
+before releasing it. Keep this check independent of real binding, active
+segment placement and capacity reservations. The bounded analysis instance
+releases each decoded body as it goes.
+
+The dynamic loader defers Wasm start until import and GOT binding, hook
+validation and owner registration succeed. Resume start under the same
+`dlopen` activation and clear its pending flag only after it returns
+successfully. Keep engine ownership on terminal failure because guest effects
+may have escaped. Ordinary Wasm instantiation uses the immediate start path
+and preserves the core Wasm failure semantics.
+
+Before changing a borrowed memory or table during DSO preparation, record its
+original storage. Retain private pages so writes use copy on write. Save
+original bytes and dirty flags separately for shared backing, which retains
+its identity across writes. On rejection restore the borrowed objects in
+place, release provisional storage without sending mapping invalidations, and
+return region reservations and linker allocations to their previous marks.
+Use one journal for the whole dependency-ordered linking pass. Snapshot the
+library registry tail and reference counts of existing providers at entry.
+Retain declared search edges after all stable owner handles exist. Resolve
+deferred PIC imports only after those edges are available, including back edges.
+Restore borrowed objects before freeing new instances because a later member
+can borrow an earlier member's exports. Commit reservations after all links
+succeed, then use the root activation's stored phase and cursor to run starts,
+data relocations and constructors in separate dependency-ordered passes. Keep the
+callbacks absent from ordinary Wasm instantiation so its specified failure
+effects remain.
+
+For retained-provider cycles, derive outside roots from reference counts minus
+owned incoming edges and trace all retained interests, including those outside
+the search prefix. Account for the requested release and its pending incoming
+edge separately when closing a dependency from a teardown cursor. Validate the
+graph before reference changes. Keep all members published through every group
+destructor, journal stable handles across yields, and recheck active calls,
+callbacks and finalizer bindings before unpublication. Release internal edges
+once and preserve pending outside releases across nested destructor yields.
+Free engines after all hooks and releases complete. Retain the failed image
+after partial guest teardown. Test retained-provider cycles with explicitly
+owned private graphs and compiler-emitted direct and GOT forward imports.
+
+Bind eligible bare C imports and GOT entries after all group exports exist
+and before releasing the journal. Check the real function type before
+replacing a provisional import. Keep explicit module imports and preferred
+host adapters on their existing path. A bare function import cannot choose
+its own consumer through group fallback. Pair an address-taken import with
+its finalized direct target. Keep prior global and consumer scope behavior
+ahead of the group's breadth-first fallback. Use real compiled shared-memory
+and legacy probes to check what constructors can read.
+
+Read the compiler's weak import metadata by module and symbol. Match its bare
+symbol records to the corresponding typed direct import and GOT entries.
+Keep an unresolved weak address zero and its direct binding trapping. Keep
+ordinary type checks and provider retention when a matching provider exists.
+Verify that optional lookup cannot bind to a same-named hidden export through
+an unrelated explicit namespace.
+
+For executable startup, read linker NEEDED entries before supplementing the
+list with named imports. Snapshot the resource profile, materialize the
+dependency forest and executable in the same journal, and bind all imports
+before any Wasm start. Search the executable ahead of the ordered startup
+dependencies. Use the same breadth-first traversal for binding and
+publication. Start the executable after dependency Wasm starts and before DSO
+data relocations. Take one image interest for each selected DSO and adopt a
+startup load's existing reference when available. Validate
+unload against incoming dependency references and the image interest so a
+guest close cannot consume either. Check rejection and retry, data-only and
+legacy alias bindings, fork isolation and exec replacement in the private
+lifecycle gate. Use compiler-emitted NEEDED and GOT imports for parity tests.
+
+Select bounded/unbounded C function-table limits only on an unpublished
+synthetic startup provider. A running process's DSO regions, GOT function slots
+and public lookup must respect the same declared maximum; growing a table must
+not raise that maximum. Discover the actual process table, including a separate
+registered runtime provider when the root has none. Project declared regions,
+alignment and C-ABI import minima in dependency order before constructors and
+memory reservation. Recheck capacity when allocating actual group regions and
+GOT slots under the same journal. Constructor allocations still use runtime
+capacity checks after the group has committed its link-time reservations.
+Verify exact-bound admission, early rejection, retry and existing-slot reuse.
+
+Keep registered-module discovery consistent with fork tombstones. If a child
+has unloaded its clone, a retained canonical registration in the shared parent
+registry is no longer a provider in that child. Filter discovery through the
+process engine binding, including a null binding; do not unregister or free the
+parent's live module. Test unload/reload after a direct-command fork as well as
+after Bash exec: their namespace ownership can differ. Private checks should
+retain both orphaned and registered canonical providers while excluding their
+retired child bindings.
+
+## Asynchronous I/O ownership
+
+For asynchronous I/O, retain actual file descriptions and copied request
+metadata in the process kernel. A wait owns a separate interest in the request,
+so canceling the waiting thread cannot cancel or collect the I/O accidentally.
+Pin pipe endpoint interests through transfer completion even when an ordinary
+descriptor closes. Prepare all read-output pages before consuming bytes and
+publish completion after output; convert allocation failures to an asynchronous
+result with unchanged output/source. Clear registries on committed exec/exit
+and exclude them from fork, without borrowing caller evaluator state. Keep
+offset-width selection explicit at the libc/engine ABI. See
+[guest asynchronous I/O](guest-aio.md).
+
+## Message queue ownership
+
+System V queue IDs and POSIX queue descriptions have different lifetimes.
+Retain the sandbox IPC namespace across fork/exec, but keep POSIX descriptor
+tables private and close them on successful exec. Pin a parked operation's
+actual description; an integer closed and reused by a peer cannot select the
+replacement. A System V removal instead retains its old queue until waiters
+observe `EIDRM`. Unlink only removes a POSIX name. Keep unlinked objects under
+the same namespace quota until their last description/wait retires.
+
+Copy queued send payloads and selection/deadline metadata before yielding.
+Never retain borrowed guest buffers. Prepare all receive output spans, including
+optional priority and copy-on-write pages, before consuming a message. Check
+cancellation before the kernel effect and release copied interests through
+the common wait retirement path. Force descriptor reuse, wake/cancel races,
+fork during enrollment and failures of each output page. Public C callers
+verify cancellation cleanup and join results, while private C tests prove the
+precise scheduling/ownership boundaries in both runtimes. See
+[guest message queues](guest-message-queues.md).
+
+## Compiler TLS termination ownership
+
+Probe the compiler's actual nontrivial `thread_local` lowering. Clang's
+wasm32 profile emits `__cxa_thread_atexit`, including a thunk and home
+`__dso_handle`; forwarding only primitive TLS or explicit key callbacks does
+not test this ABI. A freestanding C++ executable also needs C linkage on its
+`main` when linked with the C CRT. Check both executable and DSO registrations.
+Force preloaded dependencies for initial-thread cases and verify nonzero TLS
+templates. Reading a freshly loaded provider's zero base can make teardown
+appear to work while bypassing the unresolved late-loaded TLS requirement.
+
+Keep TLS termination separate from key iteration and static exit callbacks.
+A common dispatcher drains C++ TLS before keys; normal libc exit separately
+drains the calling thread's TLS before process callbacks. Claim before calling,
+retain nodes and code/home ownership across waits, and search the live head
+again after a destructor registers more work. Process-owned nodes with TID
+owners and TLS head indices permit child repair without dereferencing vanished
+peer TLS. Repair before lease admission or close, observing PID/TID inside the
+short engine mutation scope. Never allocate, block or call a destructor while
+holding that scope. See [C++ TLS destruction](guest-cxx-tls.md).
+
+One callback lease can retain two distinct module slots: the defining code and
+its home DSO data. Verify unload before invocation and after a blocking call,
+private fork release, and registry exhaustion/reuse. Root static-data ownership
+must work during fresh startup as well as after exec's region catalogue exists;
+validate immutable image metadata instead of treating an unknown address as
+permanent. Keep heap/stack/TLS and unknown home identities rejected.
+
+Synchronous loader teardown needs the same pump deferral as constructors.
+Otherwise a deadline for ordinary host pumping can make a nonblocking teardown
+return before it writes its results, and an ignored yield can free active code.
+A synchronously invoked hook that cannot wait or that traps retains the
+module and propagates the first image failure. Exercise both outcomes and
+replay a nonblocking hook with host pumping enabled. For stateful guest
+closes, keep the unprocessed prefix of each provider list and distinguish a
+hook whose evaluator was discarded from a hook that has yet to enter. A
+successor owns only the frames it enters. Recheck live references before
+unpublishing after a hook yields, and preserve completed stages across retries.
+
+## Explicit thread cleanup and C-stack arguments
+
+A finalization dispatcher cannot reset a guest C stack before calling cleanup
+handlers that refer to the exiting routine's locals. Abandon evaluator frames
+only after ordinary C returns, preserve the actual shared ABI stack pointer,
+and run the new dispatcher below those locals. Validate owned bounds and
+alignment before changing waits, frames or state. Version this behavior instead
+of changing the existing fresh-stack dispatcher contract. Carry an explicit
+routine-return/exit reason through fork; drop the binding/version/reason on
+both executable and compatibility-handler replacement.
+
+Keep cleanup and TLS pending lists separate even when they share one bounded
+process registry. Claim a cleanup before calling it, retain its node/lease
+through blocking invocation, and maintain a separate active-pop list. A manually
+popped handler can call pthread_exit: the abandoned active borrows must retire
+before pending handlers run. Preserve live caller nodes across fork and drop
+vanished peers before lease admission or close, without touching their args.
+Use a private generational macro token and publish it with the node in a short
+mutation scope. Void push must fail explicitly if it cannot register; silently
+losing a handler gives callers a false cleanup guarantee.
+
+Use legal paired C/C++ macro scopes in acceptance probes. Record single
+argument/execute evaluation, suppressed pop, nested and blocked handlers,
+volatile stack canaries, initial/detached exit and cleanup-before-TLS/key order.
+A root start routine that registers a DSO callback proves code retention before
+invocation; pop suppression should permit unload while that root thread still
+lives. Probe normal process exit, immediate/fatal stops, successful/rejected
+exec, and allocation retry for both dispatcher signatures. See
+[cleanup handlers](guest-pthread-cleanup.md). Deferred cancellation and the
+complete C++ runtime remain separate work.
+
+## Thread cancellation across fork
+
+Snapshot thread-local cancellation context from the selected caller, rather
+than taking the initialized defaults of the child's sole thread record. This
+includes disabled/enabled state, a pending request, logical C cancellation
+scope and committed termination origin/result. Snapshot after application
+prepare callbacks. Keep kernel wait records empty: a logical cancellation
+scope is not a borrowed descriptor, atomic or join wait. Pending POSIX signals
+still clear separately. Compare a disabled pending request with a native-libc
+reference, then exercise noninitial callers, peer exclusion, parent/child
+independence and fork during cleanup through the compiled guest and offline
+browser. `cancellation-fork.c/.wast` detects the prior default-state/lost-request
+bug with the same guest artifact; private checks also inspect canceled origin
+and empty child wait records.
+
+## Once initialization across fork
+
+Use a short mutation scope to publish an initializer claim together with its
+cleanup ownership; release publication of completion must precede dropping the
+engine count. Never hold the scope across user initialization or a wait. A fork
+barrier must permit nested initialization by existing owners while barring fresh
+admission; otherwise draining itself can deadlock. Keep pending callback interests
+in process-owned records so child repair can retire vanished peers without
+following their stack arguments. Verify recursion with a first-entry marker and
+a real host timeout/cancellation, followed by successful session reuse. See
+[guest once initialization](guest-once.md).
+
+## Libc publication across fork
+
+Keep provisional libc registry allocations under the shared fork-admission
+barrier from allocation through publication and retired-storage free. Acquire
+it outside mutation scopes and after any stream lock; do not wait for a stream
+or perform blocking I/O while holding admission. Reuse the callback helper's
+once-owner bypass so an initializer can finish while fork drains it. Distinguish
+returned caller-owned vectors and borrowed strings from private registry
+storage. Synchronous descriptor open/close can participate in FILE publication,
+with cancellation at the public boundary and cleanup of an opened FILE before
+delivering a pending request. Force candidate and retired-storage schedules,
+require an actual queued fork, compare child/parent heap ownership and test
+both allocation refusal points and descriptor rollback. Removing only admission
+must fail the controlled expectations. These allocation gates do not prove
+read/write/seek result publication; audit the interval after a syscall returns
+and before C updates FILE metadata separately. See the
+[fork inventory](java-fork-audit.md).
+
+## Loader admission across fork
+
+Before yielding FORK, check every process-owned loader transaction, including
+captured plans without a published slot and suspended or abandoned teardown.
+Return guest `EAGAIN` for foreign work and `EDEADLK` for the caller's active
+hook; keep direct snapshot APIs' `EBUSY` contract. Do not wait while libc holds
+callback admission: a suspended hook may need that same lock. Preserve all
+loader ownership on refusal and identify active successor destructors by their
+current owner rather than stale abandoned-stage flags. Check real starts,
+relocations, dependency constructors, destructor cancellation, retained pins,
+ownerless journals, distinct-peer admission after refusal and successful retry
+in both runtimes. Never enter an unrelated guest errno accessor on a dormant
+evaluator in a private probe; exercise it inside the active hook or a fresh
+peer. See [the fork inventory](java-fork-audit.md).
+
+## Read/write lock handoff
+
+Keep read ownership and queued wait records in process data when fork can
+discard peer stacks. Reserve a reader slot before publishing its queue record
+so handoff needs no allocation. Publish ownership and a durable per-node grant
+before wake; a wake count of zero does not mean that grant can be forgotten.
+Arbitrate raw timeout against grant during queue retirement and wake compatible
+followers when removing a timed-out writer. After error retirement, avoid every
+old-object access so destruction/reuse can precede the final function return.
+Staged word gates and a deliberately lost-grant provider verify these boundaries
+without altering installed providers; see [read/write locks](guest-rwlocks.md).
+
+### DSO finalization admission
+
+Before publishing a dynamic library, require a function teardown hook when
+standard `env`/`libc` `__cxa_atexit` imports can create compiler registrations.
+Validate constructor, relocation and destructor hook kinds and signatures
+before invoking constructors. `thread-lifecycle` checks failure ownership and
+continued execution under native sanitizers; `thread-lifecycle-browser` in
+`src/html-rt` runs the same C artifact in Node and the real offline embedding
+page. `test-java-classloader-unload` adds a real unadapted C++ object followed
+by replacement with its adapted image and normal JDK cleanup. See
+[finalization admission](guest-dynamic-lookup.md#finalization-admission-contract).
+
+## Exception identity after retirement
+
+Exception references need both an owner and a nonrecycled sandbox identity.
+Checking that an engine pointer is live cannot distinguish a replacement at
+the same allocation address. Keep object IDs monotonic across unload, fork and
+checkpoint restore, and copy them with exception arrays. Tags need separate
+stable identity too: a receiver can capture an indirect throw without retaining
+the tag's provider. Carry the tag identity through uncaught errors, catch-ref
+materialization and rethrow; typed catches must not dereference retired tags or
+match replacement storage. Use bounded identity admission and explicit
+exhaustion, then test deterministic owner/tag address reuse and fork after
+retirement. `thread-lifecycle` and the canonical cross-module exception fixture
+cover these boundaries in native sanitizers and the browser C runtime.

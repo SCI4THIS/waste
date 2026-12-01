@@ -13,6 +13,7 @@ typedef void *timezone_t;
 /* Supported read-only clock IDs; no POSIX timer capability is implied. */
 #define CLOCK_REALTIME 0
 #define CLOCK_MONOTONIC 1
+#define TIMER_ABSTIME 1
 
 struct tm {
   int tm_sec;
@@ -50,10 +51,15 @@ time_t time(time_t *);
 int clock_gettime(clockid_t, struct timespec *);
 clock_t clock(void) WASTE_UNAVAILABLE("No WASTE runtime provider; declaration only, not a supported guest capability");
 int nanosleep(const struct timespec *, struct timespec *);
+int clock_nanosleep(clockid_t, int, const struct timespec *, struct timespec *);
 struct tm *gmtime(const time_t *);
 struct tm *gmtime_r(const time_t *, struct tm *);
 struct tm *localtime(const time_t *);
 struct tm *localtime_r(const time_t *, struct tm *);
+char *asctime(const struct tm *);
+char *asctime_r(const struct tm *, char *);
+char *ctime(const time_t *);
+char *ctime_r(const time_t *, char *);
 struct tm *localtime_rz(timezone_t, const time_t *, struct tm *);
 time_t mktime_z(timezone_t, struct tm *);
 time_t mktime(struct tm *);

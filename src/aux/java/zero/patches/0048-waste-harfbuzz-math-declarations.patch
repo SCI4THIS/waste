@@ -1,0 +1,10 @@
+--- a/src/java.desktop/share/native/libharfbuzz/hb-algs.hh
++++ b/src/java.desktop/share/native/libharfbuzz/hb-algs.hh
+@@ -37,6 +37,7 @@
+ #include <algorithm>
+ #include <initializer_list>
+ #include <functional>
++#include <math.h>
+ #include <new>
+ 
+ /*

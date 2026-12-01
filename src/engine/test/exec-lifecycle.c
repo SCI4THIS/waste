@@ -112,11 +112,11 @@ static uint8_t *read_all(const char *path, size_t *size) {
 static int run_case(const uint8_t *bytes, size_t size, int successful) {
     probe_state state = {PHASE_FORK, 0, successful, 0, 0, 0};
     exec_host_import imports[] = {
-        {"env", "fork", host_fork, &state, NULL, 0, 0, EXEC_HOST_CONTROL_NONE},
-        {"env", "execve", host_exec, &state, NULL, 0, 0, EXEC_HOST_CONTROL_NONE},
-        {"env", "waitpid", host_wait, &state, NULL, 0, 0, EXEC_HOST_CONTROL_NONE},
-        {"env", "write", host_write, &state, NULL, 0, 0, EXEC_HOST_CONTROL_NONE},
-        {"env", "exit", host_exit, &state, NULL, 0, 0, EXEC_HOST_CONTROL_EXIT},
+        {"env", "fork", host_fork, &state, NULL, 0, 0, EXEC_HOST_CONTROL_NONE, NULL},
+        {"env", "execve", host_exec, &state, NULL, 0, 0, EXEC_HOST_CONTROL_NONE, NULL},
+        {"env", "waitpid", host_wait, &state, NULL, 0, 0, EXEC_HOST_CONTROL_NONE, NULL},
+        {"env", "write", host_write, &state, NULL, 0, 0, EXEC_HOST_CONTROL_NONE, NULL},
+        {"env", "exit", host_exit, &state, NULL, 0, 0, EXEC_HOST_CONTROL_EXIT, NULL},
     };
     exec_imports binding = {.functions = imports, .function_count = 5};
     waste_exec_engine *engine = NULL; exec_error error; wasm_value result;

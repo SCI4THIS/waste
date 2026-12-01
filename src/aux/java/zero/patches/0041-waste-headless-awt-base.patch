@@ -1,0 +1,13 @@
+--- a/make/modules/java.desktop/lib/Awt2dLibraries.gmk
++++ b/make/modules/java.desktop/lib/Awt2dLibraries.gmk
+@@ -110,6 +110,10 @@
+ 
+ LIBAWT_CFLAGS += -DMLIB_NO_LIBSUNMATH
+ 
++ifeq ($(OPENJDK_TARGET_OS), waste)
++  LIBAWT_CFLAGS += -DHEADLESS
++endif
++
+ ifeq ($(call isTargetOs, windows), true)
+   LIBAWT_CFLAGS += -EHsc -DUNICODE -D_UNICODE
+   ifeq ($(call isTargetCpuBits, 64), true)

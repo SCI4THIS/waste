@@ -12,11 +12,13 @@
 #define OPTIONS_BYTES 64u
 #define RESULT_BYTES 328u
 #define INFO_BYTES 32u
+#define TRANSFER_MAX_BYTES (384u * 1024u * 1024u)
 
-typedef struct { waste_session *session; uint32_t generation; } session_slot;
+typedef struct { waste_session *session; uint32_t generation, minor; } session_slot;
 typedef struct { uint8_t *bytes; uint32_t size; } allocation;
 static session_slot sessions[SESSION_COUNT];
 static allocation allocations[ALLOCATION_COUNT];
+static uint32_t allocation_bytes;
 static waste_error last_error;
 
 __attribute__((import_module("waste_command_host"), import_name("monotonic_ns")))
@@ -76,17 +78,25 @@ static int string_copy(uint32_t pointer, uint32_t size, char *out, uint32_t capa
     return 1;
 }
 
-EXPORT("version") uint32_t command_version(void) { return 0x00010000u; }
+EXPORT("version") uint32_t command_version(void) {
+    return WASTE_SESSION_ABI_MAJOR << 16 | WASTE_SESSION_ABI_MINOR;
+}
 EXPORT("features") uint32_t command_features(void) { return WASTE_SESSION_FEATURES; }
 EXPORT("options_size") uint32_t command_options_size(void) { return OPTIONS_BYTES; }
 EXPORT("result_size") uint32_t command_result_size(void) { return RESULT_BYTES; }
 EXPORT("file_info_size") uint32_t command_info_size(void) { return INFO_BYTES; }
 EXPORT("alloc") uint32_t command_alloc(uint32_t size) {
-    if (!size || size > 128u * 1024 * 1024) { fail(WASTE_ERROR_MALFORMED, "invalid allocation size"); return 0; }
+    if (!size || size > TRANSFER_MAX_BYTES) {
+        fail(WASTE_ERROR_MALFORMED, "invalid transfer allocation size"); return 0;
+    }
+    if (allocation_bytes > TRANSFER_MAX_BYTES - size) {
+        fail(WASTE_ERROR_RESOURCE, "host transfer allocation budget exceeded"); return 0;
+    }
     for (uint32_t i = 0; i < ALLOCATION_COUNT; i++) if (!allocations[i].bytes) {
         allocations[i].bytes = malloc(size);
         if (!allocations[i].bytes) break;
         allocations[i].size = size;
+        allocation_bytes += size;
         return (uint32_t)(uintptr_t)allocations[i].bytes;
     }
     fail(WASTE_ERROR_RESOURCE, "host transfer allocation failed");
@@ -96,6 +106,7 @@ EXPORT("free") int32_t command_free(uint32_t pointer) {
     for (uint32_t i = 0; i < ALLOCATION_COUNT; i++) {
         if (pointer && (uint32_t)(uintptr_t)allocations[i].bytes == pointer) {
             free(allocations[i].bytes);
+            allocation_bytes -= allocations[i].size;
             memset(&allocations[i], 0, sizeof(allocations[i]));
             return 0;
         }
@@ -115,7 +126,7 @@ EXPORT("create") uint32_t command_create(uint32_t major, uint32_t minor,
     }
     const uint8_t *bytes = (const uint8_t *)(uintptr_t)pointer;
     if (read32(bytes) != OPTIONS_BYTES) { fail(WASTE_ERROR_MALFORMED, "invalid options size"); return 0; }
-    for (uint32_t at = 40; at < OPTIONS_BYTES; at += 4) if (read32(bytes + at)) {
+    for (uint32_t at = minor ? 44 : 40; at < OPTIONS_BYTES; at += 4) if (read32(bytes + at)) {
         fail(WASTE_ERROR_UNSUPPORTED, "unsupported options field"); return 0;
     }
     waste_session_options options;
@@ -131,6 +142,12 @@ EXPORT("create") uint32_t command_create(uint32_t major, uint32_t minor,
     for (uint32_t i = 0; i < SESSION_COUNT; i++) {
         if (sessions[i].session || sessions[i].generation >= 0xffffu) continue;
         if (waste_session_create(&options, &sessions[i].session, &last_error) != WASTE_OK) return 0;
+        if (minor && read32(bytes + 40) && waste_session_set_thread_limit(
+                sessions[i].session, read32(bytes + 40), &last_error) != WASTE_OK) {
+            waste_session_delete(&sessions[i].session);
+            return 0;
+        }
+        sessions[i].minor = minor;
         sessions[i].generation++;
         return sessions[i].generation << 16 | (i + 1);
     }
@@ -228,6 +245,12 @@ EXPORT("inspect") int32_t command_inspect(uint32_t handle, uint32_t pointer, uin
     write32(bytes + 304, value.memory_pages_peak);
     write32(bytes + 308, value.filesystem_bytes_peak);
     write32(bytes + 312, value.processes_peak);
+    if (sessions[(handle & 0xffffu) - 1].minor) {
+        uint32_t retained, peak, limit;
+        if (waste_session_thread_usage(session, &retained, &peak, &limit) != WASTE_OK)
+            return fail(WASTE_ERROR_UNSUPPORTED, "thread accounting unavailable");
+        write32(bytes + 316, peak);
+    }
     write64(bytes + 320, value.instructions);
     return 0;
 }

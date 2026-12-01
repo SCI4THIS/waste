@@ -27,11 +27,14 @@ The `dot` hierarchical layout and built-in core renderers are registered in
 `builtins.c`. Tested output includes SVG, plain, canonical DOT, positioned DOT,
 JSON and xdot. Graphviz's built-in font metrics estimate label dimensions;
 there is no font discovery or Pango/Cairo dependency. Other layout engines,
-orthogonal routing, external plugin loading, raster/PDF output, compression,
-and Expat HTML-like label parsing are outside this profile. Ordinary quoted
-labels and SVG XML escaping work. `waste.patch` keeps the private string helper
-distinct from the SDK helper, removes file-lock calls in this single-threaded
-build, and reports monotonic elapsed time rather than unavailable CPU time.
+orthogonal routing, external plugin loading, raster/PDF output and compression
+remain outside this profile. The package statically links the pinned Expat source from
+`submodules/libexpat/expat` for Graphviz's HTML-like label parser; its generated
+configuration enables namespaces and disables DTD/general-entity expansion.
+Ordinary quoted labels and SVG XML escaping also work. `waste.patch` keeps the
+private string helper distinct from the SDK helper, removes file-lock calls in
+this single-threaded build, and reports monotonic elapsed time rather than
+unavailable CPU time.
 
 Shared libc supplies the additional portable LLVM binary64 functions and
 `strndup`. Shared process startup applies PIC static-data relocations before constructors, so
@@ -69,8 +72,9 @@ running concurrent tests that mount the VFS. Logs belong under
 
 ## License and corresponding source
 
-Installation preserves upstream `COPYING`, `LICENSE` and `EPL-2.0.txt` under
-`/usr/share/licenses/dot`. Upstream source is available from
+Installation preserves upstream `COPYING`, `LICENSE` and `EPL-2.0.txt` plus the
+Expat license under `/usr/share/licenses/dot`. Upstream sources and revisions
+are included in the corresponding-source archive. Graphviz source is available from
 https://gitlab.com/graphviz/graphviz at the revision recorded in the staged
 `.source-revision` file. Repository-owned changes live in this directory.
 

@@ -1,0 +1,26 @@
+--- a/src/java.base/unix/native/libjli/java_md.c
++++ b/src/java.base/unix/native/libjli/java_md.c
+@@ -524,6 +524,15 @@
+ jboolean
+ LoadJavaVM(const char *jvmpath, InvocationFunctions *ifn)
+ {
++#ifdef WASTE
++    // The VM is linked into the WASTE launcher; dynamic lookup would let
++    // the static linker discard libjvm.a.
++    (void) jvmpath;
++    ifn->CreateJavaVM = JNI_CreateJavaVM;
++    ifn->GetDefaultJavaVMInitArgs = JNI_GetDefaultJavaVMInitArgs;
++    ifn->GetCreatedJavaVMs = JNI_GetCreatedJavaVMs;
++    return JNI_TRUE;
++#else
+     void *libjvm;
+ 
+     JLI_TraceLauncher("JVM path is %s\n", jvmpath);
+@@ -557,6 +566,7 @@
+     }
+ 
+     return JNI_TRUE;
++#endif
+ }
+ 
+ /*

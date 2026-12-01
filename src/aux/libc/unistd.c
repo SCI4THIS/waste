@@ -1,7 +1,37 @@
 /* unistd.c — POSIX unistd stubs for the WASTE guest libc. */
 
 #include "include/helper.h"
+#include "include/cancellation.h"
 #include <waste/abi/fcntl.h>
+static i32 env_result(i32 result);
+#ifdef WASTE_SHARED_MEMORY_V1
+extern long waste_env_read(i32, void *, u32)
+  __attribute__((import_module("env"), import_name("read")));
+extern long waste_env_write(i32, const void *, u32)
+  __attribute__((import_module("env"), import_name("write")));
+long read(i32 descriptor, void *buffer, u32 count) {
+  WASTE_CANCEL_POINT_BEGIN();
+  long result = env_result((i32)waste_env_read(descriptor, buffer, count));
+  if (result > 0) {
+    /* READ_COMMITTED_BOUNDARY: descriptor bytes were consumed. */
+    WASTE_CANCEL_POINT_COMMIT();
+    return result;
+  }
+  WASTE_CANCEL_POINT_END();
+  return result;
+}
+long write(i32 descriptor, const void *buffer, u32 count) {
+  WASTE_CANCEL_POINT_BEGIN();
+  long result = env_result((i32)waste_env_write(descriptor, buffer, count));
+  if (result > 0) {
+    /* WRITE_COMMITTED_BOUNDARY: bytes were written to the descriptor. */
+    WASTE_CANCEL_POINT_COMMIT();
+    return result;
+  }
+  WASTE_CANCEL_POINT_END();
+  return result;
+}
+#endif
 
 struct timespec { i64 tv_sec; long tv_nsec; };
 
@@ -19,8 +49,12 @@ extern i32 waste_kernel_chdir(const char *path) __attribute__((import_module("wa
 extern i32 waste_kernel_getcwd(char *buffer, i32 capacity) __attribute__((import_module("waste_kernel"), import_name("getcwd")));
 extern i32 waste_kernel_fcntl_v1(i32 fd, i32 cmd, i32 arg) __attribute__((import_module("waste_kernel"), import_name("fcntl_v1")));
 extern i32 waste_kernel_pipe_v1(i32 pipefd[2]) __attribute__((import_module("waste_kernel"), import_name("pipe_v1")));
-extern i64 waste_kernel_lseek(i32 fd, i64 offset, i32 whence)
-  __attribute__((import_module("waste_kernel"), import_name("lseek")));
+extern i64 waste_kernel_seek_v1(i32, i64, i32, i64)
+  __attribute__((import_module("waste_kernel"), import_name("seek_v1")));
+extern i32 waste_kernel_pread_v1(i32, void *, u32, i64)
+  __attribute__((import_module("waste_kernel"), import_name("pread_v1")));
+extern i32 waste_kernel_pwrite_v1(i32, const void *, u32, i64)
+  __attribute__((import_module("waste_kernel"), import_name("pwrite_v1")));
 static i32 env_result(i32 result) {
   if (result < -1) { *__errno_location() = -result; return -1; }
   return result;
@@ -38,13 +72,32 @@ i32 open(const char *path, i32 flags, ...) {
     mode = __builtin_va_arg(ap, i32);
     __builtin_va_end(ap);
   }
-  return env_result(waste_kernel_open_v1(path, flags, mode));
+  WASTE_CANCEL_POINT_BEGIN();
+  i32 result = env_result(waste_kernel_open_v1(path, flags, mode));
+  if (result >= 0) {
+    /* OPEN_COMMITTED_BOUNDARY: return the allocated descriptor before a
+     * later request can prevent the caller from recording ownership. */
+    WASTE_CANCEL_POINT_COMMIT();
+    return result;
+  }
+  WASTE_CANCEL_POINT_END();
+  return result;
+}
+i32 creat(const char *path, unsigned int mode) {
+  /* Keep these wasm32 POSIX open flags private: including fcntl.h here would
+     change the large-file declarations in this legacy libc translation unit. */
+  return open(path, 1 | 0100 | 01000, (i32)mode);
 }
 extern i32 waste_kernel_openat_v1(i32 directory, const char *path,
                                    u32 length, i32 flags, i32 mode)
   __attribute__((import_module("waste_kernel"), import_name("openat_v1")));
 i32 openat(i32 directory, const char *path, i32 flags, ...) {
-  if (!path) { *__errno_location() = 14; return -1; }
+  WASTE_CANCEL_POINT_BEGIN();
+  if (!path) {
+    *__errno_location() = 14;
+    WASTE_CANCEL_POINT_END();
+    return -1;
+  }
   i32 mode = 0;
   if (flags & 0100) {
     __builtin_va_list ap;
@@ -52,10 +105,22 @@ i32 openat(i32 directory, const char *path, i32 flags, ...) {
     mode = __builtin_va_arg(ap, i32);
     __builtin_va_end(ap);
   }
-  return env_result(waste_kernel_openat_v1(
+  i32 result = env_result(waste_kernel_openat_v1(
       directory, path, c_length(path), flags, mode));
+  if (result >= 0) {
+    /* OPENAT_COMMITTED_BOUNDARY: the caller now owns this descriptor. */
+    WASTE_CANCEL_POINT_COMMIT();
+    return result;
+  }
+  WASTE_CANCEL_POINT_END();
+  return result;
 }
-i32 close(i32 descriptor) { return env_result(waste_env_close(descriptor)); }
+i32 close(i32 descriptor) {
+  WASTE_CANCEL_POINT_BEGIN();
+  i32 result = env_result(waste_env_close(descriptor));
+  WASTE_CANCEL_POINT_END();
+  return result;
+}
 extern i32 unlink(const char *path);
 extern i32 rmdir(const char *path);
 i32 remove(const char *path) {
@@ -67,11 +132,20 @@ extern i32 waste_kernel_fsync_v1(i32 descriptor)
   __attribute__((import_module("waste_kernel"), import_name("fsync_v1")));
 extern i32 waste_kernel_ftruncate_v1(i32 descriptor, i64 length)
   __attribute__((import_module("waste_kernel"), import_name("ftruncate_v1")));
-i32 fsync(i32 descriptor) { return waste_kernel_fsync_v1(descriptor); }
-i32 ftruncate(i32 descriptor, long length) {
-  i32 result = waste_kernel_ftruncate_v1(descriptor, (i64)length);
+i32 fsync(i32 descriptor) {
+  WASTE_CANCEL_POINT_BEGIN();
+  i32 result = waste_kernel_fsync_v1(descriptor);
+  WASTE_CANCEL_POINT_END();
+  return result;
+}
+i32 fdatasync(i32 descriptor) { return fsync(descriptor); }
+i32 ftruncate64(i32 descriptor, i64 length) {
+  if (length < 0) { *__errno_location() = 22; return -1; }
+  i32 result = waste_kernel_ftruncate_v1(descriptor, length);
+  if (result < -1) *__errno_location() = -result;
   return result < 0 ? -1 : 0;
 }
+i32 ftruncate(i32 descriptor, long length) { return ftruncate64(descriptor, length); }
 i32 chdir(const char *path) { return env_result(waste_kernel_chdir(path)); }
 char *getcwd(char *buffer, u32 capacity) {
   /* Keep the allocation in the calling image.  The host import only knows
@@ -83,8 +157,8 @@ char *getcwd(char *buffer, u32 capacity) {
     if (!buffer) { *__errno_location() = 12; return 0; }
   }
   i32 result = waste_kernel_getcwd(buffer, (i32)capacity);
-  if (result < -1) { *__errno_location() = -result; return 0; }
-  return result ? buffer : 0;
+  if (result < 0) { *__errno_location() = -result; return 0; }
+  return buffer;
 }
 i32 fcntl(i32 fd, i32 cmd, ...) {
   /* Keep record pointers distinct from integer flags and argument-free calls. */
@@ -97,7 +171,83 @@ i32 fcntl(i32 fd, i32 cmd, ...) {
            cmd == WASTE_F_SETFD || cmd == WASTE_F_SETFL)
     arg = __builtin_va_arg(ap, i32);
   __builtin_va_end(ap);
-  return env_result(waste_kernel_fcntl_v1(fd, cmd, arg));
+  if (cmd == WASTE_F_SETLKW) WASTE_CANCEL_POINT_BEGIN();
+  i32 result = waste_kernel_fcntl_v1(fd, cmd, arg);
+  if (cmd == WASTE_F_SETLKW) {
+    if (result >= 0) {
+      /* FCNTL_LOCK_COMMITTED_BOUNDARY: record lock ownership committed. */
+      WASTE_CANCEL_POINT_COMMIT();
+    } else {
+      WASTE_CANCEL_POINT_END();
+    }
+  }
+  return env_result(result);
+}
+struct waste_lockf_record {
+  short type;
+  short whence;
+  i64 start;
+  i64 length;
+  i32 pid;
+};
+i32 fcntl64(i32 fd, i32 cmd, ...);
+static i32 lockf64_impl(i32 fd, i32 function, i64 length) {
+  enum { F_ULOCK_VALUE = 0, F_LOCK_VALUE = 1, F_TLOCK_VALUE = 2, F_TEST_VALUE = 3 };
+  enum { F_GETLK_VALUE = 5, F_SETLK_VALUE = 6, F_SETLKW_VALUE = 7 };
+  enum { F_RDLCK_VALUE = 0, F_WRLCK_VALUE = 1, F_UNLCK_VALUE = 2 };
+  if (function < F_ULOCK_VALUE || function > F_TEST_VALUE) {
+    *__errno_location() = 22;
+    return -1;
+  }
+  struct waste_lockf_record lock = {
+      .type = function == F_ULOCK_VALUE ? F_UNLCK_VALUE : F_WRLCK_VALUE,
+      .whence = 1, /* SEEK_CUR */
+      .start = 0,
+      .length = length,
+      .pid = 0,
+  };
+  if (function == F_TEST_VALUE) {
+    i32 result = fcntl64(fd, F_GETLK_VALUE, &lock);
+    if (result < 0) return result;
+    if (lock.type != F_UNLCK_VALUE) {
+      *__errno_location() = 13;
+      return -1;
+    }
+    return 0;
+  }
+  i32 command = function == F_LOCK_VALUE ? F_SETLKW_VALUE : F_SETLK_VALUE;
+  return fcntl64(fd, command, &lock);
+}
+i32 lockf64(i32 fd, i32 function, i64 length) {
+  return lockf64_impl(fd, function, length);
+}
+i32 lockf(i32 fd, i32 function, long length) {
+  return lockf64_impl(fd, function, (i64)length);
+}
+extern i32 waste_kernel_fcntl64_v1(i32, i32, i32)
+  __attribute__((import_module("waste_kernel"), import_name("fcntl64_v1")));
+i32 fcntl64(i32 fd, i32 cmd, ...) {
+  /* Keep record pointers distinct from integer flags and argument-free calls. */
+  i32 arg = 0;
+  __builtin_va_list ap;
+  __builtin_va_start(ap, cmd);
+  if (cmd == WASTE_F_GETLK || cmd == WASTE_F_SETLK || cmd == WASTE_F_SETLKW)
+    arg = (i32)(u32)__builtin_va_arg(ap, void *);
+  else if (cmd == WASTE_F_DUPFD || cmd == WASTE_F_DUPFD_CLOEXEC ||
+           cmd == WASTE_F_SETFD || cmd == WASTE_F_SETFL)
+    arg = __builtin_va_arg(ap, i32);
+  __builtin_va_end(ap);
+  if (cmd == WASTE_F_SETLKW) WASTE_CANCEL_POINT_BEGIN();
+  i32 result = waste_kernel_fcntl64_v1(fd, cmd, arg);
+  if (cmd == WASTE_F_SETLKW) {
+    if (result >= 0) {
+      /* FCNTL64_LOCK_COMMITTED_BOUNDARY: record lock ownership committed. */
+      WASTE_CANCEL_POINT_COMMIT();
+    } else {
+      WASTE_CANCEL_POINT_END();
+    }
+  }
+  return env_result(result);
 }
 
 /* Decode the engine-owned startup block for the guest libc entry shim.  The
@@ -172,7 +322,6 @@ i32 execvp(const char *file, char *const *argv) {
 static char tty_path[9]={'/','d','e','v','/','t','t','y',0};
 char *ttyname(i32 descriptor){return descriptor>=0&&descriptor<=2?tty_path:0;}
 
-i32 setdtablesize(i64 size){return size>0&&size<=0x7fffffff?(i32)size:-1;}
 const char *getprogname(void){return "waste";}
 i32 getpagesize(void){return 65536;}
 i32 isapipe(i32 fd) {
@@ -181,11 +330,43 @@ i32 isapipe(i32 fd) {
 }
 
 i32 lseek(i32 fd, i32 offset, i32 whence) {
-    i64 result = waste_kernel_lseek(fd, (i64)offset, whence);
-    if (result < -1) { *__errno_location() = (i32)-result; return -1; }
-    if (result > 0x7fffffffLL) { *__errno_location() = 75; return -1; }
+    i64 result = waste_kernel_seek_v1(fd, offset, whence, 0x7fffffffLL);
+    if (result < 0) { *__errno_location() = (i32)-result; return -1; }
     return (i32)result;
 }
+i64 lseek64(i32 fd, i64 offset, i32 whence) {
+    i64 result = waste_kernel_seek_v1(fd, offset, whence, 0x7fffffffffffffffLL);
+    if (result < 0) { *__errno_location() = (i32)-result; return -1; }
+    return result;
+}
+static i32 positional_result(i32 result) {
+    if (result < 0) { *__errno_location() = -result; return -1; }
+    return result;
+}
+i32 pread64(i32 fd, void *buffer, u32 count, i64 offset) {
+    WASTE_CANCEL_POINT_BEGIN();
+    i32 result = positional_result(waste_kernel_pread_v1(fd, buffer, count, offset));
+    if (result > 0) {
+        /* PREAD_COMMITTED_BOUNDARY: positional read completed. */
+        WASTE_CANCEL_POINT_COMMIT();
+        return result;
+    }
+    WASTE_CANCEL_POINT_END();
+    return result;
+}
+i32 pwrite64(i32 fd, const void *buffer, u32 count, i64 offset) {
+    WASTE_CANCEL_POINT_BEGIN();
+    i32 result = positional_result(waste_kernel_pwrite_v1(fd, buffer, count, offset));
+    if (result > 0) {
+        /* PWRITE_COMMITTED_BOUNDARY: positional write committed. */
+        WASTE_CANCEL_POINT_COMMIT();
+        return result;
+    }
+    WASTE_CANCEL_POINT_END();
+    return result;
+}
+long pread(i32 fd, void *buffer, u32 count, long offset) { return pread64(fd, buffer, count, offset); }
+long pwrite(i32 fd, const void *buffer, u32 count, long offset) { return pwrite64(fd, buffer, count, offset); }
 
 i32 pipe(i32 pipefd[2]) {
     return env_result(waste_kernel_pipe_v1(pipefd));
@@ -222,6 +403,12 @@ i32 splice(i32 input_fd, i64 *input_offset,
     (void)flags;
     *__errno_location() = 38;
     return -1;
+}
+i32 copy_file_range64(i32 input, i64 *in_offset, i32 output, i64 *out_offset, u32 length, u32 flags) {
+  return copy_file_range(input, in_offset, output, out_offset, length, flags);
+}
+i32 splice64(i32 input, i64 *in_offset, i32 output, i64 *out_offset, u32 length, u32 flags) {
+  return splice(input, in_offset, output, out_offset, length, flags);
 }
 i32 pathconf(const char*path,i32 name){(void)path;(void)name;return 255;}
 u32 confstr(i32 name,char*buffer,u32 capacity){(void)name;const char*value="/bin:/usr/bin";u32 needed=c_length(value)+1;if(buffer&&capacity){u32 n=needed<capacity?needed:capacity;bytes_copy(buffer,value,n);buffer[n-1]=0;}return needed;}
@@ -260,8 +447,21 @@ i32 fchmodat(i32 directory, const char *path, u32 mode, i32 flags) {
 }
 i32 utimensat(i32 directory,const char*path,const struct timespec*times,i32 flags){(void)directory;(void)path;(void)times;(void)flags;return unsupported();}
 i32 futimens(i32 fd,const struct timespec times[2]){(void)fd;(void)times;return unsupported();}
+extern i32 waste_kernel_fadvise_v1(i32, i64, i64, i32)
+  __attribute__((import_module("waste_kernel"), import_name("fadvise_v1")));
+extern i32 waste_kernel_fallocate_v1(i32, i64, i64)
+  __attribute__((import_module("waste_kernel"), import_name("fallocate_v1")));
+i32 posix_fadvise64(i32 fd, i64 offset, i64 length, i32 advice) {
+  return -waste_kernel_fadvise_v1(fd, offset, length, advice);
+}
 i32 posix_fadvise(i32 fd, i32 offset, i32 length, i32 advice) {
-  (void)fd; (void)offset; (void)length; (void)advice; return 0;
+  return posix_fadvise64(fd, offset, length, advice);
+}
+i32 posix_fallocate64(i32 fd, i64 offset, i64 length) {
+  return -waste_kernel_fallocate_v1(fd, offset, length);
+}
+i32 posix_fallocate(i32 fd, i32 offset, i32 length) {
+  return posix_fallocate64(fd, offset, length);
 }
 extern i32 waste_kernel_readlink_v1(const char *path, char *buffer, u32 capacity)
   __attribute__((import_module("waste_kernel"), import_name("readlink_v1")));

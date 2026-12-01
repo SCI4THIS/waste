@@ -2,7 +2,8 @@
 
 The embedding interface runs binary guest commands through the shared C process
 driver and retains results until explicit session destruction. The C session
-contract and Wasm host ABI below are version 1.0; distribution artifact versions
+contract and Wasm host ABI below are version 1.2, with 1.0 and 1.1 records still
+supported; distribution artifact versions
 are separate. Implementation and acceptance evidence are recorded in
 [active-embedding.md](active-embedding.md). This work does not publish an
 external release or add the follow-on `wat.wasm`/`wast.wasm` profiles.
@@ -40,6 +41,13 @@ The Makefiles can use the existing linker staged under `build/engine/toolchain`
 when `wasm-ld` is absent from PATH. Packaging and browser use require no upstream
 source checkout; explicit guest builds and corresponding-source generation have
 the package-specific prerequisites documented under `src/aux/NAME/README.md`.
+
+The optional retained-artifact check in `src/html-rt/test/embedding.mjs` accepts
+`--legacy-engine PATH` and `--legacy-libc PATH` (or `--name=PATH`). Supply a
+compatible engine/libc pair when checking a historical artifact; the host
+session ABI version does not promise that an old engine implements newly
+added guest kernel imports. The test rejects unknown arguments and prints an
+explicit retained-artifact result after direct and worker execution.
 
 The retained C consumer at `src/cli-rt/test/embedding.c` includes only the public
 engine header and ordinary host C headers. Its lifecycle is:
@@ -182,6 +190,11 @@ result. A terminal session cannot be started or stepped again. Cancellation is
 idempotent. Completion freezes execution of remaining processes while retaining
 their state for destruction and root filesystem inspection.
 
+The host transfer allocator accepts at most 384 MiB of simultaneously allocated
+buffers across the API instance. Individual allocations and the aggregate are
+bounded independently from each session's filesystem and memory quotas; this
+allows a package to transfer a single runtime-image file larger than 128 MiB.
+
 Limits are supplied at runtime creation and may be overridden per run:
 
 | JS option | Default | Bounds and accounting |
@@ -192,8 +205,36 @@ Limits are supplied at runtime creation and may be overridden per run:
 | `quantumMs` | 16 | 1..60000; cooperative host-event pump |
 | `maxMemoryPages` | 2048 | 1..32768; resident 64 KiB guest backing pages across the process tree |
 | `maxProcesses` | 16 | 1..16; allocated process slots, including unreaped children |
-| `maxFilesystemBytes` | 128 MiB | 1..128 MiB; retained writable file/symlink backing bytes, including supplied assets |
+| `maxThreads` | 1024 | 1..1024 across the process tree; initial, completed unjoined and unreaped child records remain charged. Each process also has a hard 64-record bound. |
+| `maxFilesystemBytes` | 128 MiB | 1..384 MiB; retained writable file/symlink backing bytes, including supplied assets |
 | `maxInstructions` | 0n | 0 disables the quota; otherwise up to u64 max, shared dispatched instruction count |
+
+Native C callers configure this additional limit with
+`waste_session_set_thread_limit(session, count, &error)` before starting the
+command. `waste_session_thread_usage(session, &retained, &peak, &limit)` copies
+the current charge, peak and configured limit between steps or after completion.
+These ABI 1.1 methods leave the original C options/result layouts intact.
+Finished joinable records stay charged until join, detached records until safe
+reaping, and process records until the child is reaped or the session is deleted.
+Construction reservations can contribute to the peak even when allocation later
+fails. These counts do not measure evaluator storage bytes; guest backing pages
+continue to be charged to their owning memory objects.
+
+The JavaScript wrapper negotiates ABI 1.2 when available and exposes
+`resources.threadsPeak`. It can also run with an ABI 1.0 engine; explicitly
+requesting `maxThreads` there returns an unsupported-feature error. Thread-limit
+support does not enable the guest SDK's unavailable pthread APIs.
+
+ABI 1.2 adds `WASTE_SESSION_FEATURE_PARK` (32) and
+`WASTE_SESSION_WAIT_PARK` (4), without changing record layouts. A parked session
+has no runnable thread and is waiting on internal synchronization, rather than
+requesting stdin. `wait_ns` is `UINT64_MAX` unless a host execution deadline
+limits the wait. Calling `step` again preserves blocked continuations and checks
+cancellation and timeout even when no guest wait becomes ready. Hosts must still
+service control events; the JavaScript wrapper uses a bounded 16 ms host poll.
+That poll does not create a guest timer or advance a frozen guest clock.
+ABI 1.0/1.1 callers that encounter synchronization parking receive terminal
+`FAILED` with an explicit ABI diagnostic; they never receive an unknown wait kind.
 
 Stream capture rejects a write that
 would exceed the output cap and completes with `limit`; it does not silently
@@ -230,7 +271,7 @@ results and explicit host-service callbacks; the batch public API exposes none
 of those implementation pointers. Normal browser shell startup directly launches
 Bash through that session, while legacy WAST exports retain compatibility.
 
-## Wasm host ABI 1.0
+## Wasm host ABI 1.2
 
 All exported function names start with `waste_command_`. Scalars are i32 unless
 specified otherwise. Records are little-endian and encoded field by field; the
@@ -239,8 +280,11 @@ to a live allocation made with `alloc`. A subrange of an allocation is allowed;
 overflowing, freed and unregistered spans are rejected before dereferencing.
 JavaScript must reacquire views after allocation or any call that may grow memory.
 
-`version()` returns `major << 16 | minor`; `features()` currently returns 15:
-streams=1, files=2, cancellation=4, resource limits=8.
+`version()` returns `major << 16 | minor`; `features()` currently returns 63:
+streams=1, files=2, cancellation=4, resource limits=8, thread limits=16,
+synchronization parking=32.
+Version 1.0 calls retain their original feature mask (15) and reserved fields.
+Version 1.1 calls retain their feature mask (31).
 `options_size()`, `result_size()` and `file_info_size()` return 64, 328 and 32.
 `create(major, minor, requiredFeatures,
 optionsPtr, optionsLen)` rejects unsupported versions/features before starting
@@ -260,7 +304,8 @@ are retired rather than wrapping a generation. The current instance supports
 | 24 | u32 maximum process slots; zero selects the default |
 | 28 | u32 maximum retained filesystem bytes; zero selects the default |
 | 32 | u64 maximum dispatched instructions; zero disables the quota |
-| 40..63 | Reserved zero fields; nonzero values are unsupported |
+| 40 | ABI 1.1: u32 maximum session thread slots; zero selects the default. Reserved zero in ABI 1.0. |
+| 44..63 | Reserved zero fields; nonzero values are unsupported |
 
 | Result record offset | Field |
 | --- | --- |
@@ -273,7 +318,7 @@ are retired rather than wrapping a generation. The current instance supports
 | 32, 40 | u64 elapsed and relative wait nanoseconds |
 | 48..303 | NUL-terminated diagnostic, at most 255 UTF-8 bytes plus terminator |
 | 304, 308, 312 | u32 peak resident pages, filesystem bytes, process slots |
-| 316 | Reserved zero |
+| 316 | ABI 1.1: u32 peak charged thread slots. Reserved zero in ABI 1.0. |
 | 320 | u64 dispatched instruction count |
 
 File metadata is a 32-byte record: u32 kind at 0, u32 permission mode at 4,
@@ -317,6 +362,9 @@ strings, oversized records, and trailing bytes. Arguments exclude argv[0].
 The standalone artifact imports only `waste_command_host.monotonic_ns() -> i64`,
 `realtime_ns() -> i64`, and `random(ptr, len) -> i32`. Random receives a host-owned
 destination in outer-engine memory and returns zero or a negative guest errno.
+The session adapter converts successful status to a POSIX byte count; a positive
+service status is invalid and becomes EIO. `java-entropy-probe` and the raw Wasm
+capability gate verify failure, interruption, successful entropy and host reuse.
 Absent entropy is unsupported, never silently replaced by a weak generator.
 The current JS host uses monotonic `performance.now`, realtime `Date.now`, and
 available Web Crypto entropy. All guest POSIX state stays in C.
@@ -359,16 +407,27 @@ make -C src/html-rt embedding-package EMBEDDING_TOOLS=dot \
 # Explicitly include Bash for subprocess operations:
 make -C src/html-rt embedding-package EMBEDDING_TOOLS=awk,m4 EMBEDDING_SHELL=1 \
   EMBEDDING_DIR=../../build/html-rt/embedding-shell
+# A Java resource profile with OpenJDK 21 and its matching runtime image:
+make -C src/aux java-command-package
 ```
 
 Open `build/html-rt/embedding/embedding.html` directly. It embeds the command
 engine, selected guest files, host code and classic Blob worker. Buttons run the
-three examples; cancellation and SVG download use the same documented JS API.
+examples for the selected commands; cancellation and SVG download use the same documented JS API.
 It needs no server, external module imports, SharedArrayBuffer or cross-origin
 isolation. `example.html` is the authored consumer template and shows how an
 enclosing document can supply bytes and `workerSource`.
 
-`command/packages.json` declares the selected resource lists. The package includes
+`command/packages.json` declares selected files and recursively selected
+resource directories. Directory expansion rejects symlinks and non-regular
+entries. A profile can also declare recommended runtime limits; these are
+embedded into the manifest and applied as creation defaults without changing
+the command API's general defaults. The Java profile includes the installed
+OpenJDK image and shared-v1 libc, and sets a 128 MiB filesystem ceiling,
+2048 resident pages and 64 thread records. The guest thread count and resident
+pages are still charged and reported by the session API.
+
+The package includes
 `wasm.wasm`, host/worker modules, the worker bundle, the example, this guide,
 the WASTE MIT license, and a `resources/` tree preserving guest paths and notices.
 `manifest.json` records ABI versions/features/record sizes, guest layout/profile,
@@ -380,6 +439,8 @@ requirement for edits to `src/vfs`. `embedding-package.mjs` consumes this manife
 through the distributed public host and verifies the selected resource closure.
 
 The package records explicit corresponding-source commands/paths for each tool.
+Java points to `make -C src/aux java-source-package`; that deterministic archive
+contains the pinned OpenJDK/libffi source and WASTE adaptations.
 Before distributing binary releases, run those existing aux source-package
 targets and publish their archives with the notices. They remain separate from
 HTML/embedding packaging; packaging never compiles guests or reinstalls a VFS

@@ -1,0 +1,29 @@
+--- a/src/java.base/unix/native/libjli/java_md.c
++++ b/src/java.base/unix/native/libjli/java_md.c
+@@ -496,6 +496,15 @@
+     struct stat s;
+ 
+ #ifdef WASTE
++    const char *requested = getenv("WASTE_JAVA_HOME");
++    if (requested) {
++        if (requested[0] != '/' || JLI_Snprintf(path, pathsize, "%s", requested) >= pathsize)
++            return JNI_FALSE;
++        JLI_Snprintf(libjava, sizeof(libjava), "%s/lib/modules", path);
++        if (stat(libjava, &s) == 0 && S_ISREG(s.st_mode)) return JNI_TRUE;
++        return JNI_FALSE;
++    }
++
+     JLI_TraceLauncher("Attempt to get JDK home from launcher executable path\n");
+     if (GetApplicationHome(path, pathsize)) {
+         JLI_Snprintf(libjava, sizeof(libjava), "%s/lib/modules", path);
+@@ -504,6 +513,10 @@
+             return JNI_TRUE;
+         }
+     }
++
++    JLI_Snprintf(path, pathsize, "%s", "/usr/lib/jvm/waste-openjdk-21");
++    JLI_Snprintf(libjava, sizeof(libjava), "%s/lib/modules", path);
++    if (stat(libjava, &s) == 0 && S_ISREG(s.st_mode)) return JNI_TRUE;
+ #else
+     JLI_TraceLauncher("Attempt to get JRE path from launcher executable path\n");
+ 

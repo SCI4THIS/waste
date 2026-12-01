@@ -1,0 +1,148 @@
+--- a/src/hotspot/share/runtime/safepointMechanism.cpp
++++ b/src/hotspot/share/runtime/safepointMechanism.cpp
+@@ -79,14 +79,14 @@
+ 
+ uintptr_t SafepointMechanism::compute_poll_word(bool armed, uintptr_t stack_watermark) {
+   if (armed) {
+-    log_debug(stackbarrier)("Computed armed for tid %d", Thread::current()->osthread()->thread_id());
++    log_debug(stackbarrier)("Computed armed for tid " UINT64_FORMAT, (uint64_t)Thread::current()->osthread()->thread_id());
+     return _poll_word_armed_value;
+   }
+   if (stack_watermark == 0) {
+-    log_debug(stackbarrier)("Computed disarmed for tid %d", Thread::current()->osthread()->thread_id());
++    log_debug(stackbarrier)("Computed disarmed for tid " UINT64_FORMAT, (uint64_t)Thread::current()->osthread()->thread_id());
+     return _poll_word_disarmed_value;
+   }
+-  log_debug(stackbarrier)("Computed watermark for tid %d", Thread::current()->osthread()->thread_id());
++  log_debug(stackbarrier)("Computed watermark for tid " UINT64_FORMAT, (uint64_t)Thread::current()->osthread()->thread_id());
+   return stack_watermark;
+ }
+ 
+--- a/src/hotspot/share/runtime/safepoint.cpp
++++ b/src/hotspot/share/runtime/safepoint.cpp
+@@ -910,8 +910,8 @@
+   const char *s = _safepoint_safe ? "_at_safepoint" : "_running";
+ 
+   st->print_cr("Thread: " INTPTR_FORMAT
+-              "  [0x%2x] State: %s _at_poll_safepoint %d",
+-               p2i(_thread), _thread->osthread()->thread_id(), s, _at_poll_safepoint);
++              "  [" UINT64_FORMAT_X "] State: %s _at_poll_safepoint %d",
++               p2i(_thread), (uint64_t)_thread->osthread()->thread_id(), s, _at_poll_safepoint);
+ 
+   _thread->print_thread_state_on(st);
+ }
+--- a/src/hotspot/share/runtime/stackWatermark.cpp
++++ b/src/hotspot/share/runtime/stackWatermark.cpp
+@@ -113,8 +113,8 @@
+   const uintptr_t frames_per_poll_gc = 5;
+ 
+   ResourceMark rm;
+-  log_info(stackbarrier)("Processing whole stack for tid %d",
+-                         _jt->osthread()->thread_id());
++  log_info(stackbarrier)("Processing whole stack for tid " UINT64_FORMAT,
++                         (uint64_t)_jt->osthread()->thread_id());
+   uint i = 0;
+   while (has_next()) {
+     frame f = current();
+@@ -198,8 +198,8 @@
+ }
+ 
+ void StackWatermark::start_processing_impl(void* context) {
+-  log_info(stackbarrier)("Starting stack processing for tid %d",
+-                         _jt->osthread()->thread_id());
++  log_info(stackbarrier)("Starting stack processing for tid " UINT64_FORMAT,
++                         (uint64_t)_jt->osthread()->thread_id());
+   delete _iterator;
+   if (_jt->has_last_Java_frame()) {
+     _iterator = new StackWatermarkFramesIterator(*this);
+@@ -237,8 +237,8 @@
+   } else {
+     Atomic::release_store(&_watermark, uintptr_t(0)); // Release stack data modifications w.r.t. watermark
+     Atomic::release_store(&_state, StackWatermarkState::create(epoch_id(), true /* is_done */)); // release watermark w.r.t. epoch
+-    log_info(stackbarrier)("Finished stack processing iteration for tid %d",
+-                           _jt->osthread()->thread_id());
++    log_info(stackbarrier)("Finished stack processing iteration for tid " UINT64_FORMAT,
++                           (uint64_t)_jt->osthread()->thread_id());
+   }
+ }
+ 
+--- a/src/hotspot/share/runtime/thread.cpp
++++ b/src/hotspot/share/runtime/thread.cpp
+@@ -496,8 +496,8 @@
+   if (os_thr != nullptr) {
+     st->fill_to(67);
+     if (os_thr->get_state() != ZOMBIE) {
+-      st->print(" [id=%d, stack(" PTR_FORMAT "," PTR_FORMAT ") (" PROPERFMT ")]",
+-                osthread()->thread_id(), p2i(stack_end()), p2i(stack_base()),
++      st->print(" [id=" UINT64_FORMAT ", stack(" PTR_FORMAT "," PTR_FORMAT ") (" PROPERFMT ")]",
++                (uint64_t)osthread()->thread_id(), p2i(stack_end()), p2i(stack_base()),
+                 PROPERFMTARGS(stack_size()));
+     } else {
+       st->print(" terminated");
+--- a/src/hotspot/share/utilities/vmError.cpp
++++ b/src/hotspot/share/utilities/vmError.cpp
+@@ -1039,7 +1039,7 @@
+     Thread* thread = ((NamedThread *)_thread)->processed_thread();
+     if (thread != nullptr && thread->is_Java_thread()) {
+       JavaThread* jt = JavaThread::cast(thread);
+-      st->print_cr("JavaThread " PTR_FORMAT " (nid = %d) was being processed", p2i(jt), jt->osthread()->thread_id());
++      st->print_cr("JavaThread " PTR_FORMAT " (nid = " UINT64_FORMAT ") was being processed", p2i(jt), (uint64_t)jt->osthread()->thread_id());
+       print_stack_trace(st, jt, buf, sizeof(buf), true);
+     }
+ 
+--- a/src/hotspot/share/runtime/deoptimization.cpp
++++ b/src/hotspot/share/runtime/deoptimization.cpp
+@@ -1008,7 +1008,7 @@
+           tty->print_cr("  top_frame_expression_stack_adjustment = %d", top_frame_expression_stack_adjustment);
+           tty->print_cr("  exec_mode = %d", exec_mode);
+           tty->print_cr("  cur_invoke_parameter_size = %d", cur_invoke_parameter_size);
+-          tty->print_cr("  Thread = " INTPTR_FORMAT ", thread ID = %d", p2i(thread), thread->osthread()->thread_id());
++          tty->print_cr("  Thread = " INTPTR_FORMAT ", thread ID = " UINT64_FORMAT, p2i(thread), (uint64_t)thread->osthread()->thread_id());
+           tty->print_cr("  Interpreted frames:");
+           for (int k = 0; k < cur_array->frames(); k++) {
+             vframeArrayElement* el = cur_array->element(k);
+--- a/src/hotspot/share/gc/shared/threadLocalAllocBuffer.cpp
++++ b/src/hotspot/share/gc/shared/threadLocalAllocBuffer.cpp
+@@ -163,9 +163,9 @@
+ 
+   size_t aligned_new_size = align_object_size(new_size);
+ 
+-  log_trace(gc, tlab)("TLAB new size: thread: " PTR_FORMAT " [id: %2d]"
++  log_trace(gc, tlab)("TLAB new size: thread: " PTR_FORMAT " [id: " UINT64_FORMAT "]"
+                       " refills %d  alloc: %8.6f desired_size: " SIZE_FORMAT " -> " SIZE_FORMAT,
+-                      p2i(thread()), thread()->osthread()->thread_id(),
++                      p2i(thread()), (uint64_t)thread()->osthread()->thread_id(),
+                       _target_refills, _allocation_fraction.average(), desired_size(), aligned_new_size);
+ 
+   set_desired_size(aligned_new_size);
+@@ -298,12 +298,12 @@
+   size_t waste = _gc_waste + _refill_waste;
+   double waste_percent = percent_of(waste, _allocated_size);
+   size_t tlab_used  = Universe::heap()->tlab_used(thrd);
+-  log.trace("TLAB: %s thread: " PTR_FORMAT " [id: %2d]"
++  log.trace("TLAB: %s thread: " PTR_FORMAT " [id: " UINT64_FORMAT "]"
+             " desired_size: " SIZE_FORMAT "KB"
+             " slow allocs: %d  refill waste: " SIZE_FORMAT "B"
+             " alloc:%8.5f %8.0fKB refills: %d waste %4.1f%% gc: %dB"
+             " slow: %dB",
+-            tag, p2i(thrd), thrd->osthread()->thread_id(),
++            tag, p2i(thrd), (uint64_t)thrd->osthread()->thread_id(),
+             _desired_size / (K / HeapWordSize),
+             _slow_allocations, _refill_waste_limit * HeapWordSize,
+             _allocation_fraction.average(),
+--- a/src/hotspot/share/gc/shared/threadLocalAllocBuffer.inline.hpp
++++ b/src/hotspot/share/gc/shared/threadLocalAllocBuffer.inline.hpp
+@@ -85,11 +85,11 @@
+ 
+   _slow_allocations++;
+ 
+-  log_develop_trace(gc, tlab)("TLAB: %s thread: " PTR_FORMAT " [id: %2d]"
++  log_develop_trace(gc, tlab)("TLAB: %s thread: " PTR_FORMAT " [id: " UINT64_FORMAT "]"
+                               " obj: " SIZE_FORMAT
+                               " free: " SIZE_FORMAT
+                               " waste: " SIZE_FORMAT,
+-                              "slow", p2i(thread()), thread()->osthread()->thread_id(),
++                              "slow", p2i(thread()), (uint64_t)thread()->osthread()->thread_id(),
+                               obj_size, free(), refill_waste_limit());
+ }
+ 

@@ -1,0 +1,63 @@
+--- a/src/hotspot/share/classfile/classLoader.cpp
++++ b/src/hotspot/share/classfile/classLoader.cpp
+@@ -82,4 +82,47 @@
+ #include <stdlib.h>
+ #include <ctype.h>
++#include <string.h>
++
++#ifdef WASTE
++// The WASTE VFS resolves paths lexically and does not expose host symlinks.
++// Normalize class-loader paths without adding a native function-pointer
++// lookup to the static launcher.
++static int waste_canonicalize(const char* orig, char* out, int len) {
++  if (orig == nullptr || out == nullptr || len <= 0) return -1;
++  size_t input_len = strlen(orig);
++  if (input_len >= static_cast<size_t>(len)) return -1;
++  const bool absolute = orig[0] == '/';
++  size_t i = 0, used = 0;
++  if (absolute) out[used++] = '/';
++  while (i < input_len) {
++    while (i < input_len && orig[i] == '/') i++;
++    size_t start = i;
++    while (i < input_len && orig[i] != '/') i++;
++    size_t part_len = i - start;
++    if (part_len == 0 || (part_len == 1 && orig[start] == '.')) continue;
++    if (part_len == 2 && orig[start] == '.' && orig[start + 1] == '.') {
++      if (used > (absolute ? 1u : 0u)) {
++        size_t previous = used;
++        while (previous > (absolute ? 1u : 0u) && out[previous - 1] != '/') previous--;
++        size_t component = previous;
++        while (component < used && out[component] != '/') component++;
++        if (!(component - previous == 2 && out[previous] == '.' && out[previous + 1] == '.')) {
++          used = previous > (absolute ? 1u : 0u) ? previous - 1 : 0;
++          if (absolute && used == 0) { out[0] = '/'; used = 1; }
++          continue;
++        }
++      } else if (absolute) {
++        continue;
++      }
++    }
++    if (used > 0 && out[used - 1] != '/') out[used++] = '/';
++    memcpy(out + used, orig + start, part_len);
++    used += part_len;
++  }
++  if (used == 0) out[used++] = '.';
++  out[used] = '\0';
++  return 0;
++}
++#endif
+ 
+ // Entry point in java.dll for path canonicalization
+@@ -932,2 +975,5 @@
+   assert(CanonicalizeEntry == nullptr, "should not load java library twice");
++#ifdef WASTE
++  return;
++#endif
+   void *javalib_handle = os::native_java_library();
+@@ -1618,1 +1658,5 @@
+-  if ((CanonicalizeEntry)(os::native_path(orig_copy), canonical_path, JVM_MAXPATHLEN) < 0) {
++#ifdef WASTE
++  if (waste_canonicalize(os::native_path(orig_copy), canonical_path, JVM_MAXPATHLEN) < 0) {
++#else
++  if ((CanonicalizeEntry)(os::native_path(orig_copy), canonical_path, JVM_MAXPATHLEN) < 0) {
++#endif

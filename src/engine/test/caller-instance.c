@@ -136,7 +136,7 @@ static void test_direct_and_nested(const char *path_a, const char *path_b) {
     /* Load module A with host import */
     exec_host_import host = {
         "host", "read_caller_mem", host_read_caller_mem,
-        NULL, NULL, 0, 0, EXEC_HOST_CONTROL_NONE
+        NULL, NULL, 0, 0, EXEC_HOST_CONTROL_NONE, NULL
     };
     exec_imports imports_a = {.functions = &host, .function_count = 1};
     waste_exec_engine *eng_a = NULL;
@@ -166,9 +166,9 @@ static void test_direct_and_nested(const char *path_a, const char *path_b) {
     trampoline_data td = {eng_a, a_func_idx};
     exec_host_import bindings_b[2] = {
         {"host", "read_caller_mem", host_read_caller_mem,
-         NULL, NULL, 0, 0, EXEC_HOST_CONTROL_NONE},
+         NULL, NULL, 0, 0, EXEC_HOST_CONTROL_NONE, NULL},
         {"modA", "store_and_read", trampoline_call, &td,
-         eng_a, a_type_idx, 1, EXEC_HOST_CONTROL_NONE}
+         eng_a, a_type_idx, 1, EXEC_HOST_CONTROL_NONE, NULL}
     };
     exec_imports imports_b = {.functions = bindings_b, .function_count = 2};
     waste_exec_engine *eng_b = NULL;
@@ -228,7 +228,7 @@ static void test_two_instances(const char *path_a) {
 
     exec_host_import host = {
         "host", "read_caller_mem", host_read_caller_mem,
-        NULL, NULL, 0, 0, EXEC_HOST_CONTROL_NONE
+        NULL, NULL, 0, 0, EXEC_HOST_CONTROL_NONE, NULL
     };
     exec_imports imports = {.functions = &host, .function_count = 1};
 

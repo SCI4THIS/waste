@@ -1,0 +1,11 @@
+--- a/make/modules/java.desktop/lib/Awt2dLibraries.gmk
++++ b/make/modules/java.desktop/lib/Awt2dLibraries.gmk
+@@ -500,7 +500,7 @@
+    HARFBUZZ_DISABLED_WARNINGS_CXX_gcc := class-memaccess noexcept-type \
+        expansion-to-defined dangling-reference maybe-uninitialized \
+        calloc-transposed-args
+-   HARFBUZZ_DISABLED_WARNINGS_clang := missing-field-initializers range-loop-analysis
++   HARFBUZZ_DISABLED_WARNINGS_clang := missing-field-initializers range-loop-analysis array-bounds
+    HARFBUZZ_DISABLED_WARNINGS_microsoft := 4267 4244
+ 
+    LIBFONTMANAGER_CFLAGS += $(HARFBUZZ_CFLAGS)

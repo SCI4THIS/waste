@@ -1,0 +1,12 @@
+--- a/src/java.base/unix/native/libjli/java_md.h
++++ b/src/java.base/unix/native/libjli/java_md.h
+@@ -66,6 +66,9 @@
+ #if defined(MACOSX)
+ #include <crt_externs.h>
+ #define environ (*_NSGetEnviron())
++#elif defined(WASTE_WASM)
++#include <waste/environment.h>
++#define environ (*waste_environ_location())
+ #else
+ extern char **environ;
+ #endif

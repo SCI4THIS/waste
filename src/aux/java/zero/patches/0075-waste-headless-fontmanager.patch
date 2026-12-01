@@ -1,0 +1,14 @@
+--- a/make/modules/java.desktop/lib/Awt2dLibraries.gmk
++++ b/make/modules/java.desktop/lib/Awt2dLibraries.gmk
+@@ -531,6 +531,11 @@
+   LIBFONTMANAGER_EXCLUDE_FILES += X11FontScaler.c \
+       X11TextRenderer.c
+   LIBFONTMANAGER_OPTIMIZATION := HIGHEST
++else ifeq ($(call isTargetOs, waste), true)
++  LIBFONTMANAGER_EXCLUDE_FILES += X11FontScaler.c \
++      X11TextRenderer.c \
++      fontpath.c \
++      lcdglyph.c
+ else ifeq ($(call isTargetOs, macosx), true)
+   LIBFONTMANAGER_EXCLUDE_FILES += X11FontScaler.c \
+       X11TextRenderer.c \

@@ -1,0 +1,14 @@
+{
+  "fixture": "src/vfs/usr/share/waste/launch.wast",
+  "files": [
+    {"path": "/tmp/package-crypto.so.wasm", "source": "build/aux/openssl/libcrypto.so.wasm", "mode": 420},
+    {"path": "/tmp/package-curses.so.wasm", "source": "build/aux/libncurses/libncurses.so.wasm", "mode": 420},
+    {"path": "/tmp/package-dso.wast", "source": "src/vfs/root/test/system/java-runtime/package-dso.wast", "mode": 420}
+  ],
+  "events": [
+    {"after": "# ", "text": "/bin/wast --verbose /tmp/package-dso.wast; exit \"$?\"\n"}
+  ],
+  "contains": ["WAST: 14 PASS, 0 FAIL, 14 total"],
+  "assertions": 15,
+  "exitStatus": 0
+}

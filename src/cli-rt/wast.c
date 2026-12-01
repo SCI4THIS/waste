@@ -76,6 +76,7 @@ int main(int argc, char **argv) {
                  "  --context MODE       auto (default), language or runtime\n"
                  "  --vfs-root DIRECTORY override root discovered from the executable location\n"
                  "  --timeout-ms N       bound each file's execution and external waits\n"
+                 "  --max-memory-pages N resident guest limit in 64 KiB pages (1..32768)\n"
                  "  --suite [OPTIONS]    installed corpus batch selection/reporting\n"
                  "  --parse-only FILE... | --count FILE | --browser-spec FILE | --server\n"
                  "  --                   end options for filenames beginning with '-'\n"
@@ -88,7 +89,8 @@ int main(int argc, char **argv) {
         if (!strcmp(option, "--json")) { options.json = 1; continue; }
         if (!strcmp(option, "--suite")) {
             char root[PATH_MAX];
-            if (options.json || options.verbose || options.mode != NATIVE_WAST_AUTO || runtime_options.timeout_ms)
+            if (options.json || options.verbose || options.mode != NATIVE_WAST_AUTO ||
+                runtime_options.timeout_ms || runtime_options.max_memory_pages)
                 goto usage;
             if (native_input_resolve_root(override, root, sizeof(root))) goto root_error;
             return suite(root, argc - first - 1, argv + first + 1);
@@ -107,6 +109,12 @@ int main(int argc, char **argv) {
             unsigned long timeout = strtoul(value, &end, 10);
             if (errno || !value[0] || *end || !timeout || timeout > EXECUTION_MAX_TIMEOUT_MS) goto usage;
             runtime_options.timeout_ms = (unsigned)timeout;
+        } else if (!strcmp(option, "--max-memory-pages")) {
+            char *end;
+            errno = 0;
+            unsigned long pages = strtoul(value, &end, 10);
+            if (errno || !value[0] || *end || !pages || pages > 32768) goto usage;
+            runtime_options.max_memory_pages = (unsigned)pages;
         } else goto usage;
     }
     if (first == argc || (options.json && options.verbose)) goto usage;

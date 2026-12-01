@@ -1,0 +1,16 @@
+--- a/src/java.desktop/unix/native/common/awt/utility/rect.h
++++ b/src/java.desktop/unix/native/common/awt/utility/rect.h
+@@ -28,11 +28,11 @@
+ #ifndef _AWT_RECT_H
+ #define _AWT_RECT_H
+ 
+-#ifndef MACOSX
++#if !defined(MACOSX) && !defined(WASTE_WASM)
+ #include <X11/Xlib.h>
+ typedef XRectangle RECT_T;
+ #else
+-// OSX still needs this for BitmapToYXBandedRectangles
++// Headless WASTE and OSX still need this for BitmapToYXBandedRectangles
+ typedef struct {
+     int x;
+     int y;

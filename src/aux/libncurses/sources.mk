@@ -16,7 +16,7 @@ NCURSES_BASE_SOURCES := \
 	lib_slkcolor.c lib_slkinit.c lib_slklab.c lib_slkrefr.c lib_slkset.c \
 	lib_slktouch.c lib_touch.c lib_ungetch.c version.c lib_vline.c \
 	lib_wattroff.c lib_wattron.c lib_winch.c lib_window.c nc_panel.c \
-	safe_sprintf.c tries.c wresize.c
+	resizeterm.c safe_sprintf.c tries.c wresize.c
 
 NCURSES_TTY_SOURCES := \
 	hardscroll.c hashmap.c lib_mvcur.c lib_tstp.c lib_twait.c \

@@ -37,8 +37,19 @@ void exec_dispose_function(exec_func *function) {
     function->encoded_body_size = function->local_count = function->validated = 0;
 }
 
+int exec_retain(waste_exec_engine *engine) {
+    if (!engine || engine->instance_references == UINT32_MAX) return 0;
+    if (!engine->instance_references) engine->instance_references = 1;
+    engine->instance_references++;
+    return 1;
+}
+
 void exec_free(waste_exec_engine *engine) {
     if (!engine) return;
+    if (engine->instance_references > 1) {
+        engine->instance_references--;
+        return;
+    }
     int free_static = !engine->shared_static;
     if (engine->static_ref_count) {
         if (*engine->static_ref_count > 0)
@@ -47,13 +58,7 @@ void exec_free(waste_exec_engine *engine) {
         if (free_static) free(engine->static_ref_count);
     }
     free(engine->clone_bindings);
-    runtime_free_jump_snapshots(engine);
-    for (uint32_t i = 0; i < EXEC_MAX_CALL_DEPTH; i++) {
-        free(engine->local_frames[i]);
-        free(engine->operand_frames[i]);
-        free(engine->control_frames[i]);
-        free(engine->call_arg_frames[i]);
-    }
+    exec_evaluator_state_destroy(&engine->evaluator);
     for (uint32_t i = 0; i < engine->elem_count; i++)
         free(engine->elem_values[i]);
     for (uint32_t i = 0; i < engine->data_count; i++)
@@ -90,22 +95,33 @@ exec_status exec_clone_engine(const waste_exec_engine *source,
     if (!clone)
         return exec_fail(error, EXEC_ERROR_RESOURCE, "engine clone allocation failed");
     *clone = *source;
+    clone->instance_references = 0;
+    clone->evaluator.owner = clone;
     if (clone->static_ref_count)
         (*clone->static_ref_count)++;
     clone->shared_static = 1;
     clone->clone_bindings = NULL;
     clone->clone_binding_count = 0;
     clone->gc_objects = NULL;
+    clone->gc_object_count = 0;
+    clone->gc_object_capacity = 0;
     clone->exception_objects = NULL;
-    clone->jump_snapshots = NULL;
-    clone->jump_snapshot_count = 0;
-    clone->jump_snapshot_capacity = 0;
-    memset(clone->local_frames, 0, sizeof(clone->local_frames));
-    memset(clone->operand_frames, 0, sizeof(clone->operand_frames));
-    memset(clone->control_frames, 0, sizeof(clone->control_frames));
-    memset(clone->call_arg_frames, 0, sizeof(clone->call_arg_frames));
-    memcpy(clone->local_frame_capacities, source->local_frame_capacities,
-           sizeof(clone->local_frame_capacities));
+    /* No fallible allocation may leave an unvisited owned field borrowing
+     * the source's storage: exec_free also handles partially built clones. */
+    memset(clone->owns_memories, 0, sizeof(clone->owns_memories));
+    for (uint32_t i = source->import_table_count; i < source->table_count; i++)
+        clone->owned_tables[i].elements = NULL;
+    memset(clone->elem_values, 0, sizeof(clone->elem_values));
+    memset(clone->data_segs, 0, sizeof(clone->data_segs));
+    clone->evaluator.jump_snapshots = NULL;
+    clone->evaluator.jump_snapshot_count = 0;
+    clone->evaluator.jump_snapshot_capacity = 0;
+    memset(clone->evaluator.local_frames, 0, sizeof(clone->evaluator.local_frames));
+    memset(clone->evaluator.operand_frames, 0, sizeof(clone->evaluator.operand_frames));
+    memset(clone->evaluator.control_frames, 0, sizeof(clone->evaluator.control_frames));
+    memset(clone->evaluator.call_arg_frames, 0, sizeof(clone->evaluator.call_arg_frames));
+    memcpy(clone->evaluator.local_frame_capacities, source->evaluator.local_frame_capacities,
+           sizeof(clone->evaluator.local_frame_capacities));
 
     for (uint32_t i = source->import_global_count; i < source->global_count; i++) {
         clone->owned_globals[i] = source->owned_globals[i];
@@ -119,6 +135,8 @@ exec_status exec_clone_engine(const waste_exec_engine *source,
             source->owned_memories[i].virtual_max_pages;
         clone->owned_memories[i].process_virtual_memory =
             source->owned_memories[i].process_virtual_memory;
+        clone->owned_memories[i].limit_check = NULL;
+        clone->owned_memories[i].limit_check_context = NULL;
         clone->owned_memories[i].page_protection = NULL;
         clone->owned_memories[i].mappings = NULL;
         clone->owned_memories[i].page_data = source->owned_memories[i].pages ?
@@ -211,6 +229,11 @@ exec_status exec_clone_engine(const waste_exec_engine *source,
             }
         }
     }
+    for (uint32_t i = source->import_tag_count; i < source->tag_count; i++) {
+        clone->owned_tags[i] = source->owned_tags[i];
+        clone->owned_tags[i].type_owner = clone;
+        clone->tags[i] = &clone->owned_tags[i];
+    }
     if (source->exception_object_count) {
         size_t bytes = (size_t)source->exception_object_count *
                        sizeof(*clone->exception_objects);
@@ -218,44 +241,52 @@ exec_status exec_clone_engine(const waste_exec_engine *source,
         if (!clone->exception_objects) goto failure;
         memcpy(clone->exception_objects, source->exception_objects, bytes);
         clone->exception_object_capacity = source->exception_object_count;
+        for (uint32_t i = 0; i < source->exception_object_count; i++) {
+            for (uint32_t t = source->import_tag_count; t < source->tag_count; t++) {
+                if (clone->exception_objects[i].tag == source->tags[t]) {
+                    clone->exception_objects[i].tag = clone->tags[t];
+                    break;
+                }
+            }
+        }
     }
     for (uint32_t i = 0; i < EXEC_MAX_CALL_DEPTH; i++) {
-        if (source->local_frames[i] && clone->local_frame_capacities[i]) {
-            size_t bytes = (size_t)clone->local_frame_capacities[i] *
+        if (source->evaluator.local_frames[i] && clone->evaluator.local_frame_capacities[i]) {
+            size_t bytes = (size_t)clone->evaluator.local_frame_capacities[i] *
                            sizeof(wasm_value);
-            clone->local_frames[i] = malloc(bytes);
-            if (!clone->local_frames[i]) goto failure;
-            memcpy(clone->local_frames[i], source->local_frames[i], bytes);
+            clone->evaluator.local_frames[i] = malloc(bytes);
+            if (!clone->evaluator.local_frames[i]) goto failure;
+            memcpy(clone->evaluator.local_frames[i], source->evaluator.local_frames[i], bytes);
         }
-        if (source->operand_frames[i]) {
-            clone->operand_frames[i] = malloc(sizeof(*clone->operand_frames[i]));
-            if (!clone->operand_frames[i]) goto failure;
-            *clone->operand_frames[i] = *source->operand_frames[i];
+        if (source->evaluator.operand_frames[i]) {
+            clone->evaluator.operand_frames[i] = malloc(sizeof(*clone->evaluator.operand_frames[i]));
+            if (!clone->evaluator.operand_frames[i]) goto failure;
+            *clone->evaluator.operand_frames[i] = *source->evaluator.operand_frames[i];
         }
-        if (source->control_frames[i]) {
-            clone->control_frames[i] = malloc(EXEC_MAX_CONTROL *
-                                              sizeof(*clone->control_frames[i]));
-            if (!clone->control_frames[i]) goto failure;
-            memcpy(clone->control_frames[i], source->control_frames[i],
-                   EXEC_MAX_CONTROL * sizeof(*clone->control_frames[i]));
+        if (source->evaluator.control_frames[i]) {
+            clone->evaluator.control_frames[i] = malloc(EXEC_MAX_CONTROL *
+                                              sizeof(*clone->evaluator.control_frames[i]));
+            if (!clone->evaluator.control_frames[i]) goto failure;
+            memcpy(clone->evaluator.control_frames[i], source->evaluator.control_frames[i],
+                   EXEC_MAX_CONTROL * sizeof(*clone->evaluator.control_frames[i]));
         }
     }
-    if (source->jump_snapshot_count) {
-        clone->jump_snapshots = calloc(source->jump_snapshot_count,
-                                       sizeof(*clone->jump_snapshots));
-        if (!clone->jump_snapshots) goto failure;
-        clone->jump_snapshot_capacity = source->jump_snapshot_count;
-        clone->jump_snapshot_count = source->jump_snapshot_count;
-        for (uint32_t i = 0; i < source->jump_snapshot_count; i++) {
-            clone->jump_snapshots[i] = source->jump_snapshots[i];
-            clone->jump_snapshots[i].locals = NULL;
-            if (source->jump_snapshots[i].local_count) {
-                size_t bytes = (size_t)source->jump_snapshots[i].local_count *
+    if (source->evaluator.jump_snapshot_count) {
+        clone->evaluator.jump_snapshots = calloc(source->evaluator.jump_snapshot_count,
+                                       sizeof(*clone->evaluator.jump_snapshots));
+        if (!clone->evaluator.jump_snapshots) goto failure;
+        clone->evaluator.jump_snapshot_capacity = source->evaluator.jump_snapshot_count;
+        clone->evaluator.jump_snapshot_count = source->evaluator.jump_snapshot_count;
+        for (uint32_t i = 0; i < source->evaluator.jump_snapshot_count; i++) {
+            clone->evaluator.jump_snapshots[i] = source->evaluator.jump_snapshots[i];
+            clone->evaluator.jump_snapshots[i].locals = NULL;
+            if (source->evaluator.jump_snapshots[i].local_count) {
+                size_t bytes = (size_t)source->evaluator.jump_snapshots[i].local_count *
                                sizeof(wasm_value);
-                clone->jump_snapshots[i].locals = malloc(bytes);
-                if (!clone->jump_snapshots[i].locals) goto failure;
-                memcpy(clone->jump_snapshots[i].locals,
-                       source->jump_snapshots[i].locals, bytes);
+                clone->evaluator.jump_snapshots[i].locals = malloc(bytes);
+                if (!clone->evaluator.jump_snapshots[i].locals) goto failure;
+                memcpy(clone->evaluator.jump_snapshots[i].locals,
+                       source->evaluator.jump_snapshots[i].locals, bytes);
             }
         }
     }

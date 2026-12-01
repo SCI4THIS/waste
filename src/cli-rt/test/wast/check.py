@@ -111,7 +111,7 @@ def main():
         missing = work / 'root'
         for name in ['root', 'tmp', 'usr/lib']:
             (missing / name).mkdir(parents=True, exist_ok=True)
-        run('missing installed library', ['--vfs-root', missing, '--verbose', runtime], code=1, contains=b'cannot read shared library')
+        run('missing installed library', ['--vfs-root', missing, '--verbose', runtime], code=1, contains=b'cannot snapshot a shared-library group input')
         run('script-owned providers need no installed libc', ['--vfs-root', missing, '--verbose', providers], contains=b'1 PASS, 0 FAIL')
         run('language assertions need no installed libc', ['--vfs-root', missing, '--verbose', unlinkable], contains=b'1 PASS, 0 FAIL')
         run('missing input', [work / 'absent'], code=1)

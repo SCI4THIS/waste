@@ -1,0 +1,25 @@
+--- a/src/hotspot/share/runtime/safefetch.hpp
++++ b/src/hotspot/share/runtime/safefetch.hpp
+@@ -31,7 +31,10 @@
+ // Safefetch allows to load a value from a location that's not known
+ // to be valid. If the load causes a fault, the error value is returned.
+ 
+-#ifdef _WIN32
++#ifdef WASTE
++  // Guest memory is inspected by the engine; no native fault recovery.
++  #include "safefetch_waste.hpp"
++#elif defined(_WIN32)
+   // Windows uses Structured Exception Handling
+   #include "safefetch_windows.hpp"
+ #elif defined(ZERO) || defined (_AIX)
+--- a/make/hotspot/lib/JvmOverrideFiles.gmk
++++ b/make/hotspot/lib/JvmOverrideFiles.gmk
+@@ -32,7 +32,7 @@
+ ifeq ($(call isTargetOs, waste), true)
+   # The Zero guest uses ordinary signal dispatch and explicit Java safepoints.
+   JVM_EXCLUDE_FILES += signals_posix.cpp suspendedThreadTask.cpp \
+-      threadCrashProtection_posix.cpp
++      threadCrashProtection_posix.cpp vmError_posix.cpp
+   # Guest function-table handles are not ELF addresses.
+   JVM_EXCLUDE_FILES += decoder_elf.cpp elfFile.cpp elfFuncDescTable.cpp \
+       elfStringTable.cpp elfSymbolTable.cpp

@@ -1,0 +1,194 @@
+--- a/make/autoconf/platform.m4
++++ b/make/autoconf/platform.m4
+@@ -186,6 +186,12 @@
+       VAR_CPU_BITS=64
+       VAR_CPU_ENDIAN=big
+       ;;
++    wasm32)
++      VAR_CPU=wasm32
++      VAR_CPU_ARCH=wasm32
++      VAR_CPU_BITS=32
++      VAR_CPU_ENDIAN=little
++      ;;
+     *)
+       AC_MSG_ERROR([unsupported cpu $1])
+       ;;
+@@ -224,6 +230,10 @@
+       ;;
+     *aix*)
+       VAR_OS=aix
++      VAR_OS_TYPE=unix
++      ;;
++    waste*)
++      VAR_OS=waste
+       VAR_OS_TYPE=unix
+       ;;
+     *)
+--- a/make/autoconf/build-aux/config.sub
++++ b/make/autoconf/build-aux/config.sub
+@@ -29,6 +29,12 @@
+ 
+ DIR=`dirname $0`
+ 
++# The WASTE wasm32 guest ABI is distinct from WASI and native Linux.
++if test "$#" = 1 && test "$1" = wasm32-unknown-waste; then
++    echo wasm32-unknown-waste
++    exit 0
++fi
++
+ # Allow wsl
+ if echo $* | grep pc-wsl >/dev/null ; then
+     echo $*
+--- a/make/autoconf/toolchain.m4
++++ b/make/autoconf/toolchain.m4
+@@ -38,6 +38,7 @@
+ VALID_TOOLCHAINS_all="gcc clang xlc microsoft"
+ 
+ # These toolchains are valid on different platforms
++VALID_TOOLCHAINS_waste="clang"
+ VALID_TOOLCHAINS_linux="gcc clang"
+ VALID_TOOLCHAINS_macosx="clang"
+ VALID_TOOLCHAINS_aix="xlc clang"
+@@ -188,6 +189,11 @@
+     STATIC_LIBRARY='lib[$]1.a'
+     OBJ_SUFFIX='.o'
+     EXECUTABLE_SUFFIX=''
++    if test "x$OPENJDK_TARGET_OS" = xwaste; then
++      SHARED_LIBRARY_SUFFIX='.so.wasm'
++      SHARED_LIBRARY='lib[$]1.so.wasm'
++      EXECUTABLE_SUFFIX='.wasm'
++    fi
+     if test "x$OPENJDK_TARGET_OS" = xmacosx; then
+       # For full static builds, we're overloading the SHARED_LIBRARY
+       # variables in order to limit the amount of changes required.
+@@ -613,9 +619,13 @@
+     #   GNU ld (GNU Binutils for Ubuntu) 2.26.1
+ 
+     LINKER_VERSION_STRING=`$LINKER -Wl,-v 2>&1 | $HEAD -n 1`
+-    # Check if we're using the GNU ld
+-    $ECHO "$LINKER_VERSION_STRING" | $GREP "GNU" > /dev/null
+-    if test $? -eq 0; then
++    # Wasm uses LLD rather than an Apple linker version string.
++    if test "x$OPENJDK_TARGET_OS" = xwaste && test "x$1" = xLD; then
++      [ LINKER_VERSION_NUMBER=`$ECHO "$LINKER_VERSION_STRING" | $SED -n 's/^LLD \([0-9.]*\).*/\1/p'` ]
++      if test "x$LINKER_VERSION_NUMBER" = x; then
++        AC_MSG_ERROR([Could not identify the WASTE wasm-ld version])
++      fi
++    elif $ECHO "$LINKER_VERSION_STRING" | $GREP "GNU" > /dev/null; then
+       # Extract version number
+       [ LINKER_VERSION_NUMBER=`$ECHO $LINKER_VERSION_STRING | \
+           $SED -e 's/.* \([0-9][0-9]*\(\.[0-9][0-9]*\)*\).*/\1/'` ]
+--- a/make/autoconf/flags-cflags.m4
++++ b/make/autoconf/flags-cflags.m4
+@@ -497,6 +497,9 @@
+     CFLAGS_OS_DEF_JDK="-D_ALLBSD_SOURCE -D_DARWIN_UNLIMITED_SELECT"
+   elif test "x$OPENJDK_TARGET_OS" = xaix; then
+     CFLAGS_OS_DEF_JVM="-DAIX -D_LARGE_FILES"
++  elif test "x$OPENJDK_TARGET_OS" = xwaste; then
++    CFLAGS_OS_DEF_JVM="-DWASTE"
++    CFLAGS_OS_DEF_JDK="-DWASTE"
+   elif test "x$OPENJDK_TARGET_OS" = xbsd; then
+     CFLAGS_OS_DEF_JDK="-D_ALLBSD_SOURCE"
+   elif test "x$OPENJDK_TARGET_OS" = xwindows; then
+@@ -605,7 +608,9 @@
+     # should agree with values of StackAlignmentInBytes in various
+     # src/hotspot/cpu/*/globalDefinitions_*.hpp files, but this value currently
+     # works for all platforms.
+-    TOOLCHAIN_CFLAGS_JVM="$TOOLCHAIN_CFLAGS_JVM -mno-omit-leaf-frame-pointer -mstack-alignment=16"
++    if test "x$OPENJDK_TARGET_OS" != xwaste; then
++      TOOLCHAIN_CFLAGS_JVM="$TOOLCHAIN_CFLAGS_JVM -mno-omit-leaf-frame-pointer -mstack-alignment=16"
++    fi
+ 
+     if test "x$OPENJDK_TARGET_OS" = xlinux; then
+       if test "x$DEBUG_LEVEL" = xrelease; then
+--- a/make/autoconf/jdk-options.m4
++++ b/make/autoconf/jdk-options.m4
+@@ -578,7 +578,8 @@
+       CHECKING_MSG: [if static build is enabled],
+       CHECK_AVAILABLE: [
+         AC_MSG_CHECKING([if static build is available])
+-        if test "x$OPENJDK_TARGET_OS" = "xmacosx"; then
++        if test "x$OPENJDK_TARGET_OS" = "xmacosx" || \
++            test "x$OPENJDK_TARGET_OS" = "xwaste"; then
+           AC_MSG_RESULT([yes])
+         else
+           AC_MSG_RESULT([no])
+--- a/make/autoconf/lib-freetype.m4
++++ b/make/autoconf/lib-freetype.m4
+@@ -103,6 +103,7 @@
+   FREETYPE_TO_USE=bundled
+   if test "x$OPENJDK_TARGET_OS" != "xwindows" && \
+       test "x$OPENJDK_TARGET_OS" != "xmacosx" && \
++      test "x$OPENJDK_TARGET_OS" != "xwaste" && \
+       test "x$OPENJDK_TARGET_OS" != "xaix"; then
+     FREETYPE_TO_USE=system
+   fi
+--- a/make/autoconf/libraries.m4
++++ b/make/autoconf/libraries.m4
+@@ -42,7 +42,8 @@
+ AC_DEFUN_ONCE([LIB_DETERMINE_DEPENDENCIES],
+ [
+   # Check if X11 is needed
+-  if test "x$OPENJDK_TARGET_OS" = xwindows || test "x$OPENJDK_TARGET_OS" = xmacosx; then
++  if test "x$OPENJDK_TARGET_OS" = xwindows || test "x$OPENJDK_TARGET_OS" = xmacosx || \
++      test "x$OPENJDK_TARGET_OS" = xwaste; then
+     # No X11 support on windows or macosx
+     NEEDS_LIB_X11=false
+   else
+@@ -52,7 +53,8 @@
+   fi
+ 
+   # Check if fontconfig is needed
+-  if test "x$OPENJDK_TARGET_OS" = xwindows || test "x$OPENJDK_TARGET_OS" = xmacosx; then
++  if test "x$OPENJDK_TARGET_OS" = xwindows || test "x$OPENJDK_TARGET_OS" = xmacosx || \
++      test "x$OPENJDK_TARGET_OS" = xwaste; then
+     # No fontconfig support on windows or macosx
+     NEEDS_LIB_FONTCONFIG=false
+   else
+@@ -62,8 +64,8 @@
+   fi
+ 
+   # Check if cups is needed
+-  if test "x$OPENJDK_TARGET_OS" = xwindows; then
+-    # Windows have a separate print system
++  if test "x$OPENJDK_TARGET_OS" = xwindows || test "x$OPENJDK_TARGET_OS" = xwaste; then
++    # These targets do not use CUPS
+     NEEDS_LIB_CUPS=false
+   else
+     NEEDS_LIB_CUPS=true
+@@ -189,7 +191,7 @@
+ AC_DEFUN_ONCE([LIB_SETUP_MISC_LIBS],
+ [
+   # Setup libm (the maths library)
+-  if test "x$OPENJDK_TARGET_OS" != "xwindows"; then
++  if test "x$OPENJDK_TARGET_OS" != "xwindows" && test "x$OPENJDK_TARGET_OS" != xwaste; then
+     AC_CHECK_LIB(m, cos, [], [
+         AC_MSG_NOTICE([Maths library was not found])
+     ])
+--- a/make/hotspot/lib/JvmMapfile.gmk
++++ b/make/hotspot/lib/JvmMapfile.gmk
+@@ -52,7 +52,8 @@
+ # Create a dynamic list of symbols from the built object files. This is highly
+ # platform dependent.
+ 
+-ifeq ($(call isTargetOs, linux), true)
++# llvm-nm uses the same address/type/name columns for Wasm.
++ifeq ($(call isTargetOs, linux waste), true)
+   DUMP_SYMBOLS_CMD := $(NM) $(NMFLAGS) --defined-only *$(OBJ_SUFFIX)
+   ifneq ($(FILTER_SYMBOLS_PATTERN), )
+     FILTER_SYMBOLS_PATTERN := $(FILTER_SYMBOLS_PATTERN)|
+--- a/make/hotspot/lib/JvmOverrideFiles.gmk
++++ b/make/hotspot/lib/JvmOverrideFiles.gmk
+@@ -28,6 +28,12 @@
+ ################################################################################
+ # This file contains explicit overrides of CFLAGS and/or precompiled header
+ # status for individual files on specific platforms.
++
++ifeq ($(call isTargetOs, waste), true)
++  # Guest function-table handles are not ELF addresses.
++  JVM_EXCLUDE_FILES += decoder_elf.cpp elfFile.cpp elfFuncDescTable.cpp \
++      elfStringTable.cpp elfSymbolTable.cpp
++endif
+ 
+ ifeq ($(TOOLCHAIN_TYPE), gcc)
+   BUILD_LIBJVM_vmStructs.cpp_CXXFLAGS := -fno-var-tracking-assignments

@@ -19,14 +19,17 @@ struct stat {
   long long st_size;
   long long st_blksize;
   long long st_blocks;
-  long long st_atime;
-  long long st_atime_nsec;
-  long long st_mtime;
-  long long st_mtime_nsec;
-  long long st_ctime;
-  long long st_ctime_nsec;
+  union { struct { long long st_atime; long long st_atime_nsec; };
+          struct timespec st_atim; };
+  union { struct { long long st_mtime; long long st_mtime_nsec; };
+          struct timespec st_mtim; };
+  union { struct { long long st_ctime; long long st_ctime_nsec; };
+          struct timespec st_ctim; };
   unsigned char __reserved[16];
 };
+#define stat64 stat
+#define fstat64 fstat
+#define lstat64 lstat
 
 _Static_assert(sizeof(struct stat) == 128, "stat must match the runtime write size");
 _Static_assert(_Alignof(struct stat) == 8, "wasm32 stat alignment");
@@ -35,14 +38,14 @@ _Static_assert(offsetof(struct stat, st_size) == 40, "stat size offset");
 _Static_assert(offsetof(struct stat, st_atime) == 64, "stat atime offset");
 _Static_assert(offsetof(struct stat, st_ctime_nsec) == 104, "stat ctime offset");
 
-#define S_IFMT   0170000u
-#define S_IFREG  0100000u
-#define S_IFDIR  0040000u
-#define S_IFLNK  0120000u
-#define S_IFIFO  0010000u
-#define S_IFCHR  0020000u
-#define S_IFBLK  0060000u
-#define S_IFSOCK 0140000u
+#define S_IFMT   0170000
+#define S_IFREG  0100000
+#define S_IFDIR  0040000
+#define S_IFLNK  0120000
+#define S_IFIFO  0010000
+#define S_IFCHR  0020000
+#define S_IFBLK  0060000
+#define S_IFSOCK 0140000
 #define S_ISREG(mode) (((mode) & S_IFMT) == S_IFREG)
 #define S_ISDIR(mode) (((mode) & S_IFMT) == S_IFDIR)
 #define S_ISLNK(mode) (((mode) & S_IFMT) == S_IFLNK)
@@ -67,15 +70,16 @@ _Static_assert(offsetof(struct stat, st_ctime_nsec) == 104, "stat ctime offset")
 #define S_ISWHT(mode) 0
 #define UTIME_NOW  ((1l << 30) - 1)
 #define UTIME_OMIT ((1l << 30) - 2)
-#define S_IRUSR 0400u
-#define S_IWUSR 0200u
-#define S_IXUSR 0100u
-#define S_IRGRP 0040u
-#define S_IWGRP 0020u
-#define S_IXGRP 0010u
-#define S_IROTH 0004u
-#define S_IWOTH 0002u
-#define S_IXOTH 0001u
+#define S_IRUSR 0400
+#define S_IWUSR 0200
+#define S_IXUSR 0100
+#define S_IEXEC S_IXUSR
+#define S_IRGRP 0040
+#define S_IWGRP 0020
+#define S_IXGRP 0010
+#define S_IROTH 0004
+#define S_IWOTH 0002
+#define S_IXOTH 0001
 #define S_IRWXU (S_IRUSR | S_IWUSR | S_IXUSR)
 #define S_IRWXG (S_IRGRP | S_IWGRP | S_IXGRP)
 #define S_IRWXO (S_IROTH | S_IWOTH | S_IXOTH)

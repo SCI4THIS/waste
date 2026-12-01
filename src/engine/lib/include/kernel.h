@@ -5,6 +5,11 @@
 #include "path.h"
 #include "resource.h"
 #include "../../../vfs/usr/include/waste/abi/fcntl.h"
+#include "../../../vfs/usr/include/waste/abi/credentials.h"
+#include "../../../vfs/usr/include/waste/abi/resource.h"
+#include "../../../vfs/usr/include/waste/abi/message.h"
+#include "../../../vfs/usr/include/waste/abi/mqueue.h"
+#include "../../../vfs/usr/include/waste/abi/aio.h"
 
 #include <stdint.h>
 #include <stddef.h>
@@ -45,8 +50,10 @@
 #define POSIX_SIGWINCH 28
 #define POSIX_SIGABRT 6
 #define POSIX_SIGBUS 7
+#define POSIX_SIGSEGV 11
 #define POSIX_SIGKILL 9
 #define POSIX_SIGALRM 14
+#define POSIX_SIGXFSZ 25
 #define POSIX_SIGSTOP 19
 #define POSIX_SIG_DFL UINT32_C(0)
 #define POSIX_SIG_IGN UINT32_C(0xfffffffe)
@@ -88,6 +95,8 @@ typedef struct {
 #define POSIX_E2BIG    7
 #define POSIX_ENOEXEC  8
 #define POSIX_EINTR    4
+#define POSIX_ECANCELED 125
+#define POSIX_EINPROGRESS 115
 #define POSIX_ESRCH    3
 #define POSIX_ENOMEM  12
 #define POSIX_EAGAIN  11
@@ -100,9 +109,13 @@ typedef struct {
 #define POSIX_EIO      5
 #define POSIX_EEXIST  17
 #define POSIX_EBUSY   16
+#define POSIX_ETIMEDOUT 110
 #define POSIX_ENOSYS  38
 #define POSIX_EDEADLK 35
 #define POSIX_ENOLCK 37
+#define POSIX_ENOMSG 42
+#define POSIX_EIDRM 43
+#define POSIX_EMSGSIZE 90
 #define POSIX_EOVERFLOW 75
 #define POSIX_F_GETLK WASTE_F_GETLK
 #define POSIX_F_SETLK WASTE_F_SETLK
@@ -111,10 +124,13 @@ typedef struct {
 #define POSIX_F_WRLCK WASTE_F_WRLCK
 #define POSIX_F_UNLCK WASTE_F_UNLCK
 #define POSIX_WNOHANG 1
+#define POSIX_WEXITED 4
+#define POSIX_WNOWAIT 0x01000000
 #define POSIX_WUNTRACED 2
 #define POSIX_WCONTINUED 8
 #define POSIX_TIOCGWINSZ 0x5413u
 #define POSIX_TIOCSWINSZ 0x5414u
+#define POSIX_FIONREAD 0x541bu
 #define POSIX_F_DUPFD WASTE_F_DUPFD
 #define POSIX_F_GETFD WASTE_F_GETFD
 #define POSIX_F_SETFD WASTE_F_SETFD
@@ -155,8 +171,28 @@ typedef enum {
 
 typedef struct posix_kernel_path_node posix_kernel_path_node;
 typedef struct posix_file_object posix_file_object;
+typedef struct posix_file_view {
+    uint64_t offset;
+    size_t length;
+    uint8_t *data;
+    void *backing;
+    void (*release)(void *);
+    struct posix_file_view *next;
+} posix_file_view;
 typedef struct posix_record_lock posix_record_lock;
 typedef struct posix_lock_owner posix_lock_owner;
+typedef struct posix_message_namespace posix_message_namespace;
+typedef struct posix_message_queue posix_message_queue;
+typedef struct posix_message posix_message;
+typedef struct posix_mqueue posix_mqueue;
+typedef struct posix_mqueue_description posix_mqueue_description;
+typedef struct { uint32_t flags, maxmsg, msgsize, curmsgs; } posix_mqueue_attr;
+
+typedef struct {
+    int32_t key, lspid, lrpid;
+    uint32_t uid, gid, cuid, cgid, mode, count, capacity;
+    uint64_t bytes, sent_at, received_at, changed_at;
+} posix_message_info;
 
 typedef struct {
     int type, whence;
@@ -169,6 +205,8 @@ struct posix_file_object {
     uint64_t resource_bytes;
     uint8_t *data;
     size_t data_capacity;
+    /* Inode-owned, stable shared backing; never guest pointers. */
+    posix_file_view *views;
     uint32_t refs;
     uint64_t inode;
     /* Shared inode attributes survive pathname removal and descriptor use.
@@ -236,7 +274,7 @@ typedef struct posix_ofd {
         struct {
             posix_kernel_path_node *node;
             posix_file_object *file;
-            size_t offset;
+            uint64_t offset;
             int readable;
             int writable;
         } regular;
@@ -269,6 +307,15 @@ struct posix_kernel_path_node {
 
 typedef uint64_t (*posix_clock_now_fn)(void *data);
 
+typedef struct posix_aio_request {
+    uint32_t refs, key, buffer, count;
+    int fd, operation, result, completed;
+    int64_t offset;
+    uint64_t sequence;
+    posix_ofd *ofd;
+    uint8_t *bytes;
+} posix_aio_request;
+
 /* A wait contains copied interests only; it never retains guest pointers. */
 typedef struct {
     int active;
@@ -278,22 +325,78 @@ typedef struct {
     posix_fd_set readfds;
     posix_fd_set writefds;
     posix_fd_set exceptfds;
+    /* Pin each descriptor object observed when this wait was registered.
+     * An fd number can be closed and reused while its owner is parked. */
+    posix_ofd *fd_ofds[POSIX_KERNEL_FD_MAX];
     int has_deadline;
     uint64_t deadline_ns;
     int has_signal_mask;
     posix_sigset saved_mask;
     posix_sigset temporary_mask;
+    int signal_wait;
+    posix_sigset signal_wait_set;
     /* Owned inode reference and normalized byte interests, never guest memory. */
     posix_file_object *lock_file;
     uint64_t lock_start, lock_end;
     int lock_type, lock_fd;
+    /* Shared queue identity and copied send bytes; no borrowed guest memory. */
+    posix_message_queue *message_queue;
+    posix_message *message_pending;
+    int message_operation;
+    int32_t message_selector;
+    posix_mqueue_description *mqueue_description;
+    posix_message *mqueue_pending;
+    int mqueue_operation, mqueue_descriptor;
+    posix_aio_request *aio_requests[WASTE_AIO_MAX];
+    uint32_t aio_count;
+    int aio_all;
 } posix_wait_record;
+
+#define POSIX_SI_USER 0
+#define POSIX_SI_KERNEL 128
+#define POSIX_SI_TKILL (-6)
+#define POSIX_CLD_EXITED 1
+#define POSIX_CLD_KILLED 2
+
+/* One standard occurrence per signal and queue; repeated occurrences retain
+ * the first sender. Valid only while the matching pending bit is set. */
+typedef struct {
+    int32_t code, pid;
+    uint32_t uid;
+    int32_t status;
+} posix_signal_info;
+
+/* Execution-local kernel state. The process owns the context list; selecting
+ * a context changes neither descriptors nor process-directed signal state. */
+typedef struct posix_thread_context {
+    uint64_t tid;
+    posix_wait_record wait;
+    posix_sigset signal_mask;
+    posix_sigset pending_signals;
+    posix_signal_info pending_signal_info[POSIX_SIGSET_BYTES * 8 + 1];
+    /* Signal consumed by this thread's most recent interrupted wait. */
+    int delivered_signal;
+    posix_sigset delivered_mask;
+    int aborting;
+    struct posix_thread_context *next;
+} posix_thread_context;
 
 /* Per-sandbox kernel. */
 typedef struct posix_kernel {
     waste_resource_budget *resources;
     posix_fd_entry fds[POSIX_KERNEL_FD_MAX];
-    posix_wait_record wait;
+    uint64_t nofile_cur, nofile_max;
+    uint64_t nproc_cur, nproc_max;
+    uint64_t stack_cur, stack_max;
+    uint64_t fsize_cur, fsize_max;
+    uint64_t data_cur, data_max;
+    uint64_t as_cur, as_max;
+    uint64_t rss_cur, rss_max;
+    uint64_t core_cur, core_max;
+    posix_thread_context initial_thread;
+    posix_thread_context *current_thread;
+    uint64_t next_tid;
+    uint32_t thread_count;
     posix_clock_now_fn clock_now;
     void *clock_data;
     posix_clock_now_fn realtime_now;
@@ -301,18 +404,17 @@ typedef struct posix_kernel {
     /* One process-owned alarm, independent of a blocking syscall's wait. */
     int alarm_active;
     uint64_t alarm_deadline_ns;
-    posix_sigset signal_mask;
     posix_sigset pending_signals;
-    /* Signal consumed by the most recent interrupted wait, if any. */
-    int delivered_signal;
-    /* Suppress recursive handler invocation during guest abort. */
-    int aborting;
+    posix_signal_info pending_signal_info[POSIX_SIGSET_BYTES * 8 + 1];
     int process_group_id;
     int session_id;
     int has_controlling_terminal;
     uint32_t uid;
     uint32_t gid;
     uint32_t creation_mask;
+    uint32_t real_uid, saved_uid, real_gid, saved_gid;
+    uint32_t supplementary_groups[WASTE_SUPPLEMENTARY_GROUP_MAX];
+    uint32_t supplementary_count;
     uint8_t signal_disposition[POSIX_SIGSET_BYTES * 8 + 1];
     uint32_t signal_handlers[POSIX_SIGSET_BYTES * 8 + 1];
     posix_sigset signal_action_masks[POSIX_SIGSET_BYTES * 8 + 1];
@@ -323,7 +425,65 @@ typedef struct posix_kernel {
     posix_inode_sequence *inode_sequence;
     posix_shm_namespace *shm_namespace;
     posix_lock_owner *lock_owner;
+    posix_message_namespace *messages;
+    posix_mqueue_description *mqueue_descriptors[WASTE_MQ_MAX];
+    posix_aio_request *aio_requests[WASTE_AIO_MAX];
+    uint64_t aio_sequence;
 } posix_kernel;
+
+int posix_kernel_aio_submit(posix_kernel *, uint32_t key, int operation, int fd,
+    uint32_t buffer, uint32_t count, int64_t offset, const uint8_t *write_bytes);
+int posix_kernel_aio_error(posix_kernel *, uint32_t key);
+int posix_kernel_aio_return(posix_kernel *, uint32_t key);
+int posix_kernel_aio_cancel(posix_kernel *, int fd, uint32_t key);
+int posix_kernel_aio_suspend(posix_kernel *, const uint32_t *keys, uint32_t count,
+    const uint64_t *deadline, int all);
+void posix_kernel_aio_clear(posix_kernel *);
+/* Pump visits requests in submission order. Prepare the returned read span
+ * before transfer; complete copies output before publishing completion. */
+posix_aio_request *posix_kernel_aio_next(posix_kernel *, uint64_t *cursor);
+int posix_kernel_aio_ready(const posix_kernel *, const posix_aio_request *);
+int posix_kernel_aio_transfer(posix_kernel *, posix_aio_request *);
+void posix_kernel_aio_complete(posix_aio_request *, int result);
+
+int posix_kernel_mq_open(posix_kernel *, const char *, int flags, uint32_t mode,
+                          const posix_mqueue_attr *);
+int posix_kernel_mq_named(const posix_kernel *, const char *);
+int posix_kernel_mq_close(posix_kernel *, int descriptor);
+int posix_kernel_mq_unlink(posix_kernel *, const char *);
+int posix_kernel_mq_getsetattr(posix_kernel *, int, const posix_mqueue_attr *, posix_mqueue_attr *);
+int posix_kernel_mq_send(posix_kernel *, int, const uint8_t *, uint32_t, uint32_t,
+                         const uint64_t *monotonic_deadline);
+int posix_kernel_mq_receive_peek(posix_kernel *, int, uint32_t, const uint64_t *monotonic_deadline);
+int posix_kernel_mq_receive(posix_kernel *, int, uint8_t *, uint32_t, uint32_t *,
+                            const uint64_t *monotonic_deadline);
+
+int posix_kernel_msgget(posix_kernel *, int32_t key, int flags);
+int posix_kernel_msgctl(posix_kernel *, int id, int command, posix_message_info *);
+int posix_kernel_msgsnd(posix_kernel *, int id, const uint8_t *, uint32_t length,
+                       int32_t type, int flags);
+/* Peek may enroll a blocking receiver. It never consumes a message. */
+int posix_kernel_msgrcv_peek(posix_kernel *, int id, uint32_t capacity,
+                            int32_t selector, int flags);
+int posix_kernel_msgrcv(posix_kernel *, int id, uint8_t *, uint32_t capacity,
+                       int32_t selector, int flags, int32_t *type);
+
+/* Borrowed active context; valid kernels are constructed with a non-NULL
+ * selection. Context addresses remain stable until explicit removal. */
+static inline posix_thread_context *posix_kernel_thread(const posix_kernel *kernel) {
+    return kernel ? kernel->current_thread : NULL;
+}
+
+/* Internal process/thread boundary. Handles increase monotonically for a
+ * kernel lifetime and are never recycled, including after fork. A new context
+ * inherits only the caller's signal mask. Errors leave output/state unchanged. */
+int posix_kernel_thread_create(posix_kernel *kernel, uint64_t *tid_out);
+int posix_kernel_thread_select(posix_kernel *kernel, uint64_t tid);
+int posix_kernel_thread_remove(posix_kernel *kernel, uint64_t tid);
+void posix_kernel_cancel_all_waits(posix_kernel *kernel);
+/* Infallible exec commit boundary: cancel every wait and retain only the
+ * selected caller, moving it into the embedded slot without recycling TIDs. */
+void posix_kernel_thread_exec(posix_kernel *kernel);
 
 /* --- Lifecycle --- */
 
@@ -350,6 +510,15 @@ int posix_kernel_set_shm_namespace(posix_kernel *kernel,
                                     posix_shm_namespace *namespace_);
 int posix_kernel_set_credentials(posix_kernel *kernel, uint32_t uid,
                                   uint32_t gid);
+int64_t posix_kernel_credentials(posix_kernel *kernel, uint32_t operation,
+                                  uint32_t value);
+void posix_kernel_exec_credentials(posix_kernel *kernel);
+int posix_kernel_set_groups(posix_kernel *kernel, uint32_t count,
+                             const uint32_t *groups);
+int posix_kernel_getrlimit(const posix_kernel *kernel, int resource,
+                            uint64_t *current, uint64_t *maximum);
+int posix_kernel_setrlimit(posix_kernel *kernel, int resource,
+                            uint64_t current, uint64_t maximum);
 int posix_kernel_umask(posix_kernel *kernel, int mask);
 
 /* Clone a process kernel.  Descriptor entries are copied while preserving
@@ -390,7 +559,7 @@ int posix_kernel_clock_now(const posix_kernel *kernel, int clock_id,
 int64_t posix_kernel_alarm(posix_kernel *kernel, uint32_t seconds);
 void posix_kernel_alarm_poll(posix_kernel *kernel);
 
-/* Poll/cancel the pointer-free wait record. */
+/* Poll/cancel the guest-pointer-free wait record and release its pinned OFDs. */
 int posix_kernel_wait_poll(posix_kernel *kernel);
 int posix_kernel_wait_active(const posix_kernel *kernel);
 uint64_t posix_kernel_wait_generation(const posix_kernel *kernel);
@@ -411,9 +580,28 @@ void posix_kernel_set_signal_mask(posix_kernel *kernel,
 void posix_kernel_get_signal_mask(const posix_kernel *kernel,
                                   posix_sigset *mask);
 int posix_kernel_signal_raise(posix_kernel *kernel, int signal);
+int posix_kernel_thread_signal_raise(posix_kernel *kernel, uint64_t tid, int signal);
+int posix_kernel_signal_raise_info(posix_kernel *kernel, int signal,
+                                   const posix_signal_info *info);
+int posix_kernel_thread_signal_raise_info(posix_kernel *kernel, uint64_t tid,
+                                          int signal, const posix_signal_info *info);
+/* Selected thread's process/thread union, without consuming either queue. */
+int posix_kernel_signal_unmasked_pending(const posix_kernel *kernel);
+/* Copy interests once, accept one selected-thread/process occurrence, or
+ * retain an ordinary wait and return -EAGAIN. Unrelated delivery is -EINTR. */
+int posix_kernel_signal_wait(posix_kernel *kernel, const posix_sigset *set);
+/* As above, with an absolute monotonic deadline. A timeout returns -EAGAIN. */
+int posix_kernel_signal_timedwait(posix_kernel *kernel, const posix_sigset *set,
+                                  uint64_t deadline_ns);
+/* Output is copied on acceptance only and is never retained across a wait. */
+int posix_kernel_signal_wait_info(posix_kernel *kernel, const posix_sigset *set,
+                                   const uint64_t *deadline_ns, posix_signal_info *info);
 int posix_kernel_signal_clear(posix_kernel *kernel, int signal);
 int posix_kernel_signal_pending(const posix_kernel *kernel, int signal);
 int posix_kernel_signal_last_delivered(posix_kernel *kernel);
+/* Take the claimed number and its mask before interrupted-wait restoration.
+ * The copied mask belongs to this delivery, never to a later nested handler. */
+int posix_kernel_signal_take_delivery(posix_kernel *kernel, posix_sigset *mask);
 /* Consume one unmasked pending signal, cancel the interrupted wait, and
    publish its number through signal_last_delivered. Returns 0 or -EINTR. */
 int posix_kernel_signal_interrupt(posix_kernel *kernel);
@@ -432,6 +620,7 @@ int posix_kernel_signal_set_action_mask(posix_kernel *kernel, int signal,
 int posix_kernel_signal_get_action_mask(const posix_kernel *kernel, int signal,
                                         posix_sigset *mask);
 int posix_kernel_signal_enter_handler(posix_kernel *kernel, int signal,
+                                      const posix_sigset *entry_mask,
                                       posix_sigset *saved_mask);
 void posix_kernel_signal_leave_handler(posix_kernel *kernel,
                                        const posix_sigset *saved_mask);
@@ -485,6 +674,7 @@ int posix_kernel_terminal_set_winsize(posix_kernel *kernel, int fd,
 /* Create a pipe.  fds[0] = read end, fds[1] = write end.
    Returns 0 on success or negative errno. */
 int posix_kernel_pipe(posix_kernel *kernel, int fds[2]);
+int posix_kernel_fionread(const posix_kernel *kernel, int fd, int *available);
 
 /* --- Descriptor operations --- */
 
@@ -502,6 +692,12 @@ int posix_kernel_readdir(posix_kernel *kernel, int fd, char *name,
                          size_t capacity, posix_path_metadata *metadata);
 int posix_kernel_lseek(posix_kernel *kernel, int fd, int64_t offset,
                        int whence, int64_t *result);
+int posix_kernel_seek(posix_kernel *kernel, int fd, int64_t offset,
+                      int whence, int64_t maximum, int64_t *result);
+int posix_kernel_pread(posix_kernel *kernel, int fd, void *buffer,
+                       size_t count, int64_t offset);
+int posix_kernel_pwrite(posix_kernel *kernel, int fd, const void *buffer,
+                        size_t count, int64_t offset);
 
 /* Duplicate a descriptor to the lowest available fd.
    Returns the new fd or negative errno. */
@@ -524,6 +720,10 @@ int posix_kernel_set_status_flags(posix_kernel *kernel, int fd, int flags);
  * record and returns -EAGAIN; cancellation/signal delivery uses that record. */
 int posix_kernel_record_lock(posix_kernel *kernel, int fd, int command,
                               posix_flock *lock);
+int posix_kernel_record_lock64(posix_kernel *kernel, int fd, int command,
+                                posix_flock *lock);
+int posix_kernel_fallocate(posix_kernel *kernel, int fd, int64_t offset, int64_t length);
+int posix_kernel_fadvise(posix_kernel *kernel, int fd, int64_t offset, int64_t length, int advice);
 void posix_kernel_close_on_exec(posix_kernel *kernel);
 
 /* --- I/O (negative errno; blocking EAGAIN registers a resumable wait) --- */
@@ -555,6 +755,20 @@ void posix_file_object_retain(posix_file_object *object);
 uint32_t posix_kernel_file_link_count(const posix_kernel *kernel,
                                       const posix_file_object *object);
 void posix_kernel_file_release(posix_file_object *object);
+posix_file_view *posix_kernel_file_find_view(posix_file_object *object,
+                                             uint64_t offset, size_t length);
+/* Takes backing ownership only on success. Data must be independent stable
+ * storage, initialized from the file, and views must not overlap. */
+int posix_kernel_file_add_view(posix_file_object *object, uint64_t offset,
+                               size_t length, uint8_t *data, void *backing,
+                               void (*release)(void *));
+void posix_kernel_file_sync_views(posix_file_object *object);
+/* With no external backing users, publish valid bytes, detach the owned view
+ * and release its backing. The caller owns that lifetime precondition. */
+int posix_kernel_file_remove_view(posix_file_object *object, posix_file_view *view);
+/* Nonallocating mapping commit: reset only non-file bytes in this range. */
+void posix_kernel_file_zero_view_tails(posix_file_object *object,
+                                      uint64_t offset, uint64_t length);
 int posix_kernel_file_write_object(posix_kernel *kernel,
                                    posix_file_object *object,
                                    uint64_t offset, const void *buf,

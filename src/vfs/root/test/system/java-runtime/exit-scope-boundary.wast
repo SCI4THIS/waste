@@ -1,0 +1,15 @@
+;; Exit callback leases are private to shared application contexts and typed.
+(module $raw-exit-scope
+  (import "waste_kernel" "callback_retain_exit_v1" (func $retain (param i32 i32 i32) (result i32)))
+  (import "waste_kernel" "callback_publish_exit_v1" (func $publish (param i32) (result i32)))
+  (import "waste_kernel" "callback_claim_exit_v1" (func $claim (param i32) (result i32)))
+  (func (export "retain") (result i32) i32.const 1 i32.const 0 i32.const 0 call $retain)
+  (func (export "publish") (result i32) i32.const 1 call $publish)
+  (func (export "claim") (result i32) i32.const 1 call $claim))
+(assert_return (invoke $raw-exit-scope "retain") (i32.const -38))
+(assert_return (invoke $raw-exit-scope "publish") (i32.const -38))
+(assert_return (invoke $raw-exit-scope "claim") (i32.const -38))
+(assert_unlinkable (module (import "waste_kernel" "callback_retain_exit_v1" (func (param i32 i32) (result i32)))) "function import type mismatch")
+(assert_unlinkable (module (import "waste_kernel" "callback_retain_exit_v1" (func (param i32 i32 i64) (result i32)))) "function import type mismatch")
+(assert_unlinkable (module (import "waste_kernel" "callback_publish_exit_v1" (func (param i64) (result i32)))) "function import type mismatch")
+(assert_unlinkable (module (import "waste_kernel" "callback_claim_exit_v1" (func (param i32)))) "function import type mismatch")

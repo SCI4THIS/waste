@@ -584,6 +584,11 @@ async function run(wasmBuf, source, probeBuf, packagedFiles, buildMtime, vfs, vf
         exp.waste_wast_set_execution_limits?.(timeout, cancel) !== 0)
       throw new Error("Invalid execution limits");
   }
+  const memoryPages = executionLimits?.maxMemoryPages ?? 0;
+  if (!Number.isInteger(memoryPages) || memoryPages < 0 || memoryPages > 32768 ||
+      !exp.waste_wast_set_memory_budget_pages ||
+      exp.waste_wast_set_memory_budget_pages(memoryPages) !== 0)
+    throw new Error("Invalid resident memory limit");
   // Interactive Bash and suites use the same scheduling default as native.
   // A runnable child must let the engine revisit other processes' deadlines.
   const pump = executionLimits?.pumpQuantumMs ?? WASTE_CONFIG.EXECUTION_DEFAULT_PUMP_QUANTUM_MS;

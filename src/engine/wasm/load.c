@@ -268,8 +268,19 @@ static exec_status instantiate_imports(waste_exec_engine *eng,
             const exec_host_import *binding =
                 find_host_import(imports, module_name, name);
             if (!binding || !binding->function) return exec_fail(err, EXEC_ERROR_NOT_FOUND, "unresolved function import");
-            if (binding->has_wasm_type && !func_type_is_subtype(
-                    binding->type_owner, binding->type_index, eng, type_index)) {
+            int scalar_match = 1;
+            if (binding->scalar_signature) {
+                const exec_scalar_signature *signature = binding->scalar_signature;
+                const exec_func_type *type = &eng->types[type_index];
+                scalar_match = signature->param_count == (uint32_t)type->param_count &&
+                    signature->result_count == (uint32_t)type->result_count;
+                for (uint32_t p = 0; scalar_match && p < signature->param_count; p++)
+                    scalar_match = type->params[p] == signature->params[p];
+                for (uint32_t r = 0; scalar_match && r < signature->result_count; r++)
+                    scalar_match = type->results[r] == signature->results[r];
+            }
+            if (!scalar_match || (binding->has_wasm_type && !func_type_is_subtype(
+                    binding->type_owner, binding->type_index, eng, type_index))) {
                 if (err) {
                     err->status = EXEC_ERROR_FORMAT;
                     snprintf(err->message, sizeof(err->message),
@@ -316,7 +327,7 @@ static exec_status instantiate_imports(waste_exec_engine *eng,
             uint32_t flags = limits->flags;
             uint64_t initial = limits->minimum;
             uint64_t maximum = limits->maximum;
-            if ((flags & 0xfau) ||
+            if ((flags & ~7u) || ((flags & 2u) && !(flags & 1u)) ||
                 initial > ((flags&4u) ? EXEC_MEM64_MAX_PAGES : EXEC_MEM32_MAX_PAGES) ||
                 ((flags&1u) && (maximum < initial ||
                     maximum > ((flags&4u) ? EXEC_MEM64_MAX_PAGES : EXEC_MEM32_MAX_PAGES))) ||
@@ -329,12 +340,14 @@ static exec_status instantiate_imports(waste_exec_engine *eng,
                     memory, initial, maximum, flags, err);
                 if (status != EXEC_OK) return status;
                 memory->resources = eng->execution_control ? eng->execution_control->resources : NULL;
+                memory->atomic_control = eng->execution_control;
                 eng->owns_memories[eng->memory_count] = 1;
             }
             if (!memory) return exec_fail(err,EXEC_ERROR_NOT_FOUND,"unresolved memory import");
             uint64_t current_pages = memory->process_virtual_memory ?
                 memory->linear_pages : memory->pages;
             if (memory->is_64 != ((flags & 4u) != 0) ||
+                memory->is_shared != ((flags & 2u) != 0) ||
                 current_pages < initial ||
                 ((flags&1u) && (!memory->has_max || memory->max_pages>maximum)) ||
                 (memory->pages && !memory->page_data)) return exec_fail(err,EXEC_ERROR_FORMAT,"memory import type mismatch");
@@ -350,19 +363,27 @@ static exec_status instantiate_imports(waste_exec_engine *eng,
                 return exec_fail(err,EXEC_ERROR_FORMAT,"invalid global import type");
             exec_global *global=find_global_import(imports,module_name,name);
             if (analysis) {
-                if (is_reference_type(value_type) &&
-                    !is_nullable_reference_type(value_type))
-                    return exec_fail(err, EXEC_ERROR_UNSUPPORTED,
-                                     "analysis requires nullable imported references");
                 global = &eng->owned_globals[eng->global_count];
                 global->type_owner = eng;
                 global->value = default_value(value_type);
+                /* Constant expressions need the declared reference type.
+                 * A non-null placeholder carries no live object identity:
+                 * analysis never invokes code or exports its instance. */
+                if (is_reference_type(value_type) &&
+                    !is_nullable_reference_type(value_type))
+                    global->value.ref = 0;
                 global->mutable_ = mutability;
             }
             if (!global) return exec_fail(err,EXEC_ERROR_NOT_FOUND,"unresolved global import");
             if (!global_type_is_compat(global->type_owner,global->value.type,eng,value_type,mutability) ||
                 global->mutable_!=mutability)
                 return exec_fail(err,EXEC_ERROR_FORMAT,"global import type mismatch");
+            if (strcmp(module_name, "env") == 0) {
+                if (strcmp(name, "__stack_pointer") == 0)
+                    eng->abi_global_kinds[eng->global_count] = EXEC_ABI_GLOBAL_STACK;
+                else if (strcmp(name, "__tls_base") == 0)
+                    eng->abi_global_kinds[eng->global_count] = EXEC_ABI_GLOBAL_TLS;
+            }
             eng->globals[eng->global_count++]=global; eng->import_global_count++;
         } else if (declaration->kind == WASM_IMPORT_TAG) {
             uint32_t attribute = declaration->descriptor.tag.attribute;
@@ -476,6 +497,12 @@ static exec_status parse_exports(waste_exec_engine *eng, wasm_reader *sec, exec_
             return exec_fail(err, EXEC_ERROR_FORMAT,
                              "export name exceeds supported representation");
         eng->exports[i].index = idx; eng->exports[i].kind=kind;
+        if (kind == 3) {
+            if (strcmp(eng->exports[i].name, "__stack_pointer") == 0)
+                eng->abi_global_kinds[idx] |= EXEC_ABI_GLOBAL_STACK;
+            else if (strcmp(eng->exports[i].name, "__tls_base") == 0)
+                eng->abi_global_kinds[idx] |= EXEC_ABI_GLOBAL_TLS;
+        }
         if (kind == 0) eng->declared_funcs[idx] = 1;
         for (uint32_t j = 0; j < i; j++)
             if (strcmp(eng->exports[j].name, eng->exports[i].name) == 0)
@@ -491,7 +518,9 @@ static exec_status parse_memory(waste_exec_engine *eng, wasm_reader *sec, exec_e
     for (uint32_t i = 0; i < count; i++) {
         uint64_t initial, maximum = 0;
         uint8_t flags;
-        if (!wasm_reader_read_u8(sec, &flags) || (flags & 0xfau) || !wasm_reader_read_u64(sec, &initial) ||
+        if (!wasm_reader_read_u8(sec, &flags) || (flags & ~7u) ||
+            ((flags & 2u) && !(flags & 1u)) ||
+            !wasm_reader_read_u64(sec, &initial) ||
             ((flags & 1u) && !wasm_reader_read_u64(sec, &maximum)) ||
             initial > ((flags&4u) ? EXEC_MEM64_MAX_PAGES : EXEC_MEM32_MAX_PAGES) ||
             ((flags & 1u) &&
@@ -505,6 +534,7 @@ static exec_status parse_memory(waste_exec_engine *eng, wasm_reader *sec, exec_e
         if (status != EXEC_OK) return status;
         eng->memories[index]=memory;
         memory->resources = eng->execution_control ? eng->execution_control->resources : NULL;
+        memory->atomic_control = eng->execution_control;
         eng->owns_memories[index]=1;
         eng->memory_count++;
         if (!eng->memory) eng->memory=memory;
@@ -860,6 +890,11 @@ static exec_status parse_tags(waste_exec_engine *eng, wasm_reader *sec,
         uint32_t index = eng->tag_count;
         exec_tag *tag = &eng->owned_tags[index];
         wasm_instance_initialize_tag(tag, eng, type_index);
+        if (eng->execution_control) {
+            if (eng->execution_control->exception_reference_cursor >= UINT32_C(0x3ffffffe))
+                return exec_fail(err, EXEC_ERROR_RESOURCE, "exception identity exhausted");
+            tag->identity = ++eng->execution_control->exception_reference_cursor;
+        }
         eng->tag_types[index] = type_index;
         eng->tags[index] = tag;
         eng->tag_count++;
@@ -883,7 +918,8 @@ static exec_status parse_start(waste_exec_engine *eng, wasm_reader *sec, exec_er
     return EXEC_OK;
 }
 
-static exec_status parse_data(waste_exec_engine *eng, wasm_reader *sec, exec_error *err) {
+static exec_status parse_data(waste_exec_engine *eng, wasm_reader *sec,
+        const exec_imports *imports, exec_error *err) {
     uint32_t count;
     if (!wasm_reader_read_u32(sec, &count)) return exec_fail(err, EXEC_ERROR_FORMAT, "invalid data count");
     if (eng->has_data_count && count != eng->declared_data_count)
@@ -929,6 +965,12 @@ static exec_status parse_data(waste_exec_engine *eng, wasm_reader *sec, exec_err
                          "out of bounds memory access");
             }
         } else if (!eng->instantiation_trapped) {
+            if (length && imports && imports->before_data &&
+                !eng->owns_memories[memory_index]) {
+                status = imports->before_data(imports->segment_context, memory,
+                                              offset, length, err);
+                if (status != EXEC_OK) return status;
+            }
             exec_error write_error;
             memset(&write_error, 0, sizeof(write_error));
             if (exec_memory_write(memory, offset, data, length,
@@ -946,7 +988,7 @@ static exec_status parse_data(waste_exec_engine *eng, wasm_reader *sec, exec_err
 }
 
 static exec_status parse_elements(waste_exec_engine *eng, wasm_reader *sec,
-                                  exec_error *err) {
+        const exec_imports *imports, exec_error *err) {
     uint32_t count;
     if (!wasm_reader_read_u32(sec, &count) || count > WAST_MAX_ELEM_SEGS)
         return exec_fail(err, EXEC_ERROR_FORMAT, "invalid element count");
@@ -1063,6 +1105,12 @@ static exec_status parse_elements(waste_exec_engine *eng, wasm_reader *sec,
                      sizeof(eng->instantiation_error),
                      "out of bounds table access");
             apply_segment = 0;
+        }
+        if (apply_segment && item_count && imports && imports->before_elements &&
+            table_index < eng->import_table_count) {
+            exec_status status = imports->before_elements(imports->segment_context,
+                                                          eng->tables[table_index], err);
+            if (status != EXEC_OK) return status;
         }
         if (apply_segment)
             for (uint32_t item = 0; item < item_count; item++)
@@ -1195,7 +1243,7 @@ static exec_status parse_body(waste_exec_engine *eng, exec_func *func,
                     FREE_CODE(code, code_size); return exec_fail(err, EXEC_ERROR_FORMAT, "invalid block type index");
                 }
                 exec_func_type *block_sig = &eng->types[type_index];
-                instr.block_param_count = (uint8_t)block_sig->param_count;
+                instr.block_param_count = (uint16_t)block_sig->param_count;
                 instr.block_result_count = (uint8_t)block_sig->result_count;
                 instr.block_type_index = type_index;
             }
@@ -1470,6 +1518,31 @@ static exec_status parse_body(waste_exec_engine *eng, exec_func *func,
                 instr.heap_type = source_type;
                 instr.target_heap_type = target_type;
             }
+        } else if (byte == 0xFE) {
+            uint32_t sub, align, memory_index = 0;
+            wasm_atomic_info info;
+            if (!wasm_reader_read_u32(body, &sub) || !wasm_atomic_get_info(sub, &info)) {
+                FREE_CODE(code, code_size);
+                return exec_fail(err, EXEC_ERROR_FORMAT, "unknown or truncated atomic opcode");
+            }
+            instr.opcode = byte;
+            instr.simd_op = sub;
+            if (info.kind == WASM_ATOMIC_FENCE) {
+                uint8_t reserved;
+                if (!wasm_reader_read_u8(body, &reserved) || reserved) {
+                    FREE_CODE(code, code_size);
+                    return exec_fail(err, EXEC_ERROR_FORMAT, "invalid atomic fence immediate");
+                }
+            } else {
+                if (!wasm_reader_read_u32(body, &align) || align >= 0x80u ||
+                    ((align & 0x40u) && !wasm_reader_read_u32(body, &memory_index)) ||
+                    !wasm_reader_read_u64(body, &instr.u64_imm)) {
+                    FREE_CODE(code, code_size);
+                    return exec_fail(err, EXEC_ERROR_FORMAT, "invalid atomic memory immediate");
+                }
+                instr.alignment = align & 0x3fu;
+                instr.memory_index = memory_index;
+            }
         } else if (byte == 0xFD) {
             uint32_t simd_op;
             wast_simd_info simd_info;
@@ -1703,10 +1776,30 @@ exec_status exec_materialize_function(waste_exec_engine *engine,
 
 /* ---- Module loader ---- */
 
+/* A discarded instance may already have written active element segments to
+ * imported tables. Trap instances escape to the caller and retain their code;
+ * other failures must remove these references before releasing the engine. */
+static void discard_partial_instance(waste_exec_engine *engine) {
+    for (uint32_t i = 0; i < engine->import_table_count; i++) {
+        exec_table *table = engine->tables[i];
+        if (!table) continue;
+        for (uint64_t j = 0; j < table->size; j++) {
+            exec_table_element *entry = &table->elements[j];
+            if (entry->owner == engine) {
+                entry->owner = NULL;
+                entry->func_idx = 0;
+            }
+        }
+    }
+    exec_free(engine);
+}
+
 static exec_status load_decoded_with_imports(
         const uint8_t *bytes, size_t size, const wasm_module *module,
         const exec_imports *imports, waste_exec_engine **eng_out,
-        exec_module_footprint *measure, exec_error *err) {
+        exec_module_footprint *measure,
+        exec_status (*inspect)(const waste_exec_engine *, exec_error *),
+        exec_error *err) {
     if (!bytes || !module || module->source != bytes ||
         module->source_size != size || !eng_out)
         return exec_fail(err, EXEC_ERROR_FORMAT, "null input");
@@ -1756,18 +1849,18 @@ static exec_status load_decoded_with_imports(
             if (!wasm_reader_read_u8(&r, &section_id) ||
                 !wasm_reader_read_u32(&r, &section_size) ||
                 !wasm_reader_read_subreader(&r, section_size, &sec)) {
-                exec_free(eng);
+                discard_partial_instance(eng);
                 return exec_fail(err, EXEC_ERROR_FORMAT,
                                  "truncated section");
             }
         }
         if (section_id != 0) {
             if (section_id > 13) {
-                exec_free(eng);
+                discard_partial_instance(eng);
                 return exec_fail(err, EXEC_ERROR_UNSUPPORTED, "unsupported standard section");
             }
             if (section_id <= 13 && seen_sections[section_id]) {
-                exec_free(eng);
+                discard_partial_instance(eng);
                 return exec_fail(err, EXEC_ERROR_FORMAT, "duplicate standard section");
             }
             if (section_id <= 13) seen_sections[section_id] = 1;
@@ -1777,7 +1870,7 @@ static exec_status load_decoded_with_imports(
                                    section_id == 12 ? 11 :
                                    section_id == 10 ? 12 : 13;
             if (section_rank < last_section_rank) {
-                exec_free(eng);
+                discard_partial_instance(eng);
                 return exec_fail(err, EXEC_ERROR_FORMAT, "out-of-order section");
             }
             last_section_rank = section_rank;
@@ -1807,9 +1900,9 @@ static exec_status load_decoded_with_imports(
             case 6:  st = parse_globals(eng, &sec, err); break;
             case 7:  st = parse_exports(eng, &sec, err); break;
             case 8:  st = parse_start(eng, &sec, err);   break;
-            case 9:  st = parse_elements(eng, &sec, err); break;
+            case 9:  st = parse_elements(eng, &sec, imports, err); break;
             case 10: st = parse_code(eng, &sec, measure, err);    break;
-            case 11: st = parse_data(eng, &sec, err);    break;
+            case 11: st = parse_data(eng, &sec, imports, err); break;
             case 12:
                 if (!wasm_reader_read_u32(&sec, &eng->declared_data_count))
                     st = exec_fail(err, EXEC_ERROR_FORMAT,
@@ -1830,11 +1923,11 @@ static exec_status load_decoded_with_imports(
                 (uint64_t)eng->import_func_count + eng->func_count;
         }
         if (st != EXEC_OK) {
-            exec_free(eng);
+            discard_partial_instance(eng);
             return st;
         }
         if (section_id != 0 && sec.cursor != sec.end) {
-            exec_free(eng);
+            discard_partial_instance(eng);
             return exec_fail(err, EXEC_ERROR_FORMAT, "trailing bytes in section");
         }
     }
@@ -1846,18 +1939,20 @@ static exec_status load_decoded_with_imports(
         const char *message = eng->func_count != 0 && !seen_sections[10] ?
             "function and code section count mismatch" :
             "data count section required or inconsistent";
-        exec_free(eng);
+        discard_partial_instance(eng);
         return exec_fail(err, EXEC_ERROR_FORMAT, message);
     }
 
     /* Analysis owns only private objects and discards decoded bodies. Never
        run start code or expose this non-executable instance to a caller. */
     if (measure) {
-        exec_free(eng);
-        return EXEC_OK;
+        exec_status status = inspect ? inspect(eng, err) : EXEC_OK;
+        discard_partial_instance(eng);
+        return status;
     }
 
-    if (eng->has_start && !eng->instantiation_trapped) {
+    if (eng->has_start && !eng->instantiation_trapped &&
+        !(imports && imports->defer_start)) {
         wasm_value start_results[WAST_MAX_RESULTS];
         int start_result_count = 0;
         exec_error start_err;
@@ -1874,7 +1969,7 @@ static exec_status load_decoded_with_imports(
                 *eng_out = eng;
                 return st2;
             }
-            exec_free(eng);
+            discard_partial_instance(eng);
             return st2;
         }
     }
@@ -1896,7 +1991,7 @@ exec_status exec_load_decoded_with_imports(
         const exec_imports *imports, waste_exec_engine **eng_out,
         exec_error *err) {
     return load_decoded_with_imports(bytes, size, module, imports, eng_out,
-                                     NULL, err);
+                                     NULL, NULL, err);
 }
 
 static exec_status reject_analysis_import(void *data, const wasm_value *args,
@@ -1908,8 +2003,10 @@ static exec_status reject_analysis_import(void *data, const wasm_value *args,
                      "stream validation cannot execute imports");
 }
 
-exec_status exec_validate_functions_streamed(const wasm_module *module,
-        exec_module_footprint *measure, exec_error *err) {
+static exec_status validate_module_streamed(const wasm_module *module,
+        exec_module_footprint *measure,
+        exec_status (*inspect)(const waste_exec_engine *, exec_error *),
+        exec_error *err) {
     if (!measure) return exec_fail(err, EXEC_ERROR_FORMAT, "null validation metrics");
     memset(measure, 0, sizeof(*measure));
     if (!module || !module->fully_decoded || !module->source ||
@@ -1934,9 +2031,21 @@ exec_status exec_validate_functions_streamed(const wasm_module *module,
                            .function_count = function_count};
     waste_exec_engine *unused = NULL;
     exec_status status = load_decoded_with_imports(
-        module->source, module->source_size, module, &imports, &unused, measure, err);
+        module->source, module->source_size, module, &imports, &unused, measure, inspect, err);
     free(bindings);
     return status;
+}
+
+exec_status exec_validate_functions_streamed(const wasm_module *module,
+        exec_module_footprint *measure, exec_error *err) {
+    return validate_module_streamed(module, measure, NULL, err);
+}
+
+exec_status exec_validate_module_streamed(const wasm_module *module,
+        exec_status (*inspect)(const waste_exec_engine *, exec_error *),
+        exec_error *err) {
+    exec_module_footprint measure;
+    return validate_module_streamed(module, &measure, inspect, err);
 }
 
 /* Streaming diagnostic. Only type/function declarations and instruction bodies

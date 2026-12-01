@@ -38,6 +38,7 @@ include $(foreach utility,$(COREUTILS_UTILITIES),$(AUX_DIR)/$(utility)/sources.m
 COREUTILS_ALL_OBJECTS := $(sort $(foreach utility,$(COREUTILS_UTILITIES),$(COREUTILS_OBJECTS_$(utility))))
 
 .PHONY: coreutils coreutils-stage coreutils-bootstrap coreutils-source-package install-coreutils install-coreutils-notices
+.PHONY: test-coreutils test-coreutils-browser
 coreutils: $(COREUTILS_UTILITIES)
 all: coreutils
 coreutils-stage: $(COREUTILS_STAGE_STAMP)
@@ -110,3 +111,16 @@ install-coreutils-notices: $(COREUTILS_STAGE_STAMP)
 
 coreutils-source-package: coreutils $(COREUTILS_DIR)/source-package.sh
 	bash "$(COREUTILS_DIR)/source-package.sh" "$(REPO_ROOT)" "$(abspath $(COREUTILS_BUILD))" "$(abspath $(BUILD_DIR))" $(COREUTILS_UTILITIES)
+
+test-coreutils: install-coreutils aux-test-runner
+	bash "$(AUX_DIR)/run-wast-tests.sh" "$(REPO_ROOT)" "$(VFS_ROOT)" coreutils \
+		"$(COREUTILS_DIR)/test/system" "$(abspath $(COREUTILS_BUILD))/tests" "$(abspath $(WASM_RUNNER))" \
+		"$(COREUTILS_DIR)/test/system/setup.sh"
+
+test-coreutils-browser: test-coreutils
+	$(MAKE) -C "$(REPO_ROOT)/src/html-rt" bash-html
+	cd "$(REPO_ROOT)" && node src/html-rt/test/guest-session/worker.cjs build/html-rt/bash.html \
+		src/vfs/root/test/aux/coreutils/browser.json
+	cd "$(REPO_ROOT)" && node src/html-rt/test/offline-browser.cjs build/html-rt/bash.html \
+		--guest-session-only=src/vfs/root/test/aux/coreutils/browser.json
+	cp "$(REPO_ROOT)/build/html-rt/offline-browser-check/browser-session-results.json" "$(abspath $(COREUTILS_BUILD))/chromium.json"

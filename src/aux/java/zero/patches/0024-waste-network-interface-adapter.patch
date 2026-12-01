@@ -1,0 +1,28 @@
+--- a/src/java.base/unix/native/libnet/NetworkInterface.c
++++ b/src/java.base/unix/native/libnet/NetworkInterface.c
+@@ -1378,1 +1378,25 @@
++#elif defined(WASTE)
++/* WASTE does not expose host interfaces to the guest JVM. */
++static int openSocketWithFallback(JNIEnv *env, const char *ifname) {
++    (void) env; (void) ifname; return -1;
++}
++static netif *enumIPv4Interfaces(JNIEnv *env, int sock, netif *ifs) {
++    (void) env; (void) sock; return ifs;
++}
++static netif *enumIPv6Interfaces(JNIEnv *env, int sock, netif *ifs) {
++    (void) env; (void) sock; return ifs;
++}
++static int getIndex(int sock, const char *name) {
++    (void) sock; (void) name; return -1;
++}
++static int getMacAddress(JNIEnv *env, const char *ifname,
++                         const struct in_addr *addr, unsigned char *buf) {
++    (void) env; (void) ifname; (void) addr; (void) buf; return -1;
++}
++static int getMTU(JNIEnv *env, int sock, const char *ifname) {
++    (void) env; (void) sock; (void) ifname; return -1;
++}
++static int getFlags(int sock, const char *ifname, int *flags) {
++    (void) sock; (void) ifname; (void) flags; return -1;
++}
+ #endif /* __linux__ */

@@ -1,0 +1,747 @@
+--- a/src/hotspot/share/utilities/globalDefinitions.hpp
++++ b/src/hotspot/share/utilities/globalDefinitions.hpp
+@@ -440,6 +440,17 @@
+ 
+ typedef intptr_t  intx;
+ typedef uintptr_t uintx;
++
++// Guest scheduler identities need not have the native pointer width.
++#ifdef WASTE
++typedef uint64_t os_thread_id_t;
++const os_thread_id_t OS_THREAD_ID_NONE = 0;
++#define OS_THREAD_ID_FORMAT UINT64_FORMAT
++#else
++typedef intx os_thread_id_t;
++const os_thread_id_t OS_THREAD_ID_NONE = -1;
++#define OS_THREAD_ID_FORMAT UINTX_FORMAT
++#endif
+ 
+ const intx  min_intx  = (intx)1 << (sizeof(intx)*BitsPerByte-1);
+ const intx  max_intx  = (uintx)min_intx - 1;
+--- a/src/hotspot/share/runtime/os.hpp
++++ b/src/hotspot/share/runtime/os.hpp
+@@ -575,7 +575,7 @@
+   static void free_thread(OSThread* osthread);
+ 
+   // thread id on Linux/64bit is 64bit, on Windows it's 32bit
+-  static intx current_thread_id();
++  static os_thread_id_t current_thread_id();
+   static int current_process_id();
+ 
+   // Short standalone OS sleep routines suitable for slow path spin loop.
+--- a/src/hotspot/share/utilities/ostream.hpp
++++ b/src/hotspot/share/utilities/ostream.hpp
+@@ -159,13 +159,13 @@
+ class ttyLocker: StackObj {
+   friend class ttyUnlocker;
+  private:
+-  intx _holder;
+-
+- public:
+-  static intx  hold_tty();                // returns a "holder" token
+-  static void  release_tty(intx holder);  // must witness same token
++  os_thread_id_t _holder;
++
++ public:
++  static os_thread_id_t  hold_tty();                // returns a "holder" token
++  static void  release_tty(os_thread_id_t holder);  // must witness same token
+   static bool  release_tty_if_locked();   // returns true if lock was released
+-  static void  break_tty_lock_for_safepoint(intx holder);
++  static void  break_tty_lock_for_safepoint(os_thread_id_t holder);
+ 
+   ttyLocker()  { _holder = hold_tty(); }
+   ~ttyLocker() { release_tty(_holder); }
+--- a/src/hotspot/share/utilities/ostream.cpp
++++ b/src/hotspot/share/utilities/ostream.cpp
+@@ -832,7 +832,7 @@
+   }
+ }
+ 
+-intx defaultStream::hold(intx writer_id) {
++os_thread_id_t defaultStream::hold(os_thread_id_t writer_id) {
+   bool has_log = has_log_file();  // check before locking
+   if (// impossible, but who knows?
+       writer_id == NO_WRITER ||
+@@ -866,7 +866,7 @@
+     if (has_log) {
+       _log_file->bol();
+       // output a hint where this output is coming from:
+-      _log_file->print_cr("<writer thread='" UINTX_FORMAT "'/>", writer_id);
++      _log_file->print_cr("<writer thread='" OS_THREAD_ID_FORMAT "'/>", writer_id);
+     }
+     _last_writer = writer_id;
+   }
+@@ -874,7 +874,7 @@
+   return writer_id;
+ }
+ 
+-void defaultStream::release(intx holder) {
++void defaultStream::release(os_thread_id_t holder) {
+   if (holder == NO_WRITER) {
+     // nothing to release:  either a recursive lock, or we scribbled (too bad)
+     return;
+@@ -887,8 +887,8 @@
+ }
+ 
+ void defaultStream::write(const char* s, size_t len) {
+-  intx thread_id = os::current_thread_id();
+-  intx holder = hold(thread_id);
++  os_thread_id_t thread_id = os::current_thread_id();
++  os_thread_id_t holder = hold(thread_id);
+ 
+   if (DisplayVMOutput &&
+       (_outer_xmlStream == nullptr || !_outer_xmlStream->inside_attrs())) {
+@@ -911,19 +911,19 @@
+   release(holder);
+ }
+ 
+-intx ttyLocker::hold_tty() {
++os_thread_id_t ttyLocker::hold_tty() {
+   if (defaultStream::instance == nullptr)  return defaultStream::NO_WRITER;
+-  intx thread_id = os::current_thread_id();
++  os_thread_id_t thread_id = os::current_thread_id();
+   return defaultStream::instance->hold(thread_id);
+ }
+ 
+-void ttyLocker::release_tty(intx holder) {
++void ttyLocker::release_tty(os_thread_id_t holder) {
+   if (holder == defaultStream::NO_WRITER)  return;
+   defaultStream::instance->release(holder);
+ }
+ 
+ bool ttyLocker::release_tty_if_locked() {
+-  intx thread_id = os::current_thread_id();
++  os_thread_id_t thread_id = os::current_thread_id();
+   if (defaultStream::instance->writer() == thread_id) {
+     // release the lock and return true so callers know if was
+     // previously held.
+@@ -933,7 +933,7 @@
+   return false;
+ }
+ 
+-void ttyLocker::break_tty_lock_for_safepoint(intx holder) {
++void ttyLocker::break_tty_lock_for_safepoint(os_thread_id_t holder) {
+   if (defaultStream::instance != nullptr &&
+       defaultStream::instance->writer() == holder) {
+     if (xtty != nullptr) {
+--- a/src/hotspot/share/utilities/defaultStream.hpp
++++ b/src/hotspot/share/utilities/defaultStream.hpp
+@@ -30,7 +30,7 @@
+ class defaultStream : public xmlTextStream {
+   friend void ostream_abort();
+  public:
+-  enum { NO_WRITER = -1 };
++  static const os_thread_id_t NO_WRITER = OS_THREAD_ID_NONE;
+  private:
+   bool         _inited;
+   fileStream*  _log_file;  // XML-formatted file shared by all threads
+@@ -51,8 +51,8 @@
+   defaultStream() {
+     _log_file = nullptr;
+     _inited = false;
+-    _writer = -1;
+-    _last_writer = -1;
++    _writer = NO_WRITER;
++    _last_writer = NO_WRITER;
+   }
+ 
+   ~defaultStream() {
+@@ -85,12 +85,12 @@
+ 
+   // advisory lock/unlock of _writer field:
+  private:
+-  intx _writer;    // thread_id with current rights to output
+-  intx _last_writer;
++  os_thread_id_t _writer;    // thread_id with current rights to output
++  os_thread_id_t _last_writer;
+  public:
+-  intx hold(intx writer_id);
+-  void release(intx holder);
+-  intx writer() { return _writer; }
++  os_thread_id_t hold(os_thread_id_t writer_id);
++  void release(os_thread_id_t holder);
++  os_thread_id_t writer() { return _writer; }
+   bool has_log_file();
+ 
+   static defaultStream* instance;  // sole instance
+--- a/src/hotspot/share/logging/logDecorations.hpp
++++ b/src/hotspot/share/logging/logDecorations.hpp
+@@ -39,7 +39,7 @@
+   const jlong _millis;            // for "time", "utctime", "timemillis"
+   const jlong _nanos;             // for "timenanos"
+   const double _elapsed_seconds;  // for "uptime", "uptimemillis", "uptimenanos"
+-  const intx _tid;                // for "tid"
++  const os_thread_id_t _tid;                // for "tid"
+   LogLevelType _level;            // for "level" (needs to be nonconst)
+   const LogTagSet& _tagset;       // for "tags"
+   // In debug mode we keep the decorators around for sanity checking when printing
+--- a/src/hotspot/share/logging/logDecorations.cpp
++++ b/src/hotspot/share/logging/logDecorations.cpp
+@@ -127,7 +127,7 @@
+ }
+ 
+ void LogDecorations::print_tid_decoration(outputStream* st) const {
+-  st->print(INTX_FORMAT, _tid);
++  st->print(OS_THREAD_ID_FORMAT, _tid);
+ }
+ 
+ void LogDecorations::print_level_decoration(outputStream* st) const {
+--- a/src/hotspot/share/logging/logConfiguration.cpp
++++ b/src/hotspot/share/logging/logConfiguration.cpp
+@@ -57,14 +57,14 @@
+  private:
+   // Semaphore used as lock
+   static Semaphore _semaphore;
+-  debug_only(static intx _locking_thread_id;)
++  debug_only(static os_thread_id_t _locking_thread_id;)
+  public:
+   ConfigurationLock() {
+     _semaphore.wait();
+     debug_only(_locking_thread_id = os::current_thread_id());
+   }
+   ~ConfigurationLock() {
+-    debug_only(_locking_thread_id = -1);
++    debug_only(_locking_thread_id = OS_THREAD_ID_NONE);
+     _semaphore.signal();
+   }
+   debug_only(static bool current_thread_has_lock();)
+@@ -72,7 +72,7 @@
+ 
+ Semaphore ConfigurationLock::_semaphore(1);
+ #ifdef ASSERT
+-intx ConfigurationLock::_locking_thread_id = -1;
++os_thread_id_t ConfigurationLock::_locking_thread_id = OS_THREAD_ID_NONE;
+ bool ConfigurationLock::current_thread_has_lock() {
+   return _locking_thread_id == os::current_thread_id();
+ }
+--- a/src/hotspot/share/logging/logAsyncWriter.hpp
++++ b/src/hotspot/share/logging/logAsyncWriter.hpp
+@@ -170,7 +170,7 @@
+   void run() override;
+   void pre_run() override {
+     NonJavaThread::pre_run();
+-    log_debug(logging, thread)("starting AsyncLog Thread tid = " INTX_FORMAT, os::current_thread_id());
++    log_debug(logging, thread)("starting AsyncLog Thread tid = " OS_THREAD_ID_FORMAT, os::current_thread_id());
+   }
+   const char* type_name() const override { return "AsyncLogWriter"; }
+   void print_on(outputStream* st) const override {
+--- a/src/hotspot/share/utilities/debug.cpp
++++ b/src/hotspot/share/utilities/debug.cpp
+@@ -72,7 +72,7 @@
+ #ifdef CAN_SHOW_REGISTERS_ON_ASSERT
+ static char g_dummy;
+ char* g_assert_poison = &g_dummy;
+-static intx g_asserting_thread = 0;
++static os_thread_id_t g_asserting_thread = 0;
+ static void* g_assertion_context = nullptr;
+ #endif // CAN_SHOW_REGISTERS_ON_ASSERT
+ 
+@@ -758,8 +758,8 @@
+     }
+     // Store Context away.
+     if (ucVoid) {
+-      const intx my_tid = os::current_thread_id();
+-      if (Atomic::cmpxchg(&g_asserting_thread, (intx)0, my_tid) == 0) {
++      const os_thread_id_t my_tid = os::current_thread_id();
++      if (Atomic::cmpxchg(&g_asserting_thread, (os_thread_id_t)0, my_tid) == 0) {
+         store_context(ucVoid);
+         g_assertion_context = &g_stored_assertion_context;
+       }
+--- a/src/hotspot/share/utilities/vmError.hpp
++++ b/src/hotspot/share/utilities/vmError.hpp
+@@ -71,7 +71,7 @@
+ 
+   // Thread id of the first error. We must be able to handle native thread,
+   // so use thread id instead of Thread* to identify thread.
+-  static volatile intptr_t _first_error_tid;
++  static volatile os_thread_id_t _first_error_tid;
+ 
+   // Core dump status, false if we have been unable to write a core/minidump for some reason
+   static bool coredump_status;
+--- a/src/hotspot/share/utilities/vmError.cpp
++++ b/src/hotspot/share/utilities/vmError.cpp
+@@ -88,7 +88,7 @@
+ volatile jlong    VMError::_step_start_time = -1;
+ volatile bool     VMError::_step_did_timeout = false;
+ volatile bool     VMError::_step_did_succeed = false;
+-volatile intptr_t VMError::_first_error_tid = -1;
++volatile os_thread_id_t VMError::_first_error_tid = OS_THREAD_ID_NONE;
+ int               VMError::_id;
+ const char*       VMError::_message;
+ char              VMError::_detail_msg[1024];
+@@ -258,13 +258,13 @@
+ 
+   if (signame) {
+     jio_snprintf(buf, buflen,
+-                 "%s (0x%x) at pc=" PTR_FORMAT ", pid=%d, tid=" UINTX_FORMAT,
++                 "%s (0x%x) at pc=" PTR_FORMAT ", pid=%d, tid=" OS_THREAD_ID_FORMAT,
+                  signame, _id, _pc,
+                  os::current_process_id(), os::current_thread_id());
+   } else if (_filename != nullptr && _lineno > 0) {
+     // skip directory names
+     int n = jio_snprintf(buf, buflen,
+-                         "Internal Error at %s:%d, pid=%d, tid=" UINTX_FORMAT,
++                         "Internal Error at %s:%d, pid=%d, tid=" OS_THREAD_ID_FORMAT,
+                          get_filename_only(), _lineno,
+                          os::current_process_id(), os::current_thread_id());
+     if (n >= 0 && n < buflen && _message) {
+@@ -278,7 +278,7 @@
+     }
+   } else {
+     jio_snprintf(buf, buflen,
+-                 "Internal Error (0x%x), pid=%d, tid=" UINTX_FORMAT,
++                 "Internal Error (0x%x), pid=%d, tid=" OS_THREAD_ID_FORMAT,
+                  _id, os::current_process_id(), os::current_thread_id());
+   }
+ 
+@@ -592,7 +592,7 @@
+ 
+ // Returns true if at least one thread reported a fatal error and fatal error handling is in process.
+ bool VMError::is_error_reported() {
+-  return _first_error_tid != -1;
++  return _first_error_tid != OS_THREAD_ID_NONE;
+ }
+ 
+ // Returns true if the current thread reported a fatal error.
+@@ -889,7 +889,7 @@
+   STEP("printing current thread and pid")
+     // process id, thread id
+     st->print(", pid=%d", os::current_process_id());
+-    st->print(", tid=" UINTX_FORMAT, os::current_thread_id());
++    st->print(", tid=" OS_THREAD_ID_FORMAT, os::current_thread_id());
+     st->cr();
+ 
+   STEP_IF("printing error message", should_report_bug(_id)) // already printed the message.
+@@ -1663,9 +1663,9 @@
+   static bool out_done = false;         // done printing to standard out
+   static bool log_done = false;         // done saving error log
+ 
+-  intptr_t mytid = os::current_thread_id();
+-  if (_first_error_tid == -1 &&
+-      Atomic::cmpxchg(&_first_error_tid, (intptr_t)-1, mytid) == -1) {
++  os_thread_id_t mytid = os::current_thread_id();
++  if (_first_error_tid == OS_THREAD_ID_NONE &&
++      Atomic::cmpxchg(&_first_error_tid, OS_THREAD_ID_NONE, mytid) == OS_THREAD_ID_NONE) {
+ 
+     if (SuppressFatalErrorMessage) {
+       os::abort(CreateCoredumpOnCrash);
+--- a/src/hotspot/share/runtime/threadSMR.cpp
++++ b/src/hotspot/share/runtime/threadSMR.cpp
+@@ -360,7 +360,7 @@
+     JavaThreadIterator jti(current_list);
+     for (JavaThread *p = jti.first(); p != nullptr; p = jti.next()) {
+       if (p == _thread) {
+-        log_debug(thread, smr)("tid=" UINTX_FORMAT ": ThreadsSMRSupport::smr_delete: thread1=" INTPTR_FORMAT " has a hazard pointer for thread2=" INTPTR_FORMAT, os::current_thread_id(), p2i(thread), p2i(_thread));
++        log_debug(thread, smr)("tid=" OS_THREAD_ID_FORMAT ": ThreadsSMRSupport::smr_delete: thread1=" INTPTR_FORMAT " has a hazard pointer for thread2=" INTPTR_FORMAT, os::current_thread_id(), p2i(thread), p2i(_thread));
+         break;
+       }
+     }
+@@ -516,7 +516,7 @@
+ 
+   verify_hazard_ptr_scanned();
+ 
+-  log_debug(thread, smr)("tid=" UINTX_FORMAT ": SafeThreadsListPtr::acquire_stable_list: add nested list pointer to ThreadsList=" INTPTR_FORMAT, os::current_thread_id(), p2i(_list));
++  log_debug(thread, smr)("tid=" OS_THREAD_ID_FORMAT ": SafeThreadsListPtr::acquire_stable_list: add nested list pointer to ThreadsList=" INTPTR_FORMAT, os::current_thread_id(), p2i(_list));
+ }
+ 
+ // Release a stable ThreadsList.
+@@ -549,7 +549,7 @@
+     // ref count. We no longer need that protection.
+     _list->dec_nested_handle_cnt();
+ 
+-    log_debug(thread, smr)("tid=" UINTX_FORMAT ": SafeThreadsListPtr::release_stable_list: delete nested list pointer to ThreadsList=" INTPTR_FORMAT, os::current_thread_id(), p2i(_list));
++    log_debug(thread, smr)("tid=" OS_THREAD_ID_FORMAT ": SafeThreadsListPtr::release_stable_list: delete nested list pointer to ThreadsList=" INTPTR_FORMAT, os::current_thread_id(), p2i(_list));
+   }
+ 
+   // After releasing the hazard ptr, other threads may go ahead and
+@@ -863,7 +863,7 @@
+     update_java_thread_list_max(new_list->length());
+   }
+   // Initial _java_thread_list will not generate a "Threads::add" mesg.
+-  log_debug(thread, smr)("tid=" UINTX_FORMAT ": Threads::add: new ThreadsList=" INTPTR_FORMAT, os::current_thread_id(), p2i(new_list));
++  log_debug(thread, smr)("tid=" OS_THREAD_ID_FORMAT ": Threads::add: new ThreadsList=" INTPTR_FORMAT, os::current_thread_id(), p2i(new_list));
+ 
+   ThreadsList *old_list = xchg_java_thread_list(new_list);
+   free_list(old_list);
+@@ -898,7 +898,7 @@
+   if (is_bootstrap_list(threads)) {
+     // The bootstrap list cannot be freed and is empty so
+     // it does not need to be scanned. Nothing to do here.
+-    log_debug(thread, smr)("tid=" UINTX_FORMAT ": ThreadsSMRSupport::free_list: bootstrap ThreadsList=" INTPTR_FORMAT " is no longer in use.", os::current_thread_id(), p2i(threads));
++    log_debug(thread, smr)("tid=" OS_THREAD_ID_FORMAT ": ThreadsSMRSupport::free_list: bootstrap ThreadsList=" INTPTR_FORMAT " is no longer in use.", os::current_thread_id(), p2i(threads));
+     return;
+   }
+ 
+@@ -935,7 +935,7 @@
+         _to_delete_list = next;
+       }
+ 
+-      log_debug(thread, smr)("tid=" UINTX_FORMAT ": ThreadsSMRSupport::free_list: threads=" INTPTR_FORMAT " is freed.", os::current_thread_id(), p2i(current));
++      log_debug(thread, smr)("tid=" OS_THREAD_ID_FORMAT ": ThreadsSMRSupport::free_list: threads=" INTPTR_FORMAT " is freed.", os::current_thread_id(), p2i(current));
+       if (current == threads) threads_is_freed = true;
+       delete current;
+       if (EnableThreadSMRStatistics) {
+@@ -951,7 +951,7 @@
+   if (!threads_is_freed) {
+     // Only report "is not freed" on the original call to
+     // free_list() for this ThreadsList.
+-    log_debug(thread, smr)("tid=" UINTX_FORMAT ": ThreadsSMRSupport::free_list: threads=" INTPTR_FORMAT " is not freed.", os::current_thread_id(), p2i(threads));
++    log_debug(thread, smr)("tid=" OS_THREAD_ID_FORMAT ": ThreadsSMRSupport::free_list: threads=" INTPTR_FORMAT " is not freed.", os::current_thread_id(), p2i(threads));
+   }
+ 
+ #ifdef ASSERT
+@@ -1017,7 +1017,7 @@
+     // Notify any exiting JavaThreads that are waiting in smr_delete()
+     // that we've released a ThreadsList.
+     ml.notify_all();
+-    log_debug(thread, smr)("tid=" UINTX_FORMAT ": ThreadsSMRSupport::release_stable_list notified %s", os::current_thread_id(), log_str);
++    log_debug(thread, smr)("tid=" OS_THREAD_ID_FORMAT ": ThreadsSMRSupport::release_stable_list notified %s", os::current_thread_id(), log_str);
+   }
+ }
+ 
+@@ -1029,7 +1029,7 @@
+   }
+ 
+   // Final _java_thread_list will not generate a "Threads::remove" mesg.
+-  log_debug(thread, smr)("tid=" UINTX_FORMAT ": Threads::remove: new ThreadsList=" INTPTR_FORMAT, os::current_thread_id(), p2i(new_list));
++  log_debug(thread, smr)("tid=" OS_THREAD_ID_FORMAT ": Threads::remove: new ThreadsList=" INTPTR_FORMAT, os::current_thread_id(), p2i(new_list));
+ 
+   ThreadsList *old_list = ThreadsSMRSupport::xchg_java_thread_list(new_list);
+   ThreadsSMRSupport::free_list(old_list);
+@@ -1061,7 +1061,7 @@
+     ThreadsSMRSupport::update_deleted_thread_time_max(millis);
+   }
+ 
+-  log_debug(thread, smr)("tid=" UINTX_FORMAT ": ThreadsSMRSupport::smr_delete: thread=" INTPTR_FORMAT " is deleted.", os::current_thread_id(), p2i(thread));
++  log_debug(thread, smr)("tid=" OS_THREAD_ID_FORMAT ": ThreadsSMRSupport::smr_delete: thread=" INTPTR_FORMAT " is deleted.", os::current_thread_id(), p2i(thread));
+ }
+ 
+ void ThreadsSMRSupport::wait_until_not_protected(JavaThread *thread) {
+@@ -1090,14 +1090,14 @@
+       }
+       if (!has_logged_once) {
+         has_logged_once = true;
+-        log_debug(thread, smr)("tid=" UINTX_FORMAT ": ThreadsSMRSupport::wait_until_not_protected: thread=" INTPTR_FORMAT " is not deleted.", os::current_thread_id(), p2i(thread));
++        log_debug(thread, smr)("tid=" OS_THREAD_ID_FORMAT ": ThreadsSMRSupport::wait_until_not_protected: thread=" INTPTR_FORMAT " is not deleted.", os::current_thread_id(), p2i(thread));
+         if (log_is_enabled(Debug, os, thread)) {
+           ScanHazardPtrPrintMatchingThreadsClosure scan_cl(thread);
+           threads_do(&scan_cl);
+           ThreadsList* current = _to_delete_list;
+           while (current != nullptr) {
+             if (current->_nested_handle_cnt != 0 && current->includes(thread)) {
+-              log_debug(thread, smr)("tid=" UINTX_FORMAT ": ThreadsSMRSupport::wait_until_not_protected: found nested hazard pointer to thread=" INTPTR_FORMAT, os::current_thread_id(), p2i(thread));
++              log_debug(thread, smr)("tid=" OS_THREAD_ID_FORMAT ": ThreadsSMRSupport::wait_until_not_protected: found nested hazard pointer to thread=" INTPTR_FORMAT, os::current_thread_id(), p2i(thread));
+             }
+             current = current->next_list();
+           }
+--- a/src/hotspot/share/runtime/javaThread.cpp
++++ b/src/hotspot/share/runtime/javaThread.cpp
+@@ -881,7 +881,7 @@
+   if (CheckJNICalls && this->jni_monitor_count() > 0) {
+     // We would like a fatal here, but due to we never checked this before there
+     // is a lot of tests which breaks, even with an error log.
+-    log_debug(jni)("JavaThread %s (tid: " UINTX_FORMAT ") with Objects still locked by JNI MonitorEnter.",
++    log_debug(jni)("JavaThread %s (tid: " OS_THREAD_ID_FORMAT ") with Objects still locked by JNI MonitorEnter.",
+       exit_type == JavaThread::normal_exit ? "exiting" : "detaching", os::current_thread_id());
+   }
+ 
+@@ -920,7 +920,7 @@
+     thread_name = os::strdup(name());
+   }
+ 
+-  log_info(os, thread)("JavaThread %s (tid: " UINTX_FORMAT ").",
++  log_info(os, thread)("JavaThread %s (tid: " OS_THREAD_ID_FORMAT ").",
+     exit_type == JavaThread::normal_exit ? "exiting" : "detaching",
+     os::current_thread_id());
+ 
+--- a/src/hotspot/share/runtime/thread.cpp
++++ b/src/hotspot/share/runtime/thread.cpp
+@@ -209,7 +209,7 @@
+ 
+   JFR_ONLY(Jfr::on_thread_start(this);)
+ 
+-  log_debug(os, thread)("Thread " UINTX_FORMAT " stack dimensions: "
++  log_debug(os, thread)("Thread " OS_THREAD_ID_FORMAT " stack dimensions: "
+     PTR_FORMAT "-" PTR_FORMAT " (" SIZE_FORMAT "k).",
+     os::current_thread_id(), p2i(stack_end()),
+     p2i(stack_base()), stack_size()/1024);
+--- a/src/hotspot/share/runtime/stackOverflow.cpp
++++ b/src/hotspot/share/runtime/stackOverflow.cpp
+@@ -82,7 +82,7 @@
+       _stack_guard_state != stack_guard_unused ||
+       (DisablePrimordialThreadGuardPages && os::is_primordial_thread())) {
+       log_info(os, thread)("Stack guard page creation for thread "
+-                           UINTX_FORMAT " disabled", os::current_thread_id());
++                           OS_THREAD_ID_FORMAT " disabled", os::current_thread_id());
+     return;
+   }
+   address low_addr = stack_end();
+@@ -107,7 +107,7 @@
+     vm_exit_out_of_memory(len, OOM_MPROTECT_ERROR, "memory to guard stack pages");
+   }
+ 
+-  log_debug(os, thread)("Thread " UINTX_FORMAT " stack guard pages activated: "
++  log_debug(os, thread)("Thread " OS_THREAD_ID_FORMAT " stack guard pages activated: "
+     PTR_FORMAT "-" PTR_FORMAT ".",
+     os::current_thread_id(), p2i(low_addr), p2i(low_addr + len));
+ }
+@@ -136,7 +136,7 @@
+     }
+   }
+ 
+-  log_debug(os, thread)("Thread " UINTX_FORMAT " stack guard pages removed: "
++  log_debug(os, thread)("Thread " OS_THREAD_ID_FORMAT " stack guard pages removed: "
+     PTR_FORMAT "-" PTR_FORMAT ".",
+     os::current_thread_id(), p2i(low_addr), p2i(low_addr + len));
+ }
+--- a/src/hotspot/share/runtime/deoptimization.cpp
++++ b/src/hotspot/share/runtime/deoptimization.cpp
+@@ -1770,7 +1770,7 @@
+     assert(cm != nullptr, "only compiled methods can deopt");
+ 
+     ttyLocker ttyl;
+-    xtty->begin_head("deoptimized thread='" UINTX_FORMAT "' reason='%s' pc='" INTPTR_FORMAT "'",(uintx)thread->osthread()->thread_id(), trap_reason_name(reason), p2i(fr.pc()));
++    xtty->begin_head("deoptimized thread='" OS_THREAD_ID_FORMAT "' reason='%s' pc='" INTPTR_FORMAT "'",(uintx)thread->osthread()->thread_id(), trap_reason_name(reason), p2i(fr.pc()));
+     cm->log_identity(xtty);
+     xtty->end_head();
+     for (ScopeDesc* sd = cm->scope_desc_at(fr.pc()); ; sd = sd->sender()) {
+@@ -2130,7 +2130,7 @@
+       ttyLocker ttyl;
+       char buf[100];
+       if (xtty != nullptr) {
+-        xtty->begin_head("uncommon_trap thread='" UINTX_FORMAT "' %s",
++        xtty->begin_head("uncommon_trap thread='" OS_THREAD_ID_FORMAT "' %s",
+                          os::current_thread_id(),
+                          format_trap_request(buf, sizeof(buf), trap_request));
+ #if INCLUDE_JVMCI
+@@ -2191,7 +2191,7 @@
+           }
+         }
+ #endif
+-        st.print(" (@" INTPTR_FORMAT ") thread=" UINTX_FORMAT " reason=%s action=%s unloaded_class_index=%d" JVMCI_ONLY(" debug_id=%d"),
++        st.print(" (@" INTPTR_FORMAT ") thread=" OS_THREAD_ID_FORMAT " reason=%s action=%s unloaded_class_index=%d" JVMCI_ONLY(" debug_id=%d"),
+                    p2i(fr.pc()),
+                    os::current_thread_id(),
+                    trap_reason_name(reason),
+--- a/src/hotspot/share/code/nmethod.cpp
++++ b/src/hotspot/share/code/nmethod.cpp
+@@ -1302,7 +1302,7 @@
+   if (LogCompilation) {
+     if (xtty != nullptr) {
+       ttyLocker ttyl;  // keep the following output all in one block
+-      xtty->begin_elem("make_not_entrant thread='" UINTX_FORMAT "'",
++      xtty->begin_elem("make_not_entrant thread='" OS_THREAD_ID_FORMAT "'",
+                        os::current_thread_id());
+       log_identity(xtty);
+       xtty->stamp();
+--- a/src/hotspot/share/oops/method.cpp
++++ b/src/hotspot/share/oops/method.cpp
+@@ -1048,7 +1048,7 @@
+   }
+   if ((TraceDeoptimization || LogCompilation) && (xtty != nullptr)) {
+     ttyLocker ttyl;
+-    xtty->begin_elem("make_not_compilable thread='" UINTX_FORMAT "' osr='%d' level='%d'",
++    xtty->begin_elem("make_not_compilable thread='" OS_THREAD_ID_FORMAT "' osr='%d' level='%d'",
+                      os::current_thread_id(), is_osr, comp_level);
+     if (reason != nullptr) {
+       xtty->print(" reason=\'%s\'", reason);
+--- a/src/hotspot/share/c1/c1_CFGPrinter.cpp
++++ b/src/hotspot/share/c1/c1_CFGPrinter.cpp
+@@ -63,7 +63,7 @@
+    _do_print_LIR(false)
+ {
+   char file_name[O_BUFLEN];
+-  jio_snprintf(file_name, sizeof(file_name), "output_tid" UINTX_FORMAT "_pid%u.cfg",
++  jio_snprintf(file_name, sizeof(file_name), "output_tid" OS_THREAD_ID_FORMAT "_pid%u.cfg",
+                os::current_thread_id(), os::current_process_id());
+   _output = new (mtCompiler) fileStream(file_name, "at");
+ }
+--- a/src/hotspot/share/compiler/compileBroker.cpp
++++ b/src/hotspot/share/compiler/compileBroker.cpp
+@@ -1909,7 +1909,7 @@
+   // Open a log.
+   CompileLog* log = get_log(thread);
+   if (log != nullptr) {
+-    log->begin_elem("start_compile_thread name='%s' thread='" UINTX_FORMAT "' process='%d'",
++    log->begin_elem("start_compile_thread name='%s' thread='" OS_THREAD_ID_FORMAT "' process='%d'",
+                     thread->name(),
+                     os::current_thread_id(),
+                     os::current_process_id());
+@@ -1996,15 +1996,15 @@
+     CompilerThread* thread = CompilerThread::current();
+     char  file_name[4*K];
+     FILE* fp = nullptr;
+-    intx thread_id = os::current_thread_id();
++    os_thread_id_t thread_id = os::current_thread_id();
+     for (int try_temp_dir = 1; try_temp_dir >= 0; try_temp_dir--) {
+       const char* dir = (try_temp_dir ? os::get_temp_directory() : nullptr);
+       if (dir == nullptr) {
+-        jio_snprintf(file_name, sizeof(file_name), "hs_c" UINTX_FORMAT "_pid%u.log",
++        jio_snprintf(file_name, sizeof(file_name), "hs_c" OS_THREAD_ID_FORMAT "_pid%u.log",
+                      thread_id, os::current_process_id());
+       } else {
+         jio_snprintf(file_name, sizeof(file_name),
+-                     "%s%shs_c" UINTX_FORMAT "_pid%u.log", dir,
++                     "%s%shs_c" OS_THREAD_ID_FORMAT "_pid%u.log", dir,
+                      os::file_separator(), thread_id, os::current_process_id());
+       }
+ 
+--- a/src/hotspot/share/compiler/compileLog.hpp
++++ b/src/hotspot/share/compiler/compileLog.hpp
+@@ -42,7 +42,7 @@
+  private:
+   const char*   _file;           // name of file where XML goes
+   julong        _file_end;       // last good end of file
+-  intx          _thread_id;      // which compile thread
++  os_thread_id_t          _thread_id;      // which compile thread
+ 
+   stringStream  _context;        // optional, killable context marker
+   char          _context_buffer[100];
+@@ -58,10 +58,10 @@
+   void va_tag(bool push, const char* format, va_list ap) ATTRIBUTE_PRINTF(3, 0);
+ 
+  public:
+-  CompileLog(const char* file_name, FILE* fp, intx thread_id);
++  CompileLog(const char* file_name, FILE* fp, os_thread_id_t thread_id);
+   ~CompileLog();
+ 
+-  intx          thread_id()                      { return _thread_id; }
++  os_thread_id_t          thread_id()                      { return _thread_id; }
+   const char*   file()                           { return _file; }
+ 
+   // Optional context marker, to help place actions that occur during
+--- a/src/hotspot/share/compiler/compileLog.cpp
++++ b/src/hotspot/share/compiler/compileLog.cpp
+@@ -36,7 +36,7 @@
+ 
+ // ------------------------------------------------------------------
+ // CompileLog::CompileLog
+-CompileLog::CompileLog(const char* file_name, FILE* fp, intx thread_id)
++CompileLog::CompileLog(const char* file_name, FILE* fp, os_thread_id_t thread_id)
+   : _context(_context_buffer, sizeof(_context_buffer))
+ {
+   initialize(new(mtCompiler) fileStream(fp, true));
+--- a/src/hotspot/share/jvmci/jvmci.hpp
++++ b/src/hotspot/share/jvmci/jvmci.hpp
+@@ -89,7 +89,7 @@
+   static const char* _fatal_log_filename;
+ 
+   // Native thread id of thread that will initialize _fatal_log_fd.
+-  static volatile intx _fatal_log_init_thread;
++  static volatile os_thread_id_t _fatal_log_init_thread;
+ 
+   // JVMCI event log (shows up in hs_err crash logs).
+   static StringEventLog* _events;
+--- a/src/hotspot/share/jvmci/jvmci.cpp
++++ b/src/hotspot/share/jvmci/jvmci.cpp
+@@ -49,7 +49,7 @@
+ volatile bool JVMCI::_in_shutdown = false;
+ StringEventLog* JVMCI::_events = nullptr;
+ StringEventLog* JVMCI::_verbose_events = nullptr;
+-volatile intx JVMCI::_fatal_log_init_thread = -1;
++volatile os_thread_id_t JVMCI::_fatal_log_init_thread = OS_THREAD_ID_NONE;
+ volatile int JVMCI::_fatal_log_fd = -1;
+ const char* JVMCI::_fatal_log_filename = nullptr;
+ 
+@@ -299,8 +299,8 @@
+ }
+ 
+ void JVMCI::fatal_log(const char* buf, size_t count) {
+-  intx current_thread_id = os::current_thread_id();
+-  intx invalid_id = -1;
++  os_thread_id_t current_thread_id = os::current_thread_id();
++  os_thread_id_t invalid_id = OS_THREAD_ID_NONE;
+   int log_fd;
+   if (_fatal_log_init_thread == invalid_id && Atomic::cmpxchg(&_fatal_log_init_thread, invalid_id, current_thread_id) == invalid_id) {
+     if (ErrorFileToStdout) {
+--- a/src/hotspot/share/jvmci/jvmciRuntime.cpp
++++ b/src/hotspot/share/jvmci/jvmciRuntime.cpp
+@@ -1008,8 +1008,8 @@
+       fatal("Fatal error in JVMCI shared library JavaVM[%d] owned by JVMCI runtime %d", javaVM_id, runtime->id());
+     }
+   }
+-  intx current_thread_id = os::current_thread_id();
+-  fatal("thread " INTX_FORMAT ": Fatal error in JVMCI shared library", current_thread_id);
++  os_thread_id_t current_thread_id = os::current_thread_id();
++  fatal("thread " OS_THREAD_ID_FORMAT ": Fatal error in JVMCI shared library", current_thread_id);
+ }
+ 
+ JVMCIRuntime::JVMCIRuntime(JVMCIRuntime* next, int id, bool for_compile_broker) :
+--- a/src/hotspot/share/compiler/compileBroker.cpp
++++ b/src/hotspot/share/compiler/compileBroker.cpp
+@@ -2023,7 +2023,7 @@
+         if (xtty != nullptr) {
+           ttyLocker ttyl;
+           // Record any per thread log files
+-          xtty->elem("thread_logfile thread='" INTX_FORMAT "' filename='%s'", thread_id, file_name);
++          xtty->elem("thread_logfile thread='" OS_THREAD_ID_FORMAT "' filename='%s'", thread_id, file_name);
+         }
+         return;
+       }
+--- a/src/hotspot/share/compiler/compileLog.cpp
++++ b/src/hotspot/share/compiler/compileLog.cpp
+@@ -212,7 +212,7 @@
+       // print/print_cr may need to allocate large stack buffer to format
+       // strings, here we use snprintf() and print_raw() instead.
+       file->print_raw("<compilation_log thread='");
+-      jio_snprintf(buf, buflen, UINTX_FORMAT, log->thread_id());
++      jio_snprintf(buf, buflen, OS_THREAD_ID_FORMAT, log->thread_id());
+       file->print_raw(buf);
+       file->print_raw_cr("'>");
+ 
+--- a/src/hotspot/share/utilities/vmError.cpp
++++ b/src/hotspot/share/utilities/vmError.cpp
+@@ -1716,7 +1716,7 @@
+       if (!SuppressFatalErrorMessage) {
+         char msgbuf[64];
+         jio_snprintf(msgbuf, sizeof(msgbuf),
+-                     "[thread " INTX_FORMAT " also had an error]",
++                     "[thread " OS_THREAD_ID_FORMAT " also had an error]",
+                      mytid);
+         out.print_raw_cr(msgbuf);
+       }
+--- a/src/hotspot/share/runtime/deoptimization.cpp
++++ b/src/hotspot/share/runtime/deoptimization.cpp
+@@ -1770,7 +1770,7 @@
+     assert(cm != nullptr, "only compiled methods can deopt");
+ 
+     ttyLocker ttyl;
+-    xtty->begin_head("deoptimized thread='" OS_THREAD_ID_FORMAT "' reason='%s' pc='" INTPTR_FORMAT "'",(uintx)thread->osthread()->thread_id(), trap_reason_name(reason), p2i(fr.pc()));
++    xtty->begin_head("deoptimized thread='" OS_THREAD_ID_FORMAT "' reason='%s' pc='" INTPTR_FORMAT "'",(os_thread_id_t)thread->osthread()->thread_id(), trap_reason_name(reason), p2i(fr.pc()));
+     cm->log_identity(xtty);
+     xtty->end_head();
+     for (ScopeDesc* sd = cm->scope_desc_at(fr.pc()); ; sd = sd->sender()) {
+--- a/src/hotspot/share/nmt/memMapPrinter.cpp
++++ b/src/hotspot/share/nmt/memMapPrinter.cpp
+@@ -175,7 +175,7 @@
+ 
+ struct GCThreadClosure : public ThreadClosure {
+   bool _found;
+-  uintx _tid;
++  os_thread_id_t _tid;
+   const void* const _from;
+   const void* const _to;
+   GCThreadClosure(const void* from, const void* to) : _found(false), _tid(0), _from(from), _to(to) {}
+@@ -188,11 +188,11 @@
+   }
+ };
+ 
+-static void print_thread_details(uintx thread_id, const char* name, outputStream* st) {
++static void print_thread_details(os_thread_id_t thread_id, const char* name, outputStream* st) {
+   // avoid commas and spaces in output to ease post-processing via awk
+   char tmp[64];
+   stringStream ss(tmp, sizeof(tmp));
+-  ss.print(":" UINTX_FORMAT "-%s", (uintx)thread_id, name);
++  ss.print(":" OS_THREAD_ID_FORMAT "-%s", thread_id, name);
+   for (int i = 0; tmp[i] != '\0'; i++) {
+     if (!isalnum(tmp[i])) {
+       tmp[i] = '-';
+@@ -206,7 +206,7 @@
+ 
+ #define HANDLE_THREAD(T)                                                        \
+   if (T != nullptr && vma_touches_thread_stack(from, to, T)) {                  \
+-    print_thread_details((uintx)(T->osthread()->thread_id()), T->name(), st);   \
++    print_thread_details((os_thread_id_t)(T->osthread()->thread_id()), T->name(), st);   \
+     return;                                                                     \
+   }
+   for (JavaThreadIteratorWithHandle jtiwh; JavaThread* t = jtiwh.next(); ) {

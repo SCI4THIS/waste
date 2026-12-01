@@ -3,15 +3,17 @@ DOT_DIR := $(AUX_DIR)/dot
 DOT_BUILD := $(BUILD_DIR)/dot
 DOT_SOURCE := $(DOT_BUILD)/source
 DOT_UPSTREAM := $(REPO_ROOT)/submodules/graphviz
+DOT_EXPAT_UPSTREAM := $(REPO_ROOT)/submodules/libexpat/expat
 include $(DOT_DIR)/sources.mk
 DOT_SOURCES += lib/cgraph/grammar.c lib/cgraph/scan.c lib/common/htmlparse.c
-DOT_INPUTS := $(shell find "$(DOT_UPSTREAM)/lib" "$(DOT_UPSTREAM)/cmd/dot" "$(DOT_UPSTREAM)/plugin/core" "$(DOT_UPSTREAM)/plugin/dot_layout" -type f) $(DOT_UPSTREAM)/CHANGELOG.md $(DOT_UPSTREAM)/graphviz_version.h.in $(DOT_UPSTREAM)/AUTHORS $(DOT_UPSTREAM)/COPYING $(DOT_UPSTREAM)/LICENSE $(DOT_UPSTREAM)/EPL-2.0.txt
+DOT_INPUTS := $(shell find "$(DOT_UPSTREAM)/lib" "$(DOT_UPSTREAM)/cmd/dot" "$(DOT_UPSTREAM)/plugin/core" "$(DOT_UPSTREAM)/plugin/dot_layout" "$(DOT_EXPAT_UPSTREAM)/lib" -type f) $(DOT_UPSTREAM)/CHANGELOG.md $(DOT_UPSTREAM)/graphviz_version.h.in $(DOT_UPSTREAM)/AUTHORS $(DOT_UPSTREAM)/COPYING $(DOT_UPSTREAM)/LICENSE $(DOT_UPSTREAM)/EPL-2.0.txt $(DOT_EXPAT_UPSTREAM)/COPYING $(DOT_DIR)/expat_config.h
 DOT_REVISION := $(shell cat "$(DOT_UPSTREAM)/.waste-source-revision" 2>/dev/null || git -C "$(DOT_UPSTREAM)" rev-parse HEAD)
-DOT_STAGE := $(DOT_SOURCE)/.prepared-$(DOT_REVISION)
+DOT_EXPAT_REVISION := $(shell git -C "$(REPO_ROOT)/submodules/libexpat" rev-parse HEAD)
+DOT_STAGE := $(DOT_SOURCE)/.prepared-$(DOT_REVISION)-$(DOT_EXPAT_REVISION)
 DOT_OBJECTS := $(addprefix $(DOT_BUILD)/objects/,$(DOT_SOURCES:.c=.o))
 DOT_STAGED_SOURCES := $(addprefix $(DOT_SOURCE)/,$(DOT_SOURCES))
-DOT_INCLUDES := -I"$(DOT_DIR)" -I"$(DOT_SOURCE)" -I"$(DOT_SOURCE)/lib" $(foreach dir,cdt cgraph common gvc pathplan pack,-I"$(DOT_SOURCE)/lib/$(dir)")
-DOT_CFLAGS := $(WASM_CFLAGS) -std=gnu17 -DWASTE_SINGLE_THREAD $(DOT_INCLUDES)
+DOT_INCLUDES := -I"$(DOT_DIR)" -I"$(DOT_SOURCE)" -I"$(DOT_SOURCE)/lib" -I"$(DOT_SOURCE)/expat/lib" $(foreach dir,cdt cgraph common gvc pathplan pack,-I"$(DOT_SOURCE)/lib/$(dir)")
+DOT_CFLAGS := $(WASM_CFLAGS) -std=gnu17 -DWASTE_SINGLE_THREAD -DHAVE_EXPAT -DXML_STATIC $(DOT_INCLUDES)
 DOT_LDFLAGS := --no-entry --import-memory --import-table --export=_start --export=main \
 	--export=__heap_base --export=__data_end --export=__stack_pointer \
 	--experimental-pic --unresolved-symbols=import-dynamic --gc-sections \
@@ -49,7 +51,7 @@ install-dot: dot
 	$(MAKE) install-libc
 	$(PYTHON) "$(LIBC_REVIEW)" --provider "$(VFS_ROOT)/lib/libc.so.wasm" --check-imports "$(DOT_BUILD)/dot.wasm"
 	flock "$(BUILD_DIR)/.vfs-install.lock" $(PYTHON) "$(VFS_TOOL)" install --root "$(VFS_ROOT)" --component dot --source "$(DOT_BUILD)/dot.wasm"
-	flock "$(BUILD_DIR)/.vfs-install.lock" bash -c 'mkdir -p "$$1/usr/share/licenses/dot"; install -m 644 "$$2/COPYING" "$$2/LICENSE" "$$2/EPL-2.0.txt" "$$1/usr/share/licenses/dot/"' -- "$(VFS_ROOT)" "$(DOT_SOURCE)"
+	flock "$(BUILD_DIR)/.vfs-install.lock" bash -c 'mkdir -p "$$1/usr/share/licenses/dot"; install -m 644 "$$2/COPYING" "$$2/LICENSE" "$$2/EPL-2.0.txt" "$$1/usr/share/licenses/dot/"; install -m 644 "$$2/expat/COPYING" "$$1/usr/share/licenses/dot/expat-COPYING"' -- "$(VFS_ROOT)" "$(DOT_SOURCE)"
 
 test-dot: install-dot aux-test-runner
 	WASTE_TEST_TIMEOUT_MS="$${WASTE_TEST_TIMEOUT_MS:-300000}" bash "$(AUX_DIR)/run-wast-tests.sh" "$(REPO_ROOT)" "$(VFS_ROOT)" dot "$(DOT_DIR)/test/system" "$(abspath $(DOT_BUILD))/tests" "$(abspath $(WASM_RUNNER))" "$(DOT_DIR)/test/system/setup.sh"

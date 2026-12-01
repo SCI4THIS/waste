@@ -24,6 +24,7 @@ typedef struct {
     char module[WAST_MAX_EXPORT_NAME];
     char name[WAST_MAX_EXPORT_NAME];
     wasm_import_kind kind;
+    uint8_t dylink_weak; /* optional symbol in the dynamic linker's import metadata */
     union {
         struct {
             uint32_t type_index;

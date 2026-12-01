@@ -7,6 +7,7 @@
  */
 
 #include "../include/helper.h"
+#include "../include/cancellation.h"
 
 __attribute__((import_module("waste_kernel"), import_name("select_v1")))
 extern i32 waste_kernel_select_v1(i32 nfds, waste_fd_set *readfds,
@@ -31,15 +32,21 @@ static i32 select_result(i32 result) {
 
 i32 select(i32 nfds, void *readfds, void *writefds, void *exceptfds,
            void *timeout) {
-  return select_result(waste_kernel_select_v1(
+  WASTE_CANCEL_POINT_BEGIN();
+  i32 result = select_result(waste_kernel_select_v1(
       nfds, (waste_fd_set *)readfds, (waste_fd_set *)writefds,
       (waste_fd_set *)exceptfds, (waste_timeval *)timeout));
+  WASTE_CANCEL_POINT_END();
+  return result;
 }
 
 i32 pselect(i32 nfds, void *readfds, void *writefds, void *exceptfds,
             const void *timeout, const void *sigmask) {
-  return select_result(waste_kernel_pselect_v1(
+  WASTE_CANCEL_POINT_BEGIN();
+  i32 result = select_result(waste_kernel_pselect_v1(
       nfds, (waste_fd_set *)readfds, (waste_fd_set *)writefds,
       (waste_fd_set *)exceptfds, (waste_timespec *)timeout,
       (waste_sigset_t *)sigmask));
+  WASTE_CANCEL_POINT_END();
+  return result;
 }

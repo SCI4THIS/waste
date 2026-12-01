@@ -465,10 +465,9 @@
     i32.const 65680
     i32.load8_u)
 
-  ;; A mapping retains its file object, but a truncation makes its tail
-  ;; invalid.  Until fault delivery is wired into guest memory accesses,
-  ;; msync is the deterministic operation that reports this condition.
-  (func (export "truncated-shared-mapping-errno") (result i32)
+  ;; A partial file page remains accessible and can be synchronized without
+  ;; extending the inode. A wholly absent page raises the engine SIGBUS fault.
+  (func (export "truncated-shared-mapping-sync") (result i32)
     (local $fd i32)
     (local $mapping i32)
     i32.const 65664
@@ -504,10 +503,10 @@
     local.get $mapping
     i32.const 4
     i32.const 4
-    call $msync
-    drop
-    i32.const 65600
-    i32.load)
+    call $msync)
+
+  (func (export "truncated-shared-partial-tail") (result i32)
+    i32.const 2 i32.load8_u)
 
   ;; Ordinary Wasm memory access reaches the process-owned validator too.
   (func (export "truncated-shared-mapping-access") (result i32)
@@ -560,7 +559,7 @@
       return
     end
     local.get $fd
-    i64.const 2
+    i64.const 0
     call $ftruncate
     drop
     local.get $mapping
@@ -688,6 +687,7 @@
 (assert_return (invoke "shared-file-unlink-writeback") (i32.const 86))
 (assert_return (invoke "invalid-msync-flags") (i32.const -1))
 (assert_return (invoke "unmapped-msync-errno") (i32.const 12))
-(assert_return (invoke "truncated-shared-mapping-errno") (i32.const 5))
+(assert_return (invoke "truncated-shared-mapping-sync") (i32.const 0))
+(assert_return (invoke "truncated-shared-partial-tail") (i32.const 0))
 (assert_trap (invoke "truncated-shared-mapping-access")
-            "access past truncated file mapping")
+            "access past end of file mapping")

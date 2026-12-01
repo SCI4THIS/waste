@@ -126,3 +126,11 @@ DOT_SOURCES := \
 	plugin/dot_layout/gvplugin_dot_layout.c \
 	plugin/dot_layout/gvlayout_dot_layout.c \
 	cmd/dot/dot.c
+
+DOT_EXPAT_SOURCES := \
+	expat/lib/random_getrandom.c \
+	expat/lib/xcs.c \
+	expat/lib/xmlparse.c \
+	expat/lib/xmlrole.c \
+	expat/lib/xmltok.c
+DOT_SOURCES += $(DOT_EXPAT_SOURCES)

@@ -36,7 +36,7 @@ int main(int argc, char **argv) {
     long length; uint8_t *bytes; size_t size;
     wait_state state = {0};
     exec_host_import import = {"env", "read", read_host, &state, NULL, 0, 0,
-                               EXEC_HOST_CONTROL_NONE};
+                               EXEC_HOST_CONTROL_NONE, NULL};
     exec_imports imports = {.functions = &import, .function_count = 1};
     waste_exec_engine *engine = NULL; exec_error error; uint32_t function;
     wasm_value result; int count = 0;

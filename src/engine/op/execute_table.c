@@ -4,6 +4,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+static waste_exec_engine *table_reference_owner(waste_exec_engine *eng,
+                                                const wasm_value *value) {
+    if (!value || value->ref == UINT32_MAX) return NULL;
+    if (is_exnref_value(value)) {
+        waste_exec_engine *owner = exception_owner_raw(value);
+        return owner ? owner : eng;
+    }
+    return eng;
+}
+
 exec_status exec_table_get_set(waste_exec_context *context,
                                const exec_instr *instr,
                                exec_error *err) {
@@ -33,13 +43,15 @@ exec_status exec_table_get_set(waste_exec_context *context,
         set_reference_dynamic_type(
             &reference,
             element.owner ? element.dynamic_type : table->element_type);
+        if (element.owner && is_exnref_value(&reference))
+            set_exception_owner(&reference, element.owner);
         if (!stack_push(stack, reference))
             return exec_fail(err, EXEC_ERROR_TRAP, "stack overflow");
     } else {
         exec_table_element element = {NULL, 0, table->element_type,
                                       table->element_type};
         if (reference.ref != UINT32_MAX) {
-            element.owner = eng;
+            element.owner = table_reference_owner(eng, &reference);
             element.func_idx = reference.ref;
             element.type = reference.type;
             element.dynamic_type = reference_dynamic_type(&reference);
@@ -132,8 +144,9 @@ exec_status exec_table_bulk(waste_exec_context *context,
                 return exec_fail(err, EXEC_ERROR_TRAP, "stack overflow");
             return EXEC_OK;
         }
+        waste_exec_engine *init_owner = table_reference_owner(eng, &init_v);
         for (uint64_t i = old_size; i < new_size; i++) {
-            elements[i].owner = init_v.ref == UINT32_MAX ? NULL : eng;
+            elements[i].owner = init_owner;
             elements[i].func_idx = init_v.ref == UINT32_MAX ? 0 : init_v.ref;
             elements[i].type = init_v.ref == UINT32_MAX ?
                                table->element_type : init_v.type;
@@ -219,7 +232,7 @@ exec_status exec_table_bulk(waste_exec_context *context,
             fill.type = table->element_type;
             fill.dynamic_type = table->element_type;
         } else {
-            fill.owner = eng;
+            fill.owner = table_reference_owner(eng, &value);
             fill.func_idx = value.ref;
             fill.type = value.type;
             fill.dynamic_type = reference_dynamic_type(&value);

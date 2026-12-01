@@ -22,6 +22,7 @@ extern "C" {
 #endif
 int gettimeofday(struct timeval *, void *);
 int settimeofday(const struct timeval *, const struct timezone *);
+int utimes(const char *, const struct timeval [2]);
 #ifdef __cplusplus
 }
 #endif

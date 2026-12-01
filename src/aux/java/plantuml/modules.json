@@ -1,0 +1,25 @@
+{
+  "format": 1,
+  "plantuml_revision": "a6420f610eb8362d758becd66607c7f8d40e3edc",
+  "scope": "PlantUML headless SVG CLI; optional JAR features may need more modules",
+  "roots": [
+    "java.base",
+    "java.desktop",
+    "java.logging",
+    "java.prefs",
+    "java.scripting",
+    "jdk.charsets",
+    "jdk.unsupported"
+  ],
+  "resolved_modules": [
+    "java.base",
+    "java.datatransfer",
+    "java.desktop",
+    "java.logging",
+    "java.prefs",
+    "java.scripting",
+    "java.xml",
+    "jdk.charsets",
+    "jdk.unsupported"
+  ]
+}

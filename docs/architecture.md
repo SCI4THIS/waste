@@ -787,6 +787,132 @@ and execution on multiple host cores; pthread creation/join and simultaneous
 host-core execution still require implementation.
 Acceptance uses C native/browser contracts.
 
+The process capsule begins with one `native_thread_execution` and can retain
+additional engine-owned thread records. Each owns invocation arguments, pending
+results, lifecycle/wait state, a return value and inactive evaluator states for
+the process's module graph. A selected module owns that thread's active frames;
+switching transfers ownership without allocating or cloning process memory,
+tables or ordinary globals. Module growth reserves slots for all thread records
+before publication. A suspended provider remains busy for `dlclose` even when
+its thread is dormant.
+
+The kernel's `posix_thread_context` similarly owns each thread's wait, signal
+mask and delivery scope. Dispositions, pending process signals, descriptors and
+alarms stay process-owned. Local TIDs are monotonic and never recycled, including
+after admission failure at ID exhaustion. The configured per-process thread
+limit bounds admission. Fork retains only the calling thread. Driver selections
+name PID and local TID; process rotation precedes thread rotation so additional
+threads do not multiply a process's scheduling share. External deadlines include
+all thread waits and process alarms.
+
+Explicit compiler ABI imports/exports identify mutable wasm32 stack/TLS globals.
+Thread admission checks stack aliases across providers and retains a distinct
+TLS base per module; selection captures all bases before restoring the target
+evaluator graph. Conflicting private stack globals are incompatible with this
+shared C-stack profile. Internal lifecycle APIs accept prepared module contexts
+or transfer a process-owned stack/TLS arena. Arena preparation publishes metadata
+and committed backing together, with page-budget charges and unbacked guards.
+Compiler stack-pointer writes enforce the selected arena's bounds. Fork copies
+arena ownership for its caller, and join/detach/exec reclaim after evaluator
+teardown. Internal automatic creation discovers linker metadata and initializes
+a private candidate through normal evaluator yield/resume before returning its
+handle. Pending plans pin their defining modules and fail without publishing
+worker entry. Shared-v1 main startup prepares a guarded arena and initializes
+all preloaded module templates before the startup hook, libc bootstrap and
+constructors, using ordinary driver pump/resume. Preloaded stack imports are
+bound to the executable's stack global. The shared CRT's typed thread trampoline
+and versioned kernel imports now expose the [pthread lifecycle subset](guest-threads.md);
+see [guest-tls.md](guest-tls.md). Join claims and copied target TIDs survive retries;
+completion wakes joiners and retains the return value until it is consumed.
+Detached completion is reaped after a context switch. An explicit thread exit
+is consumed after ordinary C returns; initial-thread exit can leave peers alive,
+and the last thread completes the process. Application return and fatal process
+termination stop all siblings. Successful image or WAST-handler exec cancels
+all waits and destroys sibling execution records at an ordinary-return commit
+boundary. The surviving caller moves into the embedded evaluator/kernel slots,
+preserving its TID, mask, process alarm and existing thread-budget reservation.
+Replacement region arrays are prepared before publication; allocation or layout
+failure leaves the original regions and contexts intact. Replacement dependency
+loading uses a private namespace, fresh resource provider and cloned kernel
+view. Active segments, relocations, GOT entries and table growth belong to that
+candidate; successful commit publishes its complete address space. Library
+constructors run after commit, and constructor failure faults the new image.
+WAST handlers receive a fresh initialized libc context too. Fork snapshots
+namespace registrations while retaining canonical instance identities and call
+bindings, so parent unload/exec cannot invalidate the child's provider graph.
+Store-owned language definitions retain their separate sandbox lifetime.
+Arbitrary Wasm start/startup-hook system effects during preparation and yielding
+library initialization still require further work. Remaining stack attributes,
+TLS lifetime, cleanup/cancellation and directed signals
+remain staged work in [active-java.md](active-java.md).
+
+Shared libc heap mutation uses a static mutex and process-local scheduler
+scopes. Per-thread scope depth defers peers in that process and caught signal
+handlers across ordinary host pump returns; cancellation, fatal process
+actions and cross-process scheduling remain active. Host-import roles permit
+guest calls and nonblocking self/notification operations, rejecting other
+effects before invocation. Direct Wasm waits and private process/thread or
+checkpoint mutation paths enforce the same boundary. See
+[allocator mutation scopes](guest-threads.md#allocator-mutation-scopes).
+
+Guest FILE state is opaque and shared by both libc profiles. Shared-v1 adds
+recursive stream locks spanning complete I/O operations; buffer publication
+uses short mutation scopes and descriptor waits retain only the stream lock.
+The stream registry pins global-flush snapshots before releasing its lock, so
+close can unlink objects without freeing storage still visited by a snapshot.
+See [stream locking](guest-threads.md#stream-locking-and-buffering) for eager
+output, input-buffer positioning and remaining cancellation/fork boundaries.
+
+Session thread-slot limits are separate from process-slot limits. Each retained
+thread record owns one budget charge, including the initial record in a forked
+child. Fork copies only its calling thread and never copies the parent's other
+charges. Join, detached reaping and process reaping release ownership; simply
+stopping execution preserves the records for inspection and later destruction.
+Shared memory/file backing retains its existing object-level accounting. Host
+ABI 1.1 adds thread-limit configuration and usage queries without changing the
+1.0 native C record layouts; Wasm adapters use explicitly versioned reserved
+wire fields. Evaluator storage byte quotas remain separate unfinished work.
+
+Wasm memory sharedness is a type property, separate from POSIX shared page
+backing. Both are represented by ordinary engine-owned C pages; executing a
+shared-memory guest in the browser requires neither SharedArrayBuffer nor
+cross-origin isolation. The standard SC atomic instructions complete between
+scheduler checkpoints on the single worker. Load/modify/store and wait-word
+compare/registration each execute without an intervening guest or host event.
+The same bounded, protected page accessors serve ordinary and atomic accesses.
+A future multicore backend must coordinate all accesses and growth together;
+adding host atomic operations only to the atomic opcode path is insufficient.
+
+Each thread has one inline atomic wait record with copied memory identity,
+offset, width and optional monotonic deadline. Notifications match either a
+memory/offset or an explicitly shared page/offset; retaining a waiter does not
+retain a backing page or force private writes to detach. Notification and
+timeout commit once before a continuation resumes, without comparing a changed
+word again. Mapping removal/replacement and permission loss invalidate borrowed
+identities before reuse. The shared driver runs peers and aggregates atomic
+deadlines with syscall waits and process alarms. Its external timer packet uses
+the existing SELECT path while its internal wait reason stays atomic. With no
+runnable peer or external wait source, an infinite wait reports a scheduler
+deadlock. Checkpoint capture/restore with active atomic waits and blocking waits
+inside synchronous callbacks explicitly return unsupported.
+
+The versioned libc word wait/wake boundary uses this same inline queue and
+scheduler. Its scalar import signatures are checked during loading. It accepts
+unshared memory and absolute monotonic/realtime deadlines, returns negative
+errors without changing errno, and delivers a caught signal before returning
+EINTR. A pending completion is consumed before reconsidering signals or the
+word value. Synchronous callbacks cannot steal another invocation's completion.
+See [word-waits.md](word-waits.md) for the ABI and clock/cancellation contract.
+Legacy and shared-memory provider profiles now have separate installed libc
+artifacts from the same sources. An executable's runtime memory import selects
+the fresh resource provider's type and linear maximum before dependencies load.
+Named library search stays within the selected profile, and DSO memory checks
+precede guest mapping/table mutation. Fork retains the profile; isolated exec
+may switch it without changing an inherited child's namespace. See
+[guest-memory-profiles.md](guest-memory-profiles.md). Shared libc supplies
+per-thread errno and lifecycle/stack/guard/detach attributes; synchronization,
+complete TLS lifetime and thread-safe libc remain open.
+
 The scheduling regressions in `src/vfs/root/test/system/scheduling` cover overlapping
 timers, CPU time slices, pipe backpressure, concurrent WAST command namespaces,
 and process-group termination. The group-kill probe creates a child, places it
@@ -820,7 +946,12 @@ All engine and runtime accesses use bounded memory operations. A missing page
 is not the same as an unmapped region, and a mapped `PROT_NONE` page is
 reserved but inaccessible. Mapping, unmapping, protection changes, and
 process-image replacement commit metadata only after validation succeeds. Automatic mappings first reuse explicit holes inside the current linear
-extent, then select free high pages below the signed-pointer mmap ABI ceiling.
+extent, then select free high pages in the lower half for installed consumers.
+Explicit mapping addresses and lengths use the full unsigned wasm32 range.
+Private anonymous fixed replacement prepares both mapping/region views before
+retiring old backing and stale wait/result interests; engine-owned layout
+regions remain protected. See [guest virtual memory](guest-virtual-memory.md)
+for no-reserve, replacement and Zero's memory backend.
 They do not increase Wasm `memory.size`: libc must grow its linear heap before
 allocating there. `memory.grow` rejects a range that overlaps a virtual mapping
 rather than replacing its pages. The
@@ -883,8 +1014,23 @@ errors, preserves errno on success and allocates an owned result when the caller
 passes NULL. Namespace output storage derives from `VFS_PATH_MAX_BYTES` in
 `src/config.h`; LLVM's private PATH_MAX adapter uses the same value. Public
 callers can use allocated results without requiring a public PATH_MAX constant.
-Kernel credential injection is covered privately; synchronization with guest
-identity setters remains pending.
+Public UID/GID/group operations use the process kernel through versioned
+scalar imports. Existing directory-search checks use effective IDs and
+supplementary membership; private fixture setters cannot override credentials.
+Full regular-file ownership/access and set-ID execution remain incomplete.
+See [guest credentials](guest-credentials.md) and the separate
+[image-local account fixtures](guest-accounts.md).
+
+Resource limits also belong to the process kernel. `RLIMIT_NOFILE` supplies
+enforced soft/hard descriptor bounds, shared by threads and inherited privately
+by fork while surviving exec. Existing handles remain usable after reduction;
+new allocation and explicit duplication targets obey the soft limit. Hard-limit
+raises require guest effective UID zero and always respect the physical table.
+Versioned imports transfer bounded LE64 pairs rather than host structs. Libc
+and retained env getdtablesize and sysconf(_SC_OPEN_MAX) query live state.
+Other named resource classes return ENOSYS until actual enforcement exists;
+session memory/thread/process/filesystem budgets remain separate. See
+[guest resource limits](guest-resource-limits.md).
 
 POSIX record locks belong to the engine's retained inode objects and process
 lock owners. Transactional kernel views retain an owner; actual fork assigns a
@@ -925,11 +1071,38 @@ formats in guest libc and calls `write`, which passes through engine-owned
 descriptors to the native or browser I/O adapter. Process, exec, fork, wait,
 thread, VFS, signal and clock semantics remain in the C engine's kernel.
 
-On final `dlclose`, the loader frees the library engine and invalidates its
+Final `dlclose` rejects live activations, retained callbacks/dispatchers and
+providers referenced by another live module's function imports or captured
+`GOT.func` handles. Those handles retain their original table slots even if
+the GOT globals change; fork resolves ownership through its own graph.
+Once unreferenced, the loader frees the engine and invalidates its resolved
 function-table references. Memory/table ranges and handle slots are retained
 until process exit, so the per-process library bound also limits reopen cycles.
+Exported relocation/constructor hooks run after namespace and stable owner
+publication, permitting callback registration and nested/self loads. Failure
+after hook entry retains the module and registrations until image teardown,
+records the first process failure and prevents execution of that failed image.
+Failed/incomplete teardown hooks do not run. Ordinary prepublication errors
+clear partial table references before freeing code. See
+[constructor ownership](guest-callback-lifetimes.md#constructor-registration-and-failure).
 Range/slot reuse, blocking constructors and general POSIX loader conformance
 remain deferred.
+
+Shared-v1 [pthread keys](guest-pthread-keys.md) keep definitions in process
+libc data and values in compiler TLS. Four destructor passes run through the
+engine's resumable thread-finalization phase before join publication or
+detached reclamation. Deleted definitions retain code while captured callbacks
+run outside registry locks. Child repair discards vanished peer borrows before
+key admission or public close; general atfork handlers remain pending.
+[Compiler C++ TLS destructors](guest-cxx-tls.md) use a separate process-owned
+registry with per-thread head indices. A lease retains callback code and its
+home DSO until the call returns; fork drops vanished peers' nodes before
+admission or close. The common dispatcher drains TLS before keys, while normal
+libc process exit drains the calling thread's TLS before static exit handlers.
+Shared-v1 [cleanup handlers](guest-pthread-cleanup.md) share that termination
+registry and precede TLS/keys on explicit thread exit. Version-2 dispatch
+preserves suspended C-stack data and the exit reason; version 1 keeps its
+original semantics. Late-loaded TLS and deferred cancellation remain open.
 
 `src/aux/libc/runtime/` contains the small freestanding C support library used by
 the interpreter itself: memory/string operations, allocation helpers, math,
@@ -1162,6 +1335,7 @@ writable guest range before invoking the runtime's cryptographic entropy
 capability in bounded host buffers. Native runtime adapters use OS getrandom;
 browser workers use Web Crypto getRandomValues. Missing/failed capabilities
 return negative errno; guest libc translates these to -1/errno. There is no
-PRNG fallback. `getentropy` limits requests to 256 bytes. Compatibility
-rand/arc4random remain deterministic and are not security interfaces. Raw socket
+PRNG fallback. `getentropy` limits requests to 256 bytes. `arc4random` uses that
+entropy capability and aborts the guest if it is unavailable; compatibility
+`rand` remains deterministic and is not a security interface. Raw socket
 ABI stubs report EOPNOTSUPP without accessing caller buffers.

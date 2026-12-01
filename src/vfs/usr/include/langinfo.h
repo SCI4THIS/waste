@@ -36,6 +36,12 @@ typedef int nl_item;
 #define ABMON_11 19
 #define ABMON_12 20
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 char *nl_langinfo(nl_item);
+#ifdef __cplusplus
+}
+#endif
 
 #endif

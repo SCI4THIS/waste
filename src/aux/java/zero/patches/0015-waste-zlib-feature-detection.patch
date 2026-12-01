@@ -1,0 +1,12 @@
+--- a/src/java.base/share/native/libzip/zlib/zconf.h
++++ b/src/java.base/share/native/libzip/zlib/zconf.h
+@@ -469,1 +469,9 @@
++/* This bundled zlib copy is built without its Autoconf configure step. */
++#ifndef HAVE_UNISTD_H
++#  define HAVE_UNISTD_H 1
++#endif
++#ifndef HAVE_STDARG_H
++#  define HAVE_STDARG_H 1
++#endif
++
+ #if HAVE_UNISTD_H-0     /* may be set to #if 1 by ./configure */
