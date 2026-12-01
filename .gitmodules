@@ -49,3 +49,9 @@
 [submodule "submodules/libexpat"]
 	path = submodules/libexpat
 	url = https://github.com/libexpat/libexpat
+[submodule "submodules/xz-embedded"]
+	path = submodules/xz-embedded
+	url = https://github.com/tukaani-project/xz-embedded
+[submodule "submodules/Base122"]
+	path = submodules/Base122
+	url = https://github.com/kevinAlbs/Base122
