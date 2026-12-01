@@ -120,8 +120,20 @@ WAST_TAB_WASM_O := $(BUILD_DIR)/wast.tab.wasm.o
 WAST_LEX_WASM_O := $(BUILD_DIR)/wast.lex.wasm.o
 
 WAST_WASM_TARGET := $(BUILD_DIR)/waste-wast.wasm
+XZAUX_WASM_TARGET := $(BUILD_DIR)/xzaux.wasm
 
-.PHONY: wast-browser gen clean coreutils-sysroot coreutils-crt-fixture
+XZ_DIR := xz
+XZ_EMBED_DIR := $(REPO_ROOT)/submodules/xz-embedded
+XZ_CFLAGS := --target=wasm32 -O2 -std=c11 -Wall -Wextra -Werror \
+	-fno-builtin -nostdlib -ffunction-sections -fdata-sections \
+	-DWASTE_ALLOCATOR_ONLY -DXZ_USE_CRC64 -DXZ_DEC_CONCATENATED \
+	-DXZ_DEC_DYNALLOC -DXZ_DEC_SINGLE \
+	-I$(XZ_DIR) -I$(XZ_EMBED_DIR)/linux/include/linux -I$(XZ_EMBED_DIR)/linux/lib/xz
+XZ_OBJS := $(BUILD_DIR)/xz_wasm.o $(BUILD_DIR)/xz_crc32.o $(BUILD_DIR)/xz_crc64.o \
+	$(BUILD_DIR)/xz_dec_lzma2.o $(BUILD_DIR)/xz_dec_stream.o \
+	$(BUILD_DIR)/xz_stdlib.o $(BUILD_DIR)/xz_string.o
+
+.PHONY: wast-browser xzaux-wasm gen clean coreutils-sysroot coreutils-crt-fixture
 
 # ---- Parser generation (delegate to engine) ----
 
@@ -414,16 +426,51 @@ vfs-install-app:
 	$(PYTHON) tools/vfs.py install --component app --source $(REPO_ROOT)/src/html-rt/src
 
 clean:
-	rm -f $(WAST_WASM_TARGET) $(ENGINE_OBJS) $(RT_OBJS) \
+	rm -f $(WAST_WASM_TARGET) $(XZAUX_WASM_TARGET) $(XZ_OBJS) $(ENGINE_OBJS) $(RT_OBJS) \
 		$(WASM_LIB_SHARED_O) $(WASM_LIB_WASM_O) \
 		$(WAST_TAB_WASM_O) $(WAST_LEX_WASM_O)
+
+$(BUILD_DIR)/xz_wasm.o: $(XZ_DIR)/xzaux_wasm.c $(XZ_DIR)/xz_config.h $(XZ_EMBED_DIR)/linux/include/linux/xz.h
+	mkdir -p $(BUILD_DIR)
+	clang $(XZ_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/xz_crc32.o: $(XZ_EMBED_DIR)/linux/lib/xz/xz_crc32.c $(XZ_DIR)/xz_config.h
+	mkdir -p $(BUILD_DIR)
+	clang $(XZ_CFLAGS) -Wno-unused-parameter -c $< -o $@
+
+$(BUILD_DIR)/xz_crc64.o: $(XZ_EMBED_DIR)/linux/lib/xz/xz_crc64.c $(XZ_DIR)/xz_config.h
+	mkdir -p $(BUILD_DIR)
+	clang $(XZ_CFLAGS) -Wno-unused-parameter -c $< -o $@
+
+$(BUILD_DIR)/xz_dec_lzma2.o: $(XZ_EMBED_DIR)/linux/lib/xz/xz_dec_lzma2.c $(XZ_DIR)/xz_config.h
+	mkdir -p $(BUILD_DIR)
+	clang $(XZ_CFLAGS) -Wno-unused-parameter -c $< -o $@
+
+$(BUILD_DIR)/xz_dec_stream.o: $(XZ_EMBED_DIR)/linux/lib/xz/xz_dec_stream.c $(XZ_DIR)/xz_config.h
+	mkdir -p $(BUILD_DIR)
+	clang $(XZ_CFLAGS) -Wno-unused-parameter -c $< -o $@
+
+$(BUILD_DIR)/xz_stdlib.o: lib/stdlib.c
+	mkdir -p $(BUILD_DIR)
+	clang $(XZ_CFLAGS) -Wno-unused-parameter -c $< -o $@
+
+$(BUILD_DIR)/xz_string.o: ../aux/libc/runtime/string.c
+	mkdir -p $(BUILD_DIR)
+	clang $(XZ_CFLAGS) -c $< -o $@
+
+$(XZAUX_WASM_TARGET): $(XZ_OBJS)
+	env LD_LIBRARY_PATH=$(WASM_LD_LIB) $(WASM_LD) --no-entry --export-memory \
+		--export=xzaux_wasm_main --gc-sections --initial-memory=2097152 \
+		--max-memory=268435456 -z stack-size=65536 $^ -o $@
+
+xzaux-wasm: $(XZAUX_WASM_TARGET)
 
 $(BUILD_DIR)/path.o $(BUILD_DIR)/test_suite.o: ../config.h
 
 # Package current guest files without rebuilding or reinstalling guest programs.
 .PHONY: bash-html
-bash-html: wast-browser
-	bash tools/build.sh bash --wasm "$(abspath $(WAST_WASM_TARGET))" --output "$(abspath $(BUILD_DIR))/bash.html"
+bash-html: wast-browser xzaux-wasm
+	bash tools/build.sh bash --wasm "$(abspath $(WAST_WASM_TARGET))" --xzaux-wasm "$(abspath $(XZAUX_WASM_TARGET))" --output "$(abspath $(BUILD_DIR))/bash.html"
 
 include command/command.mk
 

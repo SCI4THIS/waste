@@ -438,7 +438,26 @@ def package(root, output):
     (output / "vfs-manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
 
 
-def archive_audit(path):
+def _audit_archive_against_source(manifest, read, source_root):
+    import stage_uncompress
+    for entry in manifest["entries"]:
+        if entry["role"] in ("directory", "interpreter"):
+            continue
+        path = entry["path"]
+        src_data = local(source_root, path).read_bytes()
+        arc_data = read(path)
+        if arc_data == src_data:
+            continue
+        rel = path.lstrip("/")
+        if rel == stage_uncompress.PLANTUML_RELPATH:
+            stage_uncompress.verify_jar_equivalence(arc_data, src_data)
+        elif rel == stage_uncompress.JIMAGE_RELPATH:
+            stage_uncompress.verify_jimage_equivalence(arc_data, src_data)
+        else:
+            raise ValueError(f"archive member differs from source tree: {path}")
+
+
+def archive_audit(path, source_root=None):
     with tarfile.open(path) as archive:
         members = {}
         for member in archive.getmembers():
@@ -458,6 +477,8 @@ def archive_audit(path):
         physical = {"/" + n for n in members if n not in (
             "waste-wast.wasm", "launch.wast", "vfs-manifest.json", "browser-corpus-expected-failures.txt")}
         audit(manifest, read, physical)
+        if source_root is not None:
+            _audit_archive_against_source(manifest, read, source_root)
         for entry in manifest["entries"]:
             if entry["path"] != "/" and entry["role"] != "interpreter":
                 if members[entry["path"].lstrip("/")].mode != entry["mode"]:
@@ -475,13 +496,15 @@ def main():
     parser.add_argument("--libc-profile", choices=("legacy", "shared-v1"), default="legacy")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--archive", type=Path)
+    parser.add_argument("--source-root", type=Path)
     args = parser.parse_args()
     try:
         if args.action == "install":
             install(args.root.resolve(), component=args.component, source=args.source,
                     libc_profile=args.libc_profile)
         elif args.action == "archive-audit":
-            archive_audit(args.archive)
+            src = args.source_root.resolve() if args.source_root else None
+            archive_audit(args.archive, source_root=src)
         elif args.action == "package":
             if not args.output:
                 raise ValueError("--output required")

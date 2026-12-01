@@ -2,19 +2,42 @@
 
 /* Read the package actually embedded in a production page, never staging
  * fallbacks. Browser fetch/decompression/DOM checks remain separate. */
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
-const zlib = require("node:zlib");
+const path = require("node:path");
+const {execFileSync} = require("node:child_process");
 
-function readOfflinePackage(filename) {
-  const html = fs.readFileSync(filename, "utf8");
-  const matches = [...html.matchAll(/MANIFEST_URLS\.push\("(data:[^"]+)"\)/g)];
-  if (!matches.length) throw new Error(`no embedded archive in ${filename}`);
-  const compressed = Buffer.concat(matches.map(match => {
+const root = path.resolve(__dirname, "../../..");
+const base122 = require(path.join(root, "submodules/Base122/base122.js"));
+
+function decodeEmbeddedArchive(html) {
+  const b122Matches = [...html.matchAll(/<span\b[^>]*\bdata-b122="([^"]*)"/g)];
+  if (b122Matches.length) {
+    return Buffer.concat(b122Matches.map(match => Buffer.from(base122.decode(match[1]))));
+  }
+  const urlMatches = [...html.matchAll(/MANIFEST_URLS\.push\("(data:[^"]+)"\)/g)];
+  if (!urlMatches.length) throw new Error("no embedded archive in HTML package");
+  return Buffer.concat(urlMatches.map(match => {
     const data = /^data:application\/octet-stream;base64,([A-Za-z0-9+/=]+)$/.exec(match[1]);
     if (!data) throw new Error("offline archive has an external/invalid URL");
     return Buffer.from(data[1], "base64");
   }));
-  const tar = zlib.gunzipSync(compressed);
+}
+
+function readOfflinePackage(filename) {
+  const html = fs.readFileSync(filename, "utf8");
+  const compressed = decodeEmbeddedArchive(html);
+  const xzMatch = /var XZAUX_URL\s*=\s*"(data:application\/wasm;base64,([A-Za-z0-9+/=]+))"/.exec(html);
+  if (xzMatch) {
+    const wasmBytes = Buffer.from(xzMatch[2], "base64");
+    assert.deepEqual(wasmBytes.subarray(0, 4), Buffer.from([0, 97, 115, 109]),
+      "embedded XZAUX_URL is not a valid Wasm module");
+  }
+  const tar = execFileSync("xz", ["-dc"], {
+    input: compressed,
+    maxBuffer: 512 * 1024 * 1024,
+  });
   const files = new Map();
   const directories = new Set();
   const text = (offset, length) => tar.subarray(offset, offset + length)
@@ -49,4 +72,55 @@ function readOfflinePackage(filename) {
   }};
 }
 
-module.exports = {readOfflinePackage};
+function assertPackagedVfsMatchesTree(page, treeRoot, treeManifestFn) {
+  const manifest = JSON.parse(page.read("vfs-manifest.json"));
+  const expected = treeManifestFn(treeRoot);
+  const byPath = new Map(expected.entries.map(entry => [entry.path, entry]));
+  assert.equal(manifest.entries.length, expected.entries.length);
+  const transformed = new Map([
+    ["/usr/share/plantuml/plantuml.jar", "verify_jar_equivalence"],
+    ["/usr/lib/jvm/waste-openjdk-21/lib/modules", "verify_jimage_equivalence"],
+  ]);
+  for (const actualEntry of manifest.entries) {
+    const expectedEntry = byPath.get(actualEntry.path);
+    assert(expectedEntry, `unexpected packaged manifest entry: ${actualEntry.path}`);
+    if (actualEntry.role === "directory" || actualEntry.role === "interpreter") {
+      assert.deepEqual(actualEntry, expectedEntry);
+      continue;
+    }
+    const rel = actualEntry.path.slice(1);
+    const packagedBytes = page.read(rel);
+    const sourceBytes = fs.readFileSync(path.join(treeRoot, rel));
+    const packagedSha = crypto.createHash("sha256").update(packagedBytes).digest("hex");
+    assert.equal(actualEntry.size, packagedBytes.length, `manifest size mismatch: ${actualEntry.path}`);
+    assert.equal(actualEntry.sha256, packagedSha, `manifest sha256 mismatch: ${actualEntry.path}`);
+    if (packagedBytes.equals(sourceBytes)) {
+      assert.deepEqual(actualEntry, expectedEntry);
+      continue;
+    }
+    const verifier = transformed.get(actualEntry.path);
+    assert(verifier, `packaged VFS bytes differ for ${actualEntry.path}`);
+    const restActual = {...actualEntry, size: expectedEntry.size, sha256: expectedEntry.sha256};
+    assert.deepEqual(restActual, expectedEntry);
+    const os = require("node:os");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "waste-pkg-verify-"));
+    try {
+      const tmpStaged = path.join(tmpDir, path.basename(rel));
+      fs.writeFileSync(tmpStaged, packagedBytes);
+      execFileSync("python3", [
+        "-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); import stage_uncompress as su; " +
+        "getattr(su, sys.argv[2])(open(sys.argv[3],'rb').read(), open(sys.argv[4],'rb').read())",
+        path.join(root, "src/html-rt/tools"),
+        verifier,
+        tmpStaged,
+        path.join(treeRoot, rel),
+      ], {encoding: "utf8"});
+    } finally {
+      fs.rmSync(tmpDir, {recursive: true, force: true});
+    }
+  }
+  return manifest;
+}
+
+module.exports = {readOfflinePackage, assertPackagedVfsMatchesTree};

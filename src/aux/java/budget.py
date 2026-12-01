@@ -10,9 +10,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 LIMITS = {
     "full": {"runtime_package_bytes": 165_000_000,
-             "page_bytes": 170_000_000, "page_gzip_bytes": 130_000_000},
+             "page_bytes": 104_857_600, "page_gzip_bytes": 104_857_600},
     "plantuml": {"runtime_package_bytes": 90_000_000,
-                 "page_bytes": 140_000_000, "page_gzip_bytes": 105_000_000},
+                 "page_bytes": 104_857_600, "page_gzip_bytes": 104_857_600},
 }
 
 

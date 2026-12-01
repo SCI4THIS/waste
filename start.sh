@@ -717,10 +717,10 @@ aux_menu() {
 generate_c_engine_bash_html() {
   if ! have_command clang || ! have_command make ||
       ! have_command flex || ! have_command bison || ! have_command python3 ||
-      ! have_command tar || ! have_command gzip ||
+      ! have_command tar || ! have_command xz ||
       ! wasm_ld_is_usable; then
     show_message "C-engine Bash" \
-      "clang, make, flex, bison, wasm-ld, tar, gzip, and Python 3 are required."
+      "clang, make, flex, bison, wasm-ld, tar, xz, and Python 3 are required."
     return 1
   fi
   if [[ ! -f "$C_ENGINE_BASH_GENERATOR" ]]; then
@@ -748,7 +748,7 @@ generate_c_engine_bash_html() {
   if ! run_logged_step "Build browser C engine" "$C_ENGINE_BASH_LOG" \
       make -C "$REPO_ROOT/src/html-rt" BUILD_DIR="$HTML_BUILD" \
       ENGINE_BUILD_DIR="$ENGINE_BUILD" \
-      wast-browser; then
+      wast-browser xzaux-wasm; then
     show_message "C-engine Bash failed" \
       "The C engine build failed.\n\nLog: $C_ENGINE_BASH_LOG"
     return 1

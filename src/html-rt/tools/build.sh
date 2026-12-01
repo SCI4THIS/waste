@@ -6,8 +6,8 @@
 #
 # Prerequisites:
 #   - Authored frontend under src/; generated payload/bootstrap under build/
-#   - tarballjs and zlib-wasm submodules must be populated
-#   - gzip, tar, python3 must be available
+#   - tarballjs and xz-embedded submodules must be populated
+#   - xz, tar, python3 must be available
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -31,6 +31,7 @@ shift
 PAGE_DIR="$SRC_DIR"
 VFS_ROOT="$REPO_ROOT/src/vfs"
 WASM_FILE="$BUILD_DIR/waste-wast.wasm"
+XZAUX_WASM="$BUILD_DIR/xzaux.wasm"
 FINAL="$BUILD_DIR/bash.html"
 while (($#)); do
   if (($# < 2)); then
@@ -41,6 +42,7 @@ while (($#)); do
     --source-dir) PAGE_DIR="$2" ;;
     --vfs-root) VFS_ROOT="$2" ;;
     --wasm) WASM_FILE="$2" ;;
+    --xzaux-wasm) XZAUX_WASM="$2" ;;
     --payload) PAYLOAD_FILE="$2" ;;
     --output) FINAL="$2" ;;
     *) echo "error: unknown option '$1'" >&2; exit 1 ;;
@@ -54,12 +56,15 @@ if [ ! -f "$PAGE_DIR/$ENTRY" ]; then
   exit 1
 fi
 
+if [ "$XZAUX_WASM" = "$BUILD_DIR/xzaux.wasm" ] && [ ! -f "$XZAUX_WASM" ]; then
+  make -C "$HTML_RT" BUILD_DIR="$BUILD_DIR" xzaux-wasm
+fi
+
 TARBALL_JS="$REPO_ROOT/submodules/tarballjs/tarball.js"
-ZLIBAUX_WASM="$REPO_ROOT/submodules/zlib-wasm/zlibaux.wasm"
 LOADER_JS="$PAGE_DIR/loader.js"
 AMALGAMATE="$SCRIPT_DIR/amalgamate.py"
 
-for f in "$TARBALL_JS" "$ZLIBAUX_WASM" "$LOADER_JS" "$AMALGAMATE"; do
+for f in "$TARBALL_JS" "$WASM_FILE" "$XZAUX_WASM" "$LOADER_JS" "$AMALGAMATE"; do
   if [ ! -f "$f" ]; then
     echo "error: required file not found: $f" >&2
     exit 1
@@ -83,17 +88,18 @@ cp "$REPO_ROOT/src/html-rt/test/browser-corpus-expected-failures.txt" "$STAGING/
 cp -p "$WASM_FILE" "$STAGING/waste-wast.wasm"
 cp -p "$VFS_ROOT/usr/share/waste/launch.wast" "$STAGING/launch.wast"
 python3 "$SCRIPT_DIR/vfs.py" package --root "$VFS_ROOT" --output "$STAGING"
+python3 "$SCRIPT_DIR/stage_uncompress.py" --staging "$STAGING"
 
 echo "  Staged $(find "$STAGING" -type f | wc -l) files"
 
-# --- Step 2: Create tar.gz ---
-TAR_GZ="$WORK_DIR/manifest.tar.gz"
+# --- Step 2: Create tar.xz ---
+TAR_XZ="$WORK_DIR/manifest.tar.xz"
 TAR_RAW="$WORK_DIR/manifest.tar"
 tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 \
   --numeric-owner --format=ustar -cf "$TAR_RAW" -C "$STAGING" .
-gzip -n -c "$TAR_RAW" > "$TAR_GZ"
-python3 "$SCRIPT_DIR/vfs.py" archive-audit --archive "$TAR_GZ"
-TAR_SIZE=$(stat -c%s "$TAR_GZ" 2>/dev/null || stat -f%z "$TAR_GZ")
+xz -6 -c "$TAR_RAW" > "$TAR_XZ"
+python3 "$SCRIPT_DIR/vfs.py" archive-audit --archive "$TAR_XZ" --source-root "$VFS_ROOT"
+TAR_SIZE=$(stat -c%s "$TAR_XZ" 2>/dev/null || stat -f%z "$TAR_XZ")
 echo "  Compressed tar: $TAR_SIZE bytes"
 
 # --- Step 4: Amalgamate via Python ---
@@ -101,8 +107,8 @@ python3 "$AMALGAMATE" \
   --page-dir "$PAGE_DIR" \
   --tarball-js "$TARBALL_JS" \
   --loader-js "$LOADER_JS" \
-  --manifest-tar-gz "$TAR_GZ" \
-  --zlibaux-wasm "$ZLIBAUX_WASM" \
+  --manifest-tar-xz "$TAR_XZ" \
+  --xzaux-wasm "$XZAUX_WASM" \
   --output "$FINAL"
 
 echo "=== Done: $FINAL ==="

@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const {spawnSync} = require("node:child_process");
-const {readOfflinePackage} = require("./offline-html-package.cjs");
+const {readOfflinePackage, assertPackagedVfsMatchesTree} = require("./offline-html-package.cjs");
 
 const root = path.resolve(__dirname, "../../..");
 const frontend = path.join(root, "src/html-rt/src");
@@ -87,21 +87,17 @@ assertBytesEqual(archive.read("browser-corpus-expected-failures.txt"),
 assertBytesEqual(archive.read("launch.wast"),
   fs.readFileSync(path.join(root, "src/vfs/usr/share/waste/launch.wast")),
   "bash embedded launch.wast");
-const manifest = JSON.parse(archive.read("vfs-manifest.json"));
 const {treeManifest} = require("./vfs-package.cjs");
-assert.deepEqual(manifest, treeManifest(path.join(root, "src/vfs")));
+const manifest = assertPackagedVfsMatchesTree(archive, path.join(root, "src/vfs"), treeManifest);
 assert(!archive.files.has("vfs-image.bin"), "retired duplicate VFS bundle");
 for (const e of manifest.entries) {
   if (e.role === "directory" || e.role === "interpreter") continue;
-  logStep(`BASH CHECK embedded VFS bytes ${e.path}`);
-  assertBytesEqual(archive.read(e.path.slice(1)),
-    fs.readFileSync(path.join(root, "src/vfs", e.path.slice(1))),
-    `bash embedded VFS ${e.path}`);
+  logStep(`BASH CHECK embedded VFS file ${e.path}`);
   assert(!archive.files.has(path.basename(e.path) + ".wasm"), "obsolete flat binary");
 }
 assert(!manifest.entries.some(e => e.path.includes("waste-wast.wasm") || e.path === "/worker.js"));
-assert(archive.html.includes("Loading zlib-wasm"));
-assert(archive.html.includes("WebAssembly.compile(zlibBytes)"));
+assert(archive.html.includes("Loading xz-embedded"));
+assert(archive.html.includes("WebAssembly.compile(xzBytes)"));
 logStep("PAGE PASS target=bash");
 console.log("PASS bash: authored sources, embedded bytes, offline references and staging paths");
 

@@ -10,7 +10,7 @@ var g = {
   tar_hash: Object.create(null),
   tar_meta: Object.create(null),
   manifest_chunks: [],
-  zlibauxModule: null,
+  xzauxModule: null,
 };
 
 /* Load a binary file (wasm, etc) — returns ArrayBuffer */
@@ -116,55 +116,98 @@ function stagingDataPath(filename) {
   return filename;
 }
 
-/* Always use the bundled zlib-wasm implementation for the offline package. */
-async function decompressGzip(blob) {
-  return zlibaux_decompress(blob);
+/* Decode UTF-8 base-122 string (compatible with submodules/Base122) to bytes. */
+function decodeBase122(strData) {
+  var illegals = [0, 10, 13, 34, 38, 92];
+  var maxLen = ((strData.length * 7) >>> 2) + 1;
+  var decoded = new Uint8Array(maxLen);
+  var decodedIndex = 0;
+  var curByte = 0;
+  var bitOfByte = 0;
+
+  function push7(byte) {
+    byte <<= 1;
+    curByte |= (byte >>> bitOfByte);
+    bitOfByte += 7;
+    if (bitOfByte >= 8) {
+      decoded[decodedIndex++] = curByte;
+      bitOfByte -= 8;
+      curByte = (byte << (7 - bitOfByte)) & 255;
+    }
+  }
+
+  for (var i = 0; i < strData.length; i++) {
+    var c = strData.charCodeAt(i);
+    if (c > 127) {
+      var illegalIndex = (c >>> 8) & 7;
+      if (illegalIndex !== 7) push7(illegals[illegalIndex]);
+      push7(c & 127);
+    } else {
+      push7(c);
+    }
+  }
+  return decoded.slice(0, decodedIndex);
 }
 
-/* zlibaux.wasm-based gzip decompression (fallback) */
-async function zlibaux_decompress(blob) {
-  var compressed = new Uint8Array(await blob.arrayBuffer());
-  var zlibUrl = (typeof ZLIBAUX_URL !== "undefined") ? ZLIBAUX_URL : null;
-  if (!zlibUrl) throw new Error("no decompressor available");
-  var zlibBytes = await fetch(zlibUrl).then(function(r) { return r.arrayBuffer(); });
-
-  var memoryHead = 0;
-  var inputOffset = 0;
-  var outputChunks = [];
-  var memory = null;
-
-  function wasmalloc(size) {
-    size = (size + 15) & ~15;
-    var pages = memory.buffer.byteLength >>> 16;
-    var needed = ((memoryHead + size + 65535) >>> 16);
-    if (needed > pages) memory.grow(needed - pages);
-    var ptr = memoryHead;
-    memoryHead += size;
-    return ptr;
+/* Concatenate chunk arrays into one ArrayBuffer, releasing chunk refs progressively. */
+function joinChunks(chunks, totalLength) {
+  var combined = new Uint8Array(totalLength);
+  var offset = 0;
+  for (var i = 0; i < chunks.length; i++) {
+    var chunk = chunks[i];
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+    chunks[i] = null;
   }
+  return combined.buffer;
+}
+
+/* xzaux.wasm-based XZ stream decompression over input/output chunk arrays. */
+async function decompressArchive(compressedChunks) {
+  var xzUrl = (typeof XZAUX_URL !== "undefined") ? XZAUX_URL : null;
+  if (!g.xzauxModule && !xzUrl) throw new Error("no XZ decompressor available");
+  var xzSource = g.xzauxModule || await fetch(xzUrl).then(function(r) {
+    if (!r.ok) throw new Error("unable to load xz-embedded");
+    return r.arrayBuffer();
+  });
+
+  var chunkIndex = 0;
+  var chunkOffset = 0;
+  var outputChunks = [];
+  var outputLength = 0;
+  var memory = null;
 
   var imports = {env: {
     input_chunk: function(buf, buflen) {
-      var remaining = compressed.length - inputOffset;
-      if (remaining <= 0) return 0;
-      var n = Math.min(remaining, buflen);
-      new Uint8Array(memory.buffer, buf, n).set(
-        compressed.subarray(inputOffset, inputOffset + n));
-      inputOffset += n;
-      return n;
+      while (chunkIndex < compressedChunks.length) {
+        var cur = compressedChunks[chunkIndex];
+        var remaining = cur.length - chunkOffset;
+        if (remaining > 0) {
+          var n = Math.min(remaining, buflen);
+          new Uint8Array(memory.buffer, buf, n).set(
+            cur.subarray(chunkOffset, chunkOffset + n));
+          chunkOffset += n;
+          return n;
+        }
+        compressedChunks[chunkIndex] = null;
+        chunkIndex++;
+        chunkOffset = 0;
+      }
+      return 0;
     },
     output_chunk: function(buf, buflen) {
-      outputChunks.push(new Uint8Array(memory.buffer, buf, buflen).slice());
+      var copy = new Uint8Array(memory.buffer, buf, buflen).slice();
+      outputChunks.push(copy);
+      outputLength += buflen;
     },
-    wasmalloc: wasmalloc,
   }};
 
-  var result = await WebAssembly.instantiate(g.zlibauxModule || zlibBytes, imports);
+  var result = await WebAssembly.instantiate(xzSource, imports);
   var instance = result.instance || result;
   memory = instance.exports.memory;
-  memoryHead = instance.exports.__heap_base.value;
-  instance.exports.zlibaux_wasm_main();
-  return new Blob(outputChunks);
+  var status = instance.exports.xzaux_wasm_main();
+  if (status !== 0) throw new Error("XZ decompression failed (code " + status + ")");
+  return joinChunks(outputChunks, outputLength);
 }
 
 /* Keep tarballjs extraction, supplying ustar prefix handling and bounded
@@ -233,34 +276,52 @@ async function boot(callback, onProgress) {
     return;
   }
 
-  progress("Loading zlib-wasm\u2026");
-  var zlibUrl = (typeof ZLIBAUX_URL !== "undefined") ? ZLIBAUX_URL : null;
-  if (!zlibUrl) throw new Error("no decompressor available");
-  var zlibBytes = await fetch(zlibUrl).then(function(r) {
-    if (!r.ok) throw new Error("unable to load zlib-wasm");
+  progress("Loading xz-embedded\u2026");
+  var xzUrl = (typeof XZAUX_URL !== "undefined") ? XZAUX_URL : null;
+  if (!xzUrl) throw new Error("no XZ decompressor available");
+  var xzBytes = await fetch(xzUrl).then(function(r) {
+    if (!r.ok) throw new Error("unable to load xz-embedded");
     return r.arrayBuffer();
   });
-  g.zlibauxModule = await WebAssembly.compile(zlibBytes);
+  g.xzauxModule = await WebAssembly.compile(xzBytes);
 
   progress("Loading compressed app\u2026");
 
-  /* Fetch and concatenate base64 data URI chunks */
-  var buffers = await Promise.all(
-    MANIFEST_URLS.map(function(url) { return fetch(url).then(function(r) { return r.arrayBuffer(); }); })
-  );
+  /* Collect Base122 DOM chunks and/or MANIFEST_URLS binary chunks */
+  var compressedChunks = [];
   var totalBytes = 0;
-  for (var i = 0; i < buffers.length; i++) totalBytes += buffers[i].byteLength;
-  var compressed = new Blob(buffers);
+  if (typeof document !== "undefined" && document.querySelectorAll) {
+    var b122Els = document.querySelectorAll("[data-b122]");
+    for (var k = 0; k < b122Els.length; k++) {
+      var raw = b122Els[k].getAttribute("data-b122");
+      if (raw) {
+        var bytes = decodeBase122(raw);
+        compressedChunks.push(bytes);
+        totalBytes += bytes.byteLength;
+      }
+      b122Els[k].removeAttribute("data-b122");
+    }
+  }
+  if (typeof MANIFEST_URLS !== "undefined" && MANIFEST_URLS.length > 0) {
+    var fetched = await Promise.all(
+      MANIFEST_URLS.map(function(url) { return fetch(url).then(function(r) { return r.arrayBuffer(); }); })
+    );
+    for (var i = 0; i < fetched.length; i++) {
+      var view = new Uint8Array(fetched[i]);
+      compressedChunks.push(view);
+      totalBytes += view.byteLength;
+    }
+  }
   progress("Decompressing app\u2026", (totalBytes / 1024) | 0);
 
-  /* Decompress gzip */
-  var decompressed = await decompressGzip(compressed);
-  var decompressedSize = decompressed.size;
+  /* Decompress XZ directly into one contiguous ArrayBuffer */
+  var decompressedBuffer = await decompressArchive(compressedChunks);
+  var decompressedSize = decompressedBuffer.byteLength;
   progress("Unpacking\u2026", (decompressedSize / 1024) | 0);
 
   /* Untar via tarballjs — populates the VFS backing store */
   var tar = packageTarReader();
-  var entries = tar.readArrayBuffer(await decompressed.arrayBuffer());
+  var entries = tar.readArrayBuffer(decompressedBuffer);
   var fileCount = 0;
   for (var j = 0; j < entries.length; j++) {
     var name = entries[j].name.replace(/^\.\//, "");

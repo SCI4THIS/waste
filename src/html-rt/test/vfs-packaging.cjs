@@ -5,7 +5,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const {spawnSync} = require("node:child_process");
-const {readOfflinePackage} = require("./offline-html-package.cjs");
+const {readOfflinePackage, assertPackagedVfsMatchesTree} = require("./offline-html-package.cjs");
+const {treeManifest} = require("./vfs-package.cjs");
 const root = path.resolve(__dirname, "../../..");
 const tree = path.join(root, "src/vfs");
 const tool = path.join(root, "src/html-rt/tools/vfs.py");
@@ -13,12 +14,8 @@ const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "waste-vfs-check-"));
 const run = (...args) => spawnSync("python3", [tool, ...args], {cwd:root, encoding:"utf8"});
 try {
   const page = readOfflinePackage(process.argv[2] || path.join(root, "build/html-rt/bash.html"));
-  const manifest = JSON.parse(page.read("vfs-manifest.json"));
+  const manifest = assertPackagedVfsMatchesTree(page, tree, treeManifest);
   assert(!page.files.has("vfs-image.bin"));
-  for (const e of manifest.entries) {
-    if (e.role === "directory" || e.role === "interpreter") continue;
-    assert.deepEqual(page.read(e.path.slice(1)), fs.readFileSync(path.join(tree, e.path.slice(1))));
-  }
   const stage = path.join(scratch, "archive");
   for (const name of page.directories) fs.mkdirSync(path.join(stage, name), {recursive:true});
   for (const [name, bytes] of page.files) {
