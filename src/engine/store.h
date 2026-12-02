@@ -673,6 +673,7 @@ native_thread_execution *native_process_capsule_thread(
     native_process_capsule *capsule);
 native_thread_execution *native_process_capsule_find_thread(
     native_process_capsule *capsule, uint64_t tid);
+void native_process_sync_memory_access_flags(native_process_capsule *capsule);
 int native_process_once_fork_waiters(const native_process_capsule *capsule);
 void native_process_discard_scalar_calls(native_process_capsule *, native_thread_execution *);
 void native_process_prune_scalar_calls(native_process_capsule *, native_thread_execution *);

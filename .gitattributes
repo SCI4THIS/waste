@@ -4,3 +4,6 @@
 # checks.
 submodules/*.patch whitespace=-blank-at-eol
 src/aux/*/*.patch whitespace=-blank-at-eol
+# Bash's GNU-style tab indentation follows the diff context marker, and an
+# ending blank context line belongs to the hunk rather than the patch prose.
+src/aux/bash/bash-waste.patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof

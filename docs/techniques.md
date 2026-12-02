@@ -481,6 +481,16 @@ normalization, output canaries and errors. The controlled scenario under
 `src/aux/clang/test` advances monotonic time without changing realtime,
 including seconds beyond 2038 and nanosecond precision. Supply large injected
 nanosecond values as JSON strings to avoid JavaScript Number rounding.
+
+Bash's `time` keyword likewise reads shared-libc `CLOCK_MONOTONIC` independently
+of the optional CPU accounting backends. Do not enable its configure `times`
+or `getrusage` answers merely because libc exports compatibility stubs. Print
+unavailable CPU fields explicitly, preserve the timed command's status and
+normalize fractional rounding before splitting minutes/seconds. The shared
+`guest-session/bash-timing.json` scenario freezes realtime while advancing
+monotonic time across input waits, pipelines and nested timing, and runs through
+native sanitizers, browser exports, the packaged worker and offline Chromium.
+
 libc++ selects its private `_LIBCPP_HAS_CLOCK_GETTIME` backend through the
 package's additional compile flags; do not advertise `_POSIX_TIMERS` merely
 to satisfy its platform guard.

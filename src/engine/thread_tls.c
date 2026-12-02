@@ -154,9 +154,11 @@ exec_status native_store_initialize_library_tls(native_store *store, waste_exec_
     uint32_t original_stack = stack ? (uint32_t)stack->value.i32 : 0;
     uint32_t original_tls = (uint32_t)init.global->value.i32;
     uint64_t quantum = store->execution_control.pump_quantum_ns;
+    memory->fast_access_mask = 0;
     memory->access_check = library_tls_access;
     memory->access_check_context = &guard;
     selected->storage = scratch;
+    store->execution_control.fast_stack_bounds_valid = 0;
     store->execution_control.pump_quantum_ns = 0;
     exec_status status = EXEC_OK;
     for (native_thread_execution *thread = &capsule->initial_thread; thread; thread = thread->next) {
@@ -178,10 +180,12 @@ exec_status native_store_initialize_library_tls(native_store *store, waste_exec_
     if (status != EXEC_OK) exec_evaluator_state_destroy(&engine->evaluator);
     store->execution_control.pump_quantum_ns = quantum;
     selected->storage = original_storage;
+    store->execution_control.fast_stack_bounds_valid = 0;
     if (stack) stack->value.i32 = (int32_t)original_stack;
     init.global->value.i32 = (int32_t)original_tls;
     memory->access_check = guard.previous;
     memory->access_check_context = guard.context;
+    native_process_sync_memory_access_flags(capsule);
     (void)native_store_release_thread_storage(store, scratch);
     if (status == EXEC_OK)
         for (native_thread_execution *thread = &capsule->initial_thread; thread; thread = thread->next)
@@ -291,15 +295,18 @@ int native_store_prepare_main_tls(native_store *store) {
     thread->tls_initializers = plan;
     thread->tls_initializer_count = count;
     thread->tls_initializing = thread->tls_main = 1;
+    native_process_sync_memory_access_flags(capsule);
     return 0;
 }
 
 void native_store_finish_main_tls(native_store *store) {
-    native_thread_execution *thread = native_process_capsule_thread(native_store_active_capsule(store));
+    native_process_capsule *capsule = native_store_active_capsule(store);
+    native_thread_execution *thread = native_process_capsule_thread(capsule);
     free(thread->tls_initializers);
     thread->tls_initializers = NULL;
     thread->tls_initializer_count = thread->tls_initializer_index = 0;
     thread->tls_initializing = thread->tls_main = 0;
+    native_process_sync_memory_access_flags(capsule);
 }
 
 int native_store_create_thread_auto(native_store *store, uint32_t function,
@@ -343,6 +350,7 @@ int native_store_create_thread_auto(native_store *store, uint32_t function,
     candidate->tls_initializers = plan;
     candidate->tls_initializer_count = total;
     candidate->tls_initializing = 1;
+    native_process_sync_memory_access_flags(capsule);
     candidate->creator_tid = creator->tid;
     creator->creating_tid = tid;
     creator->create_pending = 1;
@@ -391,6 +399,7 @@ int native_store_finish_thread_tls(native_store *store, exec_status status) {
         creator->create_done = 1;
     }
     thread->tls_initializing = 0;
+    native_process_sync_memory_access_flags(capsule);
     thread->creator_tid = 0;
     free(thread->tls_initializers);
     thread->tls_initializers = NULL;

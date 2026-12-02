@@ -5,6 +5,7 @@
 #include "../config.h"
 
 #include <stdint.h>
+#include <string.h>
 
 enum {
     EXEC_MAX_TYPES = WASM_MAX_TYPES,
@@ -116,17 +117,52 @@ typedef struct {
 } exec_func_type;
 
 typedef struct {
+    uint8_t opcode;
+    uint8_t subop;
+    uint16_t aux16;
+    uint32_t u0;
+    uint64_t u1;
+} exec_fast_op;
+
+enum {
+    EXEC_FAST_CALL_IMPORT = 1u << 0,
+    EXEC_FAST_CALL_SETJMP = 1u << 1,
+    EXEC_FAST_CALL_LINKED = 1u << 2
+};
+
+/* Internal fused/control fast opcodes placed in exec_fast_op (0xe0..0xef unused by Wasm). */
+enum {
+    EXEC_FAST_OP_LGET_I32_LOAD    = 0xe0, /* local.get u0 + i32.load mem=aux16 off=u1 (+2) */
+    EXEC_FAST_OP_LGET_I64_LOAD    = 0xe1, /* local.get u0 + i64.load mem=aux16 off=u1 (+2) */
+    EXEC_FAST_OP_LGET_CONST_ADD32 = 0xe2, /* local.get u0 + i32.const u1 + i32.add (+3) */
+    EXEC_FAST_OP_LGET_CONST_SUB32 = 0xe3, /* local.get u0 + i32.const u1 + i32.sub (+3) */
+    EXEC_FAST_OP_I32_EQZ_BR_IF    = 0xe4, /* i32.eqz + br_if u0 (+2) */
+    EXEC_FAST_OP_CONST_I32_ADD    = 0xe5, /* i32.const u0 + i32.add (+2) */
+    EXEC_FAST_OP_LGET_LGET        = 0xe6, /* local.get u0 + local.get u1 (+2) */
+    EXEC_FAST_OP_LGET_LSET        = 0xe7, /* local.get u0 + local.set u1 (+2) */
+    EXEC_FAST_OP_CONST_LSET       = 0xe8, /* i32.const u0 + local.set u1 (+2) */
+    EXEC_FAST_OP_I32_EQ_BR_IF     = 0xe9, /* i32.eq + br_if u0 (+2) */
+    EXEC_FAST_OP_I32_NE_BR_IF     = 0xea, /* i32.ne + br_if u0 (+2) */
+    EXEC_FAST_OP_FUSED_SKIP       = 0xf0  /* skipped tail slot of fused superop (trap if reached) */
+};
+
+typedef struct {
     uint32_t type_index;
     wasm_valtype *locals;
     uint32_t local_count;
     exec_instr *code;
     uint32_t code_size;
+    exec_fast_op *fast_code;
+    uint32_t fast_code_size;
     /* Owned by the shared static module until first materialization. All
      * bodies are validated at load time; decoded code is published once,
      * synchronously before entering a frame, and retained for owner lifetime. */
     uint8_t *encoded_body;
     uint32_t encoded_body_size;
+    uint16_t max_stack;
+    uint16_t max_control;
     uint8_t validated;
+    uint8_t fast_eligible;
 } exec_func;
 
 void exec_dispose_function_code(exec_func *function);
@@ -148,12 +184,12 @@ typedef struct exec_stack {
 } exec_stack;
 
 typedef struct exec_control {
-    uint32_t kind;
     uint32_t start_pc;
     uint32_t end_pc;
-    int stack_height;
-    int branch_arity;
-    int end_arity;
+    uint16_t stack_height;
+    uint16_t branch_arity;
+    uint8_t kind;
+    uint8_t end_arity;
 } exec_control;
 
 typedef struct exec_jump_snapshot {
@@ -226,7 +262,35 @@ typedef struct {
     void *host_data;
     uint32_t type_index;
     exec_host_control control;
+    waste_exec_engine *linked_engine;
+    uint32_t linked_func_idx;
+    const char *linked_module;
+    const char *linked_name;
 } exec_function_import;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define EXEC_ALWAYS_INLINE __attribute__((always_inline)) static inline
+#define EXEC_NOINLINE __attribute__((noinline))
+#define EXEC_MEMCPY(dst, src, n) __builtin_memcpy((dst), (src), (n))
+#else
+#define EXEC_ALWAYS_INLINE static inline
+#define EXEC_NOINLINE
+#define EXEC_MEMCPY(dst, src, n) memcpy((dst), (src), (n))
+#endif
+
+typedef struct {
+    uint32_t func_idx;
+    uint32_t defined_index;
+    uint32_t pc;
+    uint32_t seg_start;
+    uint32_t locals_base;
+    uint32_t stack_base;
+    uint32_t control_base;
+    uint32_t caller_post_sp_rel;
+    uint16_t local_total;
+    int32_t control_top;
+    uint64_t frame_generation;
+} exec_fast_frame;
 
 /* Owned execution state for one thread in one module instance. Modules keep
  * one active state; an inactive thread can retain another without cloning
@@ -250,6 +314,17 @@ typedef struct {
     wasm_value *call_arg_frames[EXEC_MAX_CALL_DEPTH];
     wasm_value call_results_buffer[WAST_MAX_RESULTS];
     wasm_value tail_args_buffer[EXEC_MAX_CALL_ARGS];
+    /* Compact iterative scalar execution buffers (lazily allocated). */
+    uint64_t *fast_slots;
+    uint32_t fast_slot_capacity;
+    uint32_t fast_slot_top;
+    exec_control *fast_controls;
+    uint32_t fast_control_capacity;
+    uint32_t fast_control_top;
+    exec_fast_frame *fast_frames;
+    uint32_t fast_frame_capacity;
+    void *validate_scratch;
+    uint32_t validate_scratch_capacity;
 } exec_evaluator_state;
 
 void exec_evaluator_state_destroy(exec_evaluator_state *state);
@@ -375,8 +450,17 @@ exec_status exec_raise(exec_error *error, const exec_tag *tag, uint32_t tag_iden
                        const wasm_value *payload, int payload_count,
                        waste_exec_engine *owner, uint32_t reference);
 
-int stack_push(exec_stack *stack, wasm_value value);
-int stack_pop(exec_stack *stack, wasm_value *value);
+static inline int stack_push(exec_stack *s, wasm_value v) {
+    if (s->top >= EXEC_MAX_STACK) return 0;
+    s->vals[s->top++] = v;
+    return 1;
+}
+
+static inline int stack_pop(exec_stack *s, wasm_value *out) {
+    if (s->top <= 0) return 0;
+    *out = s->vals[--s->top];
+    return 1;
+}
 
 /* Pop arity values, reset stack to target height, re-push.
  * Returns 1 on success, 0 if the stack lacks sufficient values or
@@ -384,6 +468,16 @@ int stack_pop(exec_stack *stack, wasm_value *value);
 static inline int stack_carry(exec_stack *stack, int arity, int height) {
     wasm_value carried[WAST_MAX_RESULTS];
     if (arity > stack->top - height) return 0;
+    if (arity == 0) {
+        stack->top = height;
+        return 1;
+    }
+    if (arity == 1) {
+        if (stack->top - 1 != height)
+            stack->vals[height] = stack->vals[stack->top - 1];
+        stack->top = height + 1;
+        return 1;
+    }
     for (int i = arity; i-- > 0;) stack_pop(stack, &carried[i]);
     stack->top = height;
     for (int i = 0; i < arity; i++)
@@ -391,9 +485,21 @@ static inline int stack_carry(exec_stack *stack, int arity, int height) {
     return 1;
 }
 
-wasm_value i32_value(uint32_t bits);
-wasm_value i64_value(uint64_t bits);
-int address_value(const wasm_value *value, int is_64, uint64_t *out);
+static inline wasm_value i32_value(uint32_t bits) {
+    wasm_value value = {.type = WASM_VALTYPE_I32, .i32 = (int32_t)bits};
+    return value;
+}
+
+static inline wasm_value i64_value(uint64_t bits) {
+    wasm_value value = {.type = WASM_VALTYPE_I64, .i64 = (int64_t)bits};
+    return value;
+}
+static inline int address_value(const wasm_value *value, int is_64, uint64_t *out) {
+    if (value->type != (is_64 ? WASM_VALTYPE_I64 : WASM_VALTYPE_I32))
+        return 0;
+    *out = is_64 ? (uint64_t)value->i64 : (uint64_t)(uint32_t)value->i32;
+    return 1;
+}
 uint64_t load_le(const uint8_t *memory, size_t address, uint32_t width);
 void store_le(uint8_t *memory, size_t address, uint64_t value,
               uint32_t width);
@@ -469,6 +575,131 @@ exec_status exec_memory_set_protection(exec_memory *memory, uint64_t first_page,
 exec_status memory_address(exec_memory *memory, uint64_t base,
                            uint64_t offset, uint32_t width,
                            size_t *address, exec_error *error);
+
+static inline exec_status exec_memory_address_inline(exec_memory *memory,
+                                                     uint64_t base,
+                                                     uint64_t offset,
+                                                     uint32_t width,
+                                                     size_t *address,
+                                                     exec_error *error) {
+    if (memory && (!memory->pages ||
+                   (memory->page_data && memory->page_protection)) &&
+        base <= UINT64_MAX - offset) {
+        uint64_t visible_pages = memory->process_virtual_memory ?
+            memory->pages : memory->linear_pages;
+        if (visible_pages <= UINT64_MAX / EXEC_PAGE_SIZE) {
+            uint64_t size = visible_pages * EXEC_PAGE_SIZE;
+            uint64_t effective = base + offset;
+            if (effective <= size && width <= size - effective &&
+                effective <= SIZE_MAX) {
+                *address = (size_t)effective;
+                return EXEC_OK;
+            }
+        }
+    }
+    return memory_address(memory, base, offset, width, address, error);
+}
+
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+static inline uint64_t exec_read_le_bytes(const uint8_t *src, uint32_t width) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (width == 4u) { uint32_t v; __builtin_memcpy(&v, src, 4); return (uint64_t)v; }
+    if (width == 8u) { uint64_t v; __builtin_memcpy(&v, src, 8); return v; }
+    if (width == 2u) { uint16_t v; __builtin_memcpy(&v, src, 2); return (uint64_t)v; }
+    if (width == 1u) return (uint64_t)*src;
+    uint64_t bits = 0;
+    __builtin_memcpy(&bits, src, width);
+    return bits;
+#else
+    uint64_t bits = 0;
+    memcpy(&bits, src, width);
+    return bits;
+#endif
+}
+static inline void exec_write_le_bytes(uint8_t *dst, uint64_t bits, uint32_t width) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (width == 4u) { uint32_t v = (uint32_t)bits; __builtin_memcpy(dst, &v, 4); return; }
+    if (width == 8u) { __builtin_memcpy(dst, &bits, 8); return; }
+    if (width == 2u) { uint16_t v = (uint16_t)bits; __builtin_memcpy(dst, &v, 2); return; }
+    if (width == 1u) { *dst = (uint8_t)bits; return; }
+    __builtin_memcpy(dst, &bits, width);
+#else
+    memcpy(dst, &bits, width);
+#endif
+}
+#else
+static inline uint64_t exec_read_le_bytes(const uint8_t *src, uint32_t width) {
+    return load_le(src, 0, width);
+}
+static inline void exec_write_le_bytes(uint8_t *dst, uint64_t bits, uint32_t width) {
+    store_le(dst, 0, bits, width);
+}
+#endif
+
+static inline exec_status exec_memory_read_scalar_fast(exec_memory *memory,
+                                                       size_t address,
+                                                       uint32_t width,
+                                                       uint64_t *bits_out,
+                                                       exec_error *err) {
+    size_t in_page = address & (EXEC_PAGE_SIZE - 1u);
+    uint64_t page = (uint64_t)address >> 16;
+    if (in_page + width <= EXEC_PAGE_SIZE &&
+        (memory->page_protection[page] & EXEC_MEMORY_PROT_READ) ==
+            EXEC_MEMORY_PROT_READ) {
+        if (((memory->fast_access_mask & EXEC_MEMORY_PROT_READ) &&
+             (uint64_t)(page - memory->fast_exclude_first_page) >=
+                 memory->fast_exclude_page_count) ||
+            !memory->access_check) {
+            const exec_memory_page *pg = memory->page_data[page];
+            *bits_out = pg ? exec_read_le_bytes(pg->bytes + in_page, width) : 0;
+            return EXEC_OK;
+        }
+        exec_status status = (exec_status)memory->access_check(
+            memory, address, width, EXEC_MEMORY_PROT_READ,
+            memory->access_check_context, err);
+        if (status != EXEC_OK) return status;
+        const exec_memory_page *pg = memory->page_data[page];
+        *bits_out = pg ? exec_read_le_bytes(pg->bytes + in_page, width) : 0;
+        return EXEC_OK;
+    }
+    uint8_t bytes[8];
+    exec_status status = exec_memory_read(memory, address, bytes, width, err);
+    if (status != EXEC_OK) return status;
+    *bits_out = load_le(bytes, 0, width);
+    return EXEC_OK;
+}
+
+static inline exec_status exec_memory_write_scalar_fast(exec_memory *memory,
+                                                        size_t address,
+                                                        uint64_t bits,
+                                                        uint32_t width,
+                                                        exec_error *err) {
+    size_t in_page = address & (EXEC_PAGE_SIZE - 1u);
+    uint64_t page = (uint64_t)address >> 16;
+    if (in_page + width <= EXEC_PAGE_SIZE &&
+        (memory->page_protection[page] & EXEC_MEMORY_PROT_WRITE) ==
+            EXEC_MEMORY_PROT_WRITE) {
+        exec_memory_page *pg = memory->page_data[page];
+        if (pg && (pg->refs <= 1 || pg->shared)) {
+            if ((!(memory->fast_access_mask & EXEC_MEMORY_PROT_WRITE) ||
+                 (uint64_t)(page - memory->fast_exclude_first_page) <
+                     memory->fast_exclude_page_count) &&
+                memory->access_check) {
+                exec_status status = (exec_status)memory->access_check(
+                    memory, address, width, EXEC_MEMORY_PROT_WRITE,
+                    memory->access_check_context, err);
+                if (status != EXEC_OK) return status;
+            }
+            exec_write_le_bytes(pg->bytes + in_page, bits, width);
+            pg->dirty = 1;
+            return EXEC_OK;
+        }
+    }
+    uint8_t bytes[8];
+    store_le(bytes, 0, bits, width);
+    return exec_memory_write(memory, address, bytes, width, err);
+}
+
 exec_status exec_memory_instruction(waste_exec_context *context,
                                     const exec_instr *instruction,
                                     exec_error *error);
@@ -476,6 +707,18 @@ exec_status exec_atomic_instruction(waste_exec_context *, const exec_instr *, ex
 exec_status exec_memory_bulk(waste_exec_context *context,
                              const exec_instr *instruction,
                              uint32_t subopcode, exec_error *error);
+exec_status exec_fast_memory_grow(waste_exec_engine *engine,
+                                  uint32_t memory_index,
+                                  uint64_t *sp_top,
+                                  exec_error *error);
+exec_status exec_fast_memory_bulk(waste_exec_engine *engine,
+                                  const exec_fast_op *op,
+                                  uint64_t **sp_inout,
+                                  exec_error *error);
+exec_status exec_fast_atomic_slow(waste_exec_engine *engine,
+                                  const exec_fast_op *op,
+                                  uint64_t **sp_inout,
+                                  exec_error *error);
 exec_status exec_table_get_set(waste_exec_context *context,
                                const exec_instr *instruction,
                                exec_error *error);
@@ -577,6 +820,12 @@ exec_status exec_clone_engine_bind(waste_exec_engine *clone,
                                    exec_error *error);
 waste_exec_engine *exec_clone_resolve(const waste_exec_engine *caller,
                                       const waste_exec_engine *source);
+static inline waste_exec_engine *exec_clone_resolve_fast(const waste_exec_engine *caller,
+                                                         const waste_exec_engine *source) {
+    if (!caller || !source || !caller->clone_binding_count)
+        return (waste_exec_engine *)source;
+    return exec_clone_resolve(caller, source);
+}
 exec_status exec_continuation_restore(exec_continuation *continuation,
                                       exec_error *error);
 exec_status exec_continuation_resume(exec_continuation *continuation,

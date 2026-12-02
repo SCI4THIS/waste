@@ -76,7 +76,14 @@ function emit_header() {
     print "} wasm_opcode_dispatch;" > header
     print "" > header
     print "/* Lookup: resolves single or multi-byte opcodes */" > header
-    print "const wasm_opcode_dispatch *wasm_opcode_get_dispatch(const exec_instr *instr);" > header
+    print "extern const wasm_opcode_dispatch wasm_dispatch_table[256];" > header
+    print "" > header
+    print "static inline const wasm_opcode_dispatch *wasm_opcode_get_dispatch(const exec_instr *instr) {" > header
+    print "    if (instr->opcode > 0xff) return NULL;" > header
+    print "    const wasm_opcode_dispatch *entry = &wasm_dispatch_table[instr->opcode];" > header
+    print "    if (!entry->execute && !entry->validate) return NULL;" > header
+    print "    return entry;" > header
+    print "}" > header
     print "" > header
 
     # Collect unique handler names
@@ -859,7 +866,7 @@ function emit_reinterpret(nm, idx,    src, dst, sz, src_int, dst_int) {
 function emit_dispatch_table(    i, opcode, exec_name) {
     print "/* ---- Main dispatch table ---- */" > source
     print "" > source
-    print "static const wasm_opcode_dispatch dispatch_table[256] = {" > source
+    print "const wasm_opcode_dispatch wasm_dispatch_table[256] = {" > source
     for (i = 0; i < n; i++) {
         if (prefix[i] != "-") continue
         opcode = sub_op[i]
@@ -871,13 +878,4 @@ function emit_dispatch_table(    i, opcode, exec_name) {
         printf "    [%s] = { %s, %s },\n", opcode, exec_name, validate[i] > source
     }
     print "};" > source
-    print "" > source
-
-    # Lookup function
-    print "const wasm_opcode_dispatch *wasm_opcode_get_dispatch(const exec_instr *instr) {" > source
-    print "    if (instr->opcode > 0xff) return NULL;" > source
-    print "    const wasm_opcode_dispatch *entry = &dispatch_table[instr->opcode];" > source
-    print "    if (!entry->execute && !entry->validate) return NULL;" > source
-    print "    return entry;" > source
-    print "}" > source
 }

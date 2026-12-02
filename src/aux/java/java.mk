@@ -107,7 +107,7 @@ java-zero-plantuml-image: java-zero-image
 		--output "$(JAVA_PLANTUML_IMAGE)"
 
 JAVA_RUNTIME_PACKAGE := $(JAVA_BUILD)/runtime-package
-.PHONY: java java-runtime-package install-java java-runtime-audit test-java test-java-processes test-java-graphviz test-java-stack-metrics test-java-classloader test-java-thread-semantics test-java-gc test-java-streams test-java-jars test-java-shutdown test-java-external-jni test-java-external-jni-browser
+.PHONY: java java-runtime-package install-java java-runtime-audit test-java test-java-javac test-java-processes test-java-graphviz test-java-stack-metrics test-java-classloader test-java-thread-semantics test-java-gc test-java-streams test-java-jars test-java-shutdown test-java-external-jni test-java-external-jni-browser
 java: java-runtime-package
 java-runtime-package: java-zero-image
 	$(PYTHON) "$(JAVA_DIR)/package.py" \
@@ -126,6 +126,11 @@ java-runtime-audit: install-java
 		--package "$(JAVA_RUNTIME_PACKAGE)" --vfs-root "$(REPO_ROOT)/src/vfs" \
 		--compiler-config "$(JAVA_BUILD)/zero/toolchain/compiler.json" \
 		--build-dir "$(JAVA_BUILD)"
+
+test-java-javac: install-java aux-test-runner
+	$(PYTHON) "$(JAVA_DIR)/test_runtime.py" \
+		--runner "$(abspath $(WASM_RUNNER))" --vfs-root "$(REPO_ROOT)/src/vfs" \
+		--build-dir "$(JAVA_BUILD)/javac-tests" --javac-only
 
 test-java: install-java aux-test-runner
 	$(PYTHON) "$(JAVA_DIR)/test_runtime.py" \

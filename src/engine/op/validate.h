@@ -91,5 +91,9 @@ int validate_declared_subtype(waste_exec_engine *engine, uint32_t index);
 wasm_validation_result wasm_validate_function(
     const waste_exec_engine *engine, exec_func *function,
     exec_instr *code, uint32_t code_size);
+int wasm_validate_stack_types_at_pc(
+    const waste_exec_engine *engine, const exec_func *function,
+    uint32_t target_pc, wasm_valtype *out_types, int *out_top,
+    void **scratch_buf, uint32_t *scratch_cap);
 
 #endif

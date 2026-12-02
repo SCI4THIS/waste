@@ -79,6 +79,7 @@ function assertPackagedVfsMatchesTree(page, treeRoot, treeManifestFn) {
   assert.equal(manifest.entries.length, expected.entries.length);
   const transformed = new Map([
     ["/usr/share/plantuml/plantuml.jar", "verify_jar_equivalence"],
+    ["/usr/lib/jvm/waste-openjdk-21/lib/ct.sym", "verify_jar_equivalence"],
     ["/usr/lib/jvm/waste-openjdk-21/lib/modules", "verify_jimage_equivalence"],
   ]);
   for (const actualEntry of manifest.entries) {

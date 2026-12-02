@@ -142,6 +142,7 @@ static int g_browser_guest_exited, g_browser_guest_exit_status;
 static uint32_t g_execution_timeout_ms, g_execution_cancel_ms;
 static uint32_t g_memory_budget_pages = WASTE_ADAPTER_DEFAULT_MEMORY_PAGES;
 static uint64_t g_execution_started_ns, g_execution_last_ns;
+static int g_poll_clock_cached;
 static exec_stop_reason g_execution_stop;
 /* Cooperative pump: when non-zero, the engine yields after this many
  * wall-clock nanoseconds of guest execution so the worker can drain its
@@ -149,6 +150,10 @@ static exec_stop_reason g_execution_stop;
 static uint32_t g_pump_quantum_ms;
 static uint64_t browser_pump_clock_now(void *opaque) {
     (void)opaque;
+    if (g_poll_clock_cached) {
+        g_poll_clock_cached = 0;
+        return g_execution_last_ns;
+    }
     return waste_browser_realtime_now(NULL);
 }
 /* Scripted deterministic clocks for host-independent guest tests.  The browser
@@ -168,9 +173,12 @@ static uint64_t browser_guest_monotonic_now(void *data) {
 
 static exec_stop_reason browser_execution_poll(void *opaque) {
     (void)opaque;
+    if (!g_execution_cancel_ms && !g_execution_timeout_ms)
+        return g_execution_stop;
     uint64_t now = waste_browser_realtime_now(NULL);
     if (now < g_execution_last_ns) now = g_execution_last_ns;
     g_execution_last_ns = now;
+    g_poll_clock_cached = 1;
     uint64_t elapsed = now - g_execution_started_ns;
     if (g_execution_cancel_ms && (!g_execution_timeout_ms ||
         g_execution_cancel_ms <= g_execution_timeout_ms) &&
@@ -1149,6 +1157,7 @@ static int browser_session_begin(void) {
     g_browser_guest_exited = 0;
     g_browser_guest_exit_status = 0;
     g_execution_stop = EXEC_STOP_NONE;
+    g_poll_clock_cached = 0;
     g_execution_started_ns = g_execution_last_ns = waste_browser_realtime_now(NULL);
     g_shared_file_page_probe_result = 0;
     g_browser_command_line = 1;

@@ -3,6 +3,7 @@
   "runtime": "OpenJDK Zero 21, wasm32-unknown-waste",
   "source_revision": "ccb06ed8ec75927d88ff859a9198a7ea72f698b6",
   "launcher": "/usr/bin/java",
+  "javac": "/usr/bin/javac",
   "java_home": "/usr/lib/jvm/waste-openjdk-21",
   "libc_profile": "shared-v1"
 }

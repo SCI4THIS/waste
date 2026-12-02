@@ -31,7 +31,9 @@ ATTR_UNCOMPRESSED = 7
 
 JIMAGE_RELPATH = "usr/lib/jvm/waste-openjdk-21/lib/modules"
 PLANTUML_RELPATH = "usr/share/plantuml/plantuml.jar"
-TRANSFORMED_RELPATHS = (PLANTUML_RELPATH, JIMAGE_RELPATH)
+CTSYM_RELPATH = "usr/lib/jvm/waste-openjdk-21/lib/ct.sym"
+ZIP_STORED_RELPATHS = (PLANTUML_RELPATH, CTSYM_RELPATH)
+TRANSFORMED_RELPATHS = (PLANTUML_RELPATH, CTSYM_RELPATH, JIMAGE_RELPATH)
 
 
 def _preserve_stat(src_stat: os.stat_result, dst: Path) -> None:
@@ -169,6 +171,21 @@ def _extract_jimage_resource(attrs: dict[int, int], res_data: memoryview,
     raise ValueError("compressed jimage entry missing ResourceHeader")
 
 
+def _jimage_entry_parts(str_bytes: memoryview, attrs: dict[int, int]) -> tuple[str, str]:
+    mod = _jimage_str(str_bytes, attrs[ATTR_MODULE]) if ATTR_MODULE in attrs else ""
+    parent = _jimage_str(str_bytes, attrs[ATTR_PARENT]) if ATTR_PARENT in attrs else ""
+    base = _jimage_str(str_bytes, attrs[ATTR_BASE]) if ATTR_BASE in attrs else ""
+    ext = _jimage_str(str_bytes, attrs[ATTR_EXTENSION]) if ATTR_EXTENSION in attrs else ""
+    full = f"/{mod}/{parent}/{base}.{ext}" if ext else f"/{mod}/{parent}/{base}"
+    while "//" in full:
+        full = full.replace("//", "/")
+    return mod, full
+
+
+def _is_jimage_dir_offset_blob(mod: str, full: str) -> bool:
+    return mod == "modules" or full in ("/modules", "/packages")
+
+
 def uncompress_jimage(path: Path) -> bool:
     """Rewrite a --compress=2 jimage file without compression. Returns True if changed."""
     data = path.read_bytes()
@@ -190,7 +207,7 @@ def uncompress_jimage(path: Path) -> bool:
         return False
 
     new_res_data = bytearray()
-    blob_offsets: dict[tuple[int, int, int], int] = {}
+    blob_offsets: dict[tuple[int, int, int], tuple[int, int]] = {}
     new_locs = bytearray(b"\x00")
     new_loc_map: dict[int, int] = {0: 0}
 
@@ -199,16 +216,41 @@ def uncompress_jimage(path: Path) -> bool:
     for orig_loc_off, attrs in ordered_locs:
         key = (attrs.get(ATTR_OFFSET, 0), attrs.get(ATTR_COMPRESSED, 0), attrs.get(ATTR_UNCOMPRESSED, 0))
         if key not in blob_offsets:
-            blob_offsets[key] = len(new_res_data)
-            new_res_data.extend(_extract_jimage_resource(attrs, res_data, str_bytes))
+            blob = _extract_jimage_resource(attrs, res_data, str_bytes)
+            blob_offsets[key] = (len(new_res_data), len(blob))
+            new_res_data.extend(blob)
 
     for orig_loc_off, attrs in unique_locs:
         key = (attrs.get(ATTR_OFFSET, 0), attrs.get(ATTR_COMPRESSED, 0), attrs.get(ATTR_UNCOMPRESSED, 0))
         new_attrs = dict(attrs)
-        new_attrs[ATTR_OFFSET] = blob_offsets[key]
+        new_attrs[ATTR_OFFSET] = blob_offsets[key][0]
         new_attrs.pop(ATTR_COMPRESSED, None)
         new_loc_map[orig_loc_off] = len(new_locs)
         new_locs.extend(_encode_jimage_attrs(new_attrs))
+
+    # Directory blobs under /modules and /packages store uint32 byte offsets into
+    # the locations table. Remap them now that new_loc_map is complete; offset
+    # counts and byte lengths are unchanged so blob_offsets/new_locs stay valid.
+    remapped_blobs: set[int] = set()
+    for orig_loc_off, attrs in unique_locs:
+        mod, full = _jimage_entry_parts(str_bytes, attrs)
+        if not _is_jimage_dir_offset_blob(mod, full):
+            continue
+        key = (attrs.get(ATTR_OFFSET, 0), attrs.get(ATTR_COMPRESSED, 0), attrs.get(ATTR_UNCOMPRESSED, 0))
+        blob_off, blob_len = blob_offsets[key]
+        if blob_len == 0 or blob_off in remapped_blobs:
+            continue
+        if blob_len % 4 != 0:
+            raise ValueError(f"invalid jimage directory offset table length {blob_len} for {full}")
+        remapped_blobs.add(blob_off)
+        orig_child_offs = struct.unpack_from(f"<{blob_len // 4}I", new_res_data, blob_off)
+        new_child_offs = []
+        for child_off in orig_child_offs:
+            mapped = new_loc_map.get(child_off)
+            if mapped is None:
+                raise ValueError(f"missing remapped jimage location offset {child_off} in {full}")
+            new_child_offs.append(mapped)
+        struct.pack_into(f"<{len(new_child_offs)}I", new_res_data, blob_off, *new_child_offs)
 
     new_offsets = [new_loc_map[off] for off in offsets]
     header = struct.pack(
@@ -233,26 +275,24 @@ def uncompress_jimage(path: Path) -> bool:
         raise
 
 
-def iter_jimage_resources(data: bytes):
-    """Yield (resource_path, uncompressed_bytes) pairs sorted by full resource path."""
+def iter_jimage_resources(data: bytes, include_loc_maps: bool = False):
+    """Yield sorted (resource_path, uncompressed_bytes) pairs (plus optional loc map)."""
     _flags, _res_count, _tbl_len, _redirect, offsets, loc_bytes, str_bytes, res_data = _parse_jimage(data)
     entries = []
+    loc_to_full: dict[int, str] = {}
     seen = set()
     for off in offsets:
         if off == 0 or off in seen:
             continue
         seen.add(off)
         attrs = _decode_jimage_attrs(loc_bytes, off)
-        mod = _jimage_str(str_bytes, attrs[ATTR_MODULE]) if ATTR_MODULE in attrs else ""
-        parent = _jimage_str(str_bytes, attrs[ATTR_PARENT]) if ATTR_PARENT in attrs else ""
-        base = _jimage_str(str_bytes, attrs[ATTR_BASE]) if ATTR_BASE in attrs else ""
-        ext = _jimage_str(str_bytes, attrs[ATTR_EXTENSION]) if ATTR_EXTENSION in attrs else ""
-        full = f"/{mod}/{parent}/{base}.{ext}" if ext else f"/{mod}/{parent}/{base}"
-        # Module root metadata entries like /packages have no parent.
-        full = full.replace("//", "/")
+        _mod, full = _jimage_entry_parts(str_bytes, attrs)
+        loc_to_full[off] = full
         payload = _extract_jimage_resource(attrs, res_data, str_bytes)
         entries.append((full, payload))
     entries.sort(key=lambda item: item[0])
+    if include_loc_maps:
+        return entries, loc_to_full
     return entries
 
 
@@ -274,12 +314,23 @@ def verify_jimage_equivalence(staged_bytes: bytes, source_bytes: bytes) -> None:
     o_header = struct.unpack_from("<7I", source_bytes, 0)
     if s_header[:5] != o_header[:5] or s_header[6] != o_header[6]:
         raise ValueError("staged jimage header differs from source")
-    s_entries = iter_jimage_resources(staged_bytes)
-    o_entries = iter_jimage_resources(source_bytes)
+    s_entries, s_loc_to_full = iter_jimage_resources(staged_bytes, include_loc_maps=True)
+    o_entries, o_loc_to_full = iter_jimage_resources(source_bytes, include_loc_maps=True)
     if len(s_entries) != len(o_entries):
         raise ValueError("staged jimage resource count differs from source")
     for (sp, sb), (op, ob) in zip(s_entries, o_entries):
-        if sp != op or hashlib.sha256(sb).digest() != hashlib.sha256(ob).digest():
+        if sp != op:
+            raise ValueError(f"staged jimage resource differs: {sp} vs {op}")
+        if sp in ("/modules", "/packages") or sp.startswith("/modules/"):
+            if len(sb) != len(ob) or len(sb) % 4 != 0:
+                raise ValueError(f"staged jimage directory blob length differs for {sp}")
+            s_offs = struct.unpack(f"<{len(sb) // 4}I", sb)
+            o_offs = struct.unpack(f"<{len(ob) // 4}I", ob)
+            s_names = [s_loc_to_full.get(off) for off in s_offs]
+            o_names = [o_loc_to_full.get(off) for off in o_offs]
+            if any(name is None for name in s_names) or s_names != o_names:
+                raise ValueError(f"staged jimage directory entries differ for {sp}")
+        elif hashlib.sha256(sb).digest() != hashlib.sha256(ob).digest():
             raise ValueError(f"staged jimage resource differs: {sp} vs {op}")
 
 
@@ -315,9 +366,10 @@ def update_staged_manifest(staging_dir: Path, changed: list[str]) -> None:
 def stage_uncompress(staging_dir: Path) -> list[str]:
     """Uncompress supported archives inside staging_dir. Returns modified relative paths."""
     changed = []
-    jar_path = staging_dir / PLANTUML_RELPATH
-    if jar_path.is_file() and uncompress_jar(jar_path):
-        changed.append(PLANTUML_RELPATH)
+    for rel in ZIP_STORED_RELPATHS:
+        zip_path = staging_dir / rel
+        if zip_path.is_file() and uncompress_jar(zip_path):
+            changed.append(rel)
     jimage_path = staging_dir / JIMAGE_RELPATH
     if jimage_path.is_file() and uncompress_jimage(jimage_path):
         changed.append(JIMAGE_RELPATH)

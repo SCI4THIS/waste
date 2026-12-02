@@ -1,0 +1,132 @@
+{
+  "fixture": "src/vfs/usr/share/waste/launch.wast",
+  "clockRealtimeNs": "1234567890000000000",
+  "clockMonotonicNs": 10000000000,
+  "events": [
+    {
+      "after": "# ",
+      "text": "unset TIMEFORMAT; time { printf '__DEFAULT_WAIT__\\n'; IFS= read -r value; }; printf '__DEFAULT_STATUS_%s__\\n' \"$?\"\n"
+    },
+    {
+      "after": "__DEFAULT_WAIT__\r\n",
+      "monotonicNs": 11250000000,
+      "stillWaiting": true,
+      "waitKind": 1
+    },
+    {
+      "after": "",
+      "text": "continue\n",
+      "waitKind": 1
+    },
+    {
+      "after": "# ",
+      "text": "set -o pipefail; TIMEFORMAT='__FORMAT__%6R|%6E|%U|%S|%P|%%'; time { printf '__FORMAT_WAIT__\\n'; IFS= read -r value; (exit 7); } | /usr/bin/cat; printf '__PIPE_STATUS_%s__\\n' \"$?\"\n"
+    },
+    {
+      "after": "__FORMAT_WAIT__\r\n",
+      "monotonicNs": 13125000000,
+      "stillWaiting": true,
+      "waitKind": 1
+    },
+    {
+      "after": "",
+      "text": "continue\n",
+      "waitKind": 1
+    },
+    {
+      "after": "# ",
+      "text": "time -p { printf '__POSIX_WAIT__\\n'; IFS= read -r value; }; printf '__POSIX_STATUS_%s__\\n' \"$?\"\n"
+    },
+    {
+      "after": "__POSIX_WAIT__\r\n",
+      "monotonicNs": 16124999000,
+      "stillWaiting": true,
+      "waitKind": 1
+    },
+    {
+      "after": "",
+      "text": "continue\n",
+      "waitKind": 1
+    },
+    {
+      "after": "# ",
+      "text": "TIMEFORMAT='__LONG__%3lR|%0R|%6R'; time { printf '__LONG_WAIT__\\n'; IFS= read -r value; }\n"
+    },
+    {
+      "after": "__LONG_WAIT__\r\n",
+      "monotonicNs": 76124998000,
+      "stillWaiting": true,
+      "waitKind": 1
+    },
+    {
+      "after": "",
+      "text": "continue\n",
+      "waitKind": 1
+    },
+    {
+      "after": "# ",
+      "text": "inner() { local TIMEFORMAT='__INNER__%6R'; time { printf '__NESTED_WAIT__\\n'; IFS= read -r value; }; }; TIMEFORMAT='__OUTER__%6R'; time inner\n"
+    },
+    {
+      "after": "__NESTED_WAIT__\r\n",
+      "monotonicNs": 77374998000,
+      "stillWaiting": true,
+      "waitKind": 1
+    },
+    {
+      "after": "",
+      "text": "continue\n",
+      "waitKind": 1
+    },
+    {
+      "after": "# ",
+      "text": "TIMEFORMAT=; time { printf '__SILENT_WAIT__\\n'; IFS= read -r value; (exit 9); }; printf '__SILENT_STATUS_%s__\\n' \"$?\"\n"
+    },
+    {
+      "after": "__SILENT_WAIT__\r\n",
+      "monotonicNs": 77874998000,
+      "stillWaiting": true,
+      "waitKind": 1
+    },
+    {
+      "after": "",
+      "text": "continue\n",
+      "waitKind": 1
+    },
+    {
+      "after": "# ",
+      "text": "TIMEFORMAT='__FAST__%6R'; time false; printf '__FAST_STATUS_%s__\\n' \"$?\"; set -o posix; time -p; printf '__EMPTY_STATUS_%s__\\n' \"$?\"\n"
+    },
+    {
+      "after": "# ",
+      "text": "exit 0\n"
+    }
+  ],
+  "contains": [
+    "real\t0m1.250s\r\nuser\tunavailable\r\nsys\tunavailable\r\n",
+    "__DEFAULT_STATUS_0__\r\n",
+    "__FORMAT__1.875000|1.875000|unavailable|unavailable|unavailable|%\r\n",
+    "__PIPE_STATUS_7__\r\n",
+    "real 3.00\r\nuser unavailable\r\nsys unavailable\r\n",
+    "__POSIX_STATUS_0__\r\n",
+    "__LONG__1m0.000s|59|59.999999\r\n",
+    "__INNER__1.250000\r\n",
+    "__OUTER__1.250000\r\n",
+    "__SILENT_STATUS_9__\r\n",
+    "__FAST__0.000000\r\n",
+    "__FAST_STATUS_1__\r\n",
+    "real 0.00\r\nuser unavailable\r\nsys unavailable\r\n",
+    "__EMPTY_STATUS_0__\r\n"
+  ],
+  "outputCounts": {
+    "real\t": 1,
+    "user\tunavailable\r\n": 1,
+    "sys\tunavailable\r\n": 1,
+    "user unavailable\r\n": 2,
+    "sys unavailable\r\n": 2
+  },
+  "assertions": 1,
+  "exitStatus": 0,
+  "comparison": "markers",
+  "normalization": "Readline wraps echoed input differently; exact measured durations, unavailable CPU fields and statuses are required. Realtime is frozen while only the monotonic clock advances."
+}

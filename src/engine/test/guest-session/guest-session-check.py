@@ -160,11 +160,11 @@ def main():
     parser.add_argument("--native", default="build/cli-rt/private/guest-session")
     parser.add_argument("--vfs-root", default="src/vfs")
     parser.add_argument("--wasm", default="build/html-rt/waste-wast.wasm")
-    parser.add_argument("--scenario", action="append", choices=("clang-checkpoint", "clang-crash-recovery", "clang-finite-wait", "clang-finite-saturation", "clang-child-deadline", "clang-clocks", "clang-watchdog", "clang-backoff", "clang-usleep", "vim", "vim-scroll", "scheduling-timers", "scheduling-cpu", "pipe-modes", "pipe-descriptors", "pipe-bash", "pipe-root", "pipe-root-fail", "shared-dependencies", "shared-libc", "diy-control", "terminal-control", "terminal-readiness", "terminal-timing", "process-groups", "terminal-descriptors", "clock", "waits", "parking", "transfer", "signal-pid", "signal-pid-backgrounded", "signal-pgid", "signal-pgid-fork", "signal-pgid-backgrounded", "bash", "bash-invalid", "aux-bash", "matrix", "chmod", "pipeline", "heredoc", "heredoc-long", "exec-fail", "rogue-fresh", "rogue", "rogue-wizard", "handlers", "handler-start"))
+    parser.add_argument("--scenario", action="append", choices=("clang-checkpoint", "clang-crash-recovery", "clang-finite-wait", "clang-finite-saturation", "clang-child-deadline", "clang-clocks", "clang-watchdog", "clang-backoff", "clang-usleep", "vim", "vim-scroll", "scheduling-timers", "scheduling-cpu", "pipe-modes", "pipe-descriptors", "pipe-bash", "pipe-root", "pipe-root-fail", "shared-dependencies", "shared-libc", "diy-control", "terminal-control", "terminal-readiness", "terminal-timing", "process-groups", "terminal-descriptors", "clock", "waits", "parking", "transfer", "signal-pid", "signal-pid-backgrounded", "signal-pgid", "signal-pgid-fork", "signal-pgid-backgrounded", "bash", "bash-invalid", "aux-bash", "bash-timing", "matrix", "chmod", "pipeline", "heredoc", "heredoc-long", "exec-fail", "rogue-fresh", "rogue", "rogue-wizard", "handlers", "handler-start"))
     parser.add_argument("--page", help="Also check identical scenarios through the packaged production worker")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="guest-session-", dir="build/engine") as temporary:
-        for name in args.scenario or ("vim", "vim-scroll", "scheduling-timers", "scheduling-cpu", "pipe-modes", "pipe-descriptors", "pipe-bash", "pipe-root", "pipe-root-fail", "shared-dependencies", "shared-libc", "diy-control", "terminal-control", "terminal-readiness", "terminal-timing", "process-groups", "terminal-descriptors", "clock", "waits", "parking", "transfer", "signal-pid", "signal-pid-backgrounded", "signal-pgid", "signal-pgid-fork", "signal-pgid-backgrounded", "bash", "bash-invalid", "aux-bash", "matrix", "chmod", "pipeline", "heredoc", "heredoc-long", "exec-fail", "rogue-fresh", "rogue", "rogue-wizard", "handlers", "handler-start"):
+        for name in args.scenario or ("vim", "vim-scroll", "scheduling-timers", "scheduling-cpu", "pipe-modes", "pipe-descriptors", "pipe-bash", "pipe-root", "pipe-root-fail", "shared-dependencies", "shared-libc", "diy-control", "terminal-control", "terminal-readiness", "terminal-timing", "process-groups", "terminal-descriptors", "clock", "waits", "parking", "transfer", "signal-pid", "signal-pid-backgrounded", "signal-pgid", "signal-pgid-fork", "signal-pgid-backgrounded", "bash", "bash-invalid", "aux-bash", "bash-timing", "matrix", "chmod", "pipeline", "heredoc", "heredoc-long", "exec-fail", "rogue-fresh", "rogue", "rogue-wizard", "handlers", "handler-start"):
             contract = ("src/aux/clang/test/checkpoint/browser.json" if name == "clang-checkpoint" else
                         "src/aux/clang/test/crash-recovery/browser.json" if name == "clang-crash-recovery" else
                         "src/aux/clang/test/finite-wait/controlled.json" if name == "clang-finite-wait" else
@@ -241,12 +241,17 @@ def main():
             assert browser["exited"] == result["exited"] and browser["exitStatus"] == code, browser
             if args.page and name not in ("scheduling-timers", "scheduling-cpu", "shared-libc", "io", "clock", "transfer", "signal-pid", "signal-pid-backgrounded", "signal-pgid", "signal-pgid-fork", "signal-pgid-backgrounded"):
                 worker = json.loads(subprocess.check_output([
-                    "node", "src/html-rt/test/guest-session/worker.cjs", args.page, contract], text=True))
+                    "node", "src/html-rt/test/guest-session/worker.cjs", args.page, contract,
+                    args.vfs_root], text=True))
                 assert worker["passed"] == result["passed"] and worker["exitStatus"] == code, worker
                 inventory = json.loads(subprocess.check_output(["python3", "src/html-rt/tools/vfs.py",
                     "manifest", "--root", args.vfs_root], text=True))
                 canonical = json.dumps(inventory, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-                assert worker["manifestSha256"] == hashlib.sha256(canonical).hexdigest(), worker
+                # HTML packaging may store equivalent uncompressed Java/JAR
+                # containers. The worker checks every packaged entry against
+                # the source tree using the packaging equivalence verifiers;
+                # compare that checked source inventory with the native tree.
+                assert worker["sourceManifestSha256"] == hashlib.sha256(canonical).hexdigest(), worker
                 if scenario.get("comparison", "exact") == "exact":
                     assert worker["output"] == output.decode(), worker
             print(json.dumps(dict(scenario=name, native=result, browser=browser,

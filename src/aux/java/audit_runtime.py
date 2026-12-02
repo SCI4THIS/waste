@@ -45,7 +45,8 @@ def audit(package: Path, root: Path, config: Path, build: Path) -> dict:
 
     expected_files = files(package)
     actual_files = {}
-    for relative_root in ("usr/bin/java", "usr/share/waste/java-profile.json",
+    for relative_root in ("usr/bin/java", "usr/bin/javac",
+                          "usr/share/waste/java-profile.json",
                           "usr/lib/jvm/waste-openjdk-21"):
         entry = root / relative_root
         if entry.is_symlink():
@@ -70,7 +71,7 @@ def audit(package: Path, root: Path, config: Path, build: Path) -> dict:
         raise ValueError(f"installed package mismatch: missing={missing[:12]}, "
                          f"changed={changed[:12]}")
 
-    owned_roots = ["usr/bin/java", "usr/share/waste/java-profile.json",
+    owned_roots = ["usr/bin/java", "usr/bin/javac", "usr/share/waste/java-profile.json",
                    "usr/lib/jvm/waste-openjdk-21"]
     expected_owned = {relative for relative in expected_files
                       if any(relative == name or relative.startswith(name + "/")
@@ -143,6 +144,9 @@ def audit(package: Path, root: Path, config: Path, build: Path) -> dict:
         "usr/lib/jvm/waste-openjdk-21/lib/security/cacerts",
         "usr/lib/jvm/waste-openjdk-21/lib/tzdb.dat",
     ]
+    release_file = root / "usr/lib/jvm/waste-openjdk-21/release"
+    if release_file.is_file() and "jdk.compiler" in release_file.read_text():
+        required_runtime.extend(["usr/bin/javac", "usr/lib/jvm/waste-openjdk-21/lib/ct.sym"])
     absent = [path for path in required_runtime if not (root / path).is_file()]
     if absent:
         raise ValueError(f"required Java runtime resources are missing: {absent}")

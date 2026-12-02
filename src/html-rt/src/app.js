@@ -206,8 +206,8 @@ async function startShell(event) {
     worker?.terminate();
 
     const wasmBytes = await loadBinary("waste-wast.wasm");
-    const vfs = await loadInstalledVfs();
-    const vfsManifest = await loadJSON("vfs-manifest.json");
+    const inventory = await loadBinary("vfs-manifest.json");
+    const vfsManifest = JSON.parse(new TextDecoder().decode(inventory));
     const vfsFiles = evidenceFiles();
 
     /* Remove loading overlay — everything is inflated and ready */
@@ -230,9 +230,20 @@ async function startShell(event) {
     }, 100);
 
     worker = await createWorker(g.is_staging ? "worker.js" : "root/app/worker.js");
+    const shellWorker = worker;
     let guestSuiteId = 0;
+    let vfsAckResolve = null, vfsAckReject = null;
+    const waitVfsAck = () => new Promise((resolve, reject) => {
+      vfsAckResolve = resolve;
+      vfsAckReject = reject;
+    });
     worker.onmessage = ({data}) => {
-      if (data.type === "output") {
+      if (data.type === "vfs-ack") {
+        const resolve = vfsAckResolve;
+        vfsAckResolve = vfsAckReject = null;
+        if (resolve) resolve();
+      }
+      else if (data.type === "output") {
         appendRaw(data.text);
         /* Full-screen programs use the alternate terminal buffer and may
            cause a browser to leave focus on the document when they return.
@@ -310,13 +321,65 @@ async function startShell(event) {
         requestHostClipboard(worker, data);
       }
       else if (data.type === "done") {
+        if (vfsAckReject) {
+          const reject = vfsAckReject;
+          vfsAckResolve = vfsAckReject = null;
+          reject(new Error(data.error || "Worker exited during VFS staging"));
+        }
         if (data.error) append(data.error);
         finish(data.ok ? "completed" : `failed${data.exitCode === undefined ? "" : ` (exit ${data.exitCode})`}`);
       }
     };
-    worker.onerror = event => { append(event.message || "worker error"); finish("failed"); };
-    worker.postMessage({type: "start", shell: true, wasmBytes, vfs, vfsFiles,
-      vfsPaths: vfsManifest.entries.map(entry => entry.path)});
+    worker.onerror = event => {
+      if (vfsAckReject) {
+        const reject = vfsAckReject;
+        vfsAckResolve = vfsAckReject = null;
+        reject(new Error(event.message || "worker error"));
+      }
+      append(event.message || "worker error");
+      finish("failed");
+    };
+    const transfer = [wasmBytes, inventory, ...vfsFiles.map(file => file.bytes.buffer)];
+    const vfsPaths = vfsManifest.entries.map(entry => entry.path);
+    if (typeof readInstalledVfsEntry === "function") {
+      const ackPromise = waitVfsAck();
+      shellWorker.postMessage({
+        type: "start", shell: true, wasmBytes, vfs: {inventory, files: []},
+        vfsStream: true, vfsFiles, vfsPaths,
+      }, transfer);
+      await ackPromise;
+      const maxBatchBytes = 16 * 1024 * 1024;
+      const maxBatchCount = 64;
+      let batch = [], batchBytes = 0, batchTransfer = [];
+      for (const [index, entry] of vfsManifest.entries.entries()) {
+        if (worker !== shellWorker) return;
+        if (entry.role === "directory" || entry.role === "interpreter") continue;
+        if (!entry.path.startsWith("/") || entry.path.split("/").includes(".."))
+          throw new Error("Unsafe installed VFS path");
+        const bytes = await readInstalledVfsEntry(entry.path.slice(1), !g.is_staging);
+        batch.push({index, bytes});
+        batchTransfer.push(bytes);
+        batchBytes += bytes.byteLength;
+        if (batchBytes >= maxBatchBytes || batch.length >= maxBatchCount) {
+          if (worker !== shellWorker) return;
+          const nextAck = waitVfsAck();
+          shellWorker.postMessage({type: "vfs-batch", files: batch}, batchTransfer);
+          batch = []; batchTransfer = []; batchBytes = 0;
+          await nextAck;
+        }
+      }
+      if (worker !== shellWorker) return;
+      if (batch.length) {
+        const nextAck = waitVfsAck();
+        shellWorker.postMessage({type: "vfs-batch", files: batch}, batchTransfer);
+        await nextAck;
+      }
+      if (worker === shellWorker) shellWorker.postMessage({type: "vfs-done"});
+    } else {
+      const vfs = await loadInstalledVfs();
+      shellWorker.postMessage({type: "start", shell: true, wasmBytes, vfs, vfsFiles, vfsPaths},
+        [...transfer, ...vfs.files.map(file => file.bytes)]);
+    }
   } catch (error) { status.textContent = error.message || String(error); }
 }
 

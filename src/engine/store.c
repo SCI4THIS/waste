@@ -3065,6 +3065,16 @@ static exec_status native_load_module_internal(native_store *store,
          * position-independent executables.  Patch every instantiated
          * module; modules without GOT imports make this a no-op. */
         if (load_status == EXEC_OK) {
+            for (uint32_t i = 0; i < (*engine_out)->import_func_count; i++) {
+                exec_function_import *imp = &(*engine_out)->function_imports[i];
+                if (imp->function == native_linked_call && imp->host_data) {
+                    const native_linked_func *b = imp->host_data;
+                    imp->linked_engine = b->engine;
+                    imp->linked_func_idx = b->func_idx;
+                    imp->linked_module = b->module;
+                    imp->linked_name = b->name;
+                }
+            }
             if (symbol_metadata) (void)native_store_symbol_metadata(bytes, size, NULL, *engine_out);
             if (!source)
                 load_status = native_store_patch_got(store, &decoded, *engine_out, NULL,
@@ -4632,6 +4642,10 @@ static exec_status native_store_bind_pic_function(native_store *store,
             import->function = native_linked_call;
             import->host_data = binding;
             import->control = EXEC_HOST_CONTROL_GUEST_CALL;
+            import->linked_engine = symbol.owner;
+            import->linked_func_idx = symbol.function;
+            import->linked_module = binding->module;
+            import->linked_name = binding->name;
             return EXEC_OK;
         }
         status = EXEC_ERROR_FORMAT;

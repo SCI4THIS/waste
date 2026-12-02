@@ -1738,6 +1738,197 @@ static exec_status parse_code(waste_exec_engine *eng, wasm_reader *sec,
     return EXEC_OK;
 }
 
+static int fast_valtype_is_scalar(wasm_valtype t) {
+    return t <= WASM_VALTYPE_F64;
+}
+
+static int fast_sig_is_scalar(const exec_func_type *sig) {
+    if (!sig || sig->kind != WAST_TYPE_FUNC) return 0;
+    if (sig->param_count > EXEC_MAX_CALL_ARGS || sig->result_count > WAST_MAX_RESULTS)
+        return 0;
+    for (int i = 0; i < sig->param_count; i++)
+        if (!fast_valtype_is_scalar(sig->params[i])) return 0;
+    for (int i = 0; i < sig->result_count; i++)
+        if (!fast_valtype_is_scalar(sig->results[i])) return 0;
+    return 1;
+}
+
+static void compile_fast_code(const waste_exec_engine *eng, exec_func *func) {
+    func->fast_code = NULL;
+    func->fast_code_size = 0;
+    func->fast_eligible = 0;
+    if (!eng || !func || !func->validated || !func->code || !func->code_size ||
+        func->type_index >= eng->type_count)
+        return;
+    const exec_func_type *sig = &eng->types[func->type_index];
+    if (!fast_sig_is_scalar(sig)) return;
+    if ((uint32_t)sig->param_count + func->local_count > EXEC_MAX_LOCALS) return;
+    for (uint32_t i = 0; i < func->local_count; i++)
+        if (!fast_valtype_is_scalar(func->locals[i])) return;
+
+    exec_fast_op *fast = (exec_fast_op *)calloc((size_t)func->code_size + 1u, sizeof(*fast));
+    if (!fast) return;
+    fast[func->code_size].opcode = 0x0bu;
+
+    for (uint32_t i = 0; i < func->code_size; i++) {
+        const exec_instr *in = &func->code[i];
+        exec_fast_op *out = &fast[i];
+        uint32_t op = in->opcode;
+        if (op > 0xffu) goto ineligible;
+        out->opcode = (uint8_t)op;
+
+        if (op == 0x00 || op == 0x01 || op == 0x0b || op == 0x0f || op == 0x1a) {
+            continue;
+        } else if (op == 0x02 || op == 0x03 || op == 0x04) {
+            if (in->block_type_index >= 0) {
+                if ((uint32_t)in->block_type_index >= eng->type_count ||
+                    !fast_sig_is_scalar(&eng->types[in->block_type_index]))
+                    goto ineligible;
+            } else if (in->has_block_result_type &&
+                       !fast_valtype_is_scalar(in->block_result_type)) {
+                goto ineligible;
+            }
+            out->aux16 = in->block_param_count;
+            out->subop = in->block_result_count;
+            out->u0 = in->u32_imm;
+            out->u1 = in->resolved_target;
+        } else if (op == 0x05) {
+            out->u0 = in->u32_imm;
+        } else if (op == 0x0c || op == 0x0d) {
+            out->u0 = in->resolved_target;
+        } else if (op == 0x0e) {
+            uint32_t *depths = NULL;
+            memcpy(&depths, in->v128_imm.bytes, sizeof(depths));
+            out->u0 = in->u32_imm;
+            out->u1 = (uint64_t)(uintptr_t)depths;
+        } else if (op == 0x10 || op == 0x12) {
+            if (in->resolved_type_index >= eng->type_count) goto ineligible;
+            const exec_func_type *ct = &eng->types[in->resolved_type_index];
+            if (!fast_sig_is_scalar(ct)) goto ineligible;
+            uint8_t cflags = 0;
+            if (in->u32_imm < eng->import_func_count) {
+                cflags |= EXEC_FAST_CALL_IMPORT;
+                if (eng->function_imports[in->u32_imm].control == EXEC_HOST_CONTROL_SIGSETJMP)
+                    cflags |= EXEC_FAST_CALL_SETJMP;
+                if (eng->function_imports[in->u32_imm].linked_engine)
+                    cflags |= EXEC_FAST_CALL_LINKED;
+            }
+            out->subop = cflags;
+            out->aux16 = (uint16_t)ct->param_count;
+            out->u0 = in->u32_imm;
+            out->u1 = in->resolved_type_index;
+        } else if (op == 0x11 || op == 0x13) {
+            if (in->simd_op > 255u || in->u32_imm >= eng->type_count) goto ineligible;
+            const exec_func_type *ct = &eng->types[in->u32_imm];
+            if (!fast_sig_is_scalar(ct)) goto ineligible;
+            out->subop = (uint8_t)in->simd_op;
+            out->aux16 = (uint16_t)ct->param_count;
+            out->u0 = in->u32_imm;
+            out->u1 = (uint64_t)(uint32_t)ct->result_count;
+        } else if (op == 0x1b) {
+            if (in->simd_op) {
+                wasm_valtype sel = WASM_VALTYPE_I32;
+                memcpy(&sel, in->v128_imm.bytes, sizeof(sel));
+                if (!fast_valtype_is_scalar(sel)) goto ineligible;
+            }
+        } else if (op >= 0x20 && op <= 0x24) {
+            if (op >= 0x23 &&
+                (in->u32_imm >= eng->global_count ||
+                 !fast_valtype_is_scalar(eng->globals[in->u32_imm]->value.type)))
+                goto ineligible;
+            out->u0 = in->u32_imm;
+        } else if (op >= 0x28 && op <= 0x40) {
+            if (in->memory_index >= eng->memory_count || in->memory_index > 65535u)
+                goto ineligible;
+            out->aux16 = (uint16_t)in->memory_index;
+            out->u1 = in->u64_imm;
+        } else if (op == 0x41) {
+            out->u0 = in->u32_imm;
+        } else if (op == 0x42 || op == 0x44) {
+            memcpy(&out->u1, in->v128_imm.bytes, sizeof(out->u1));
+        } else if (op == 0x43) {
+            memcpy(&out->u0, in->v128_imm.bytes, sizeof(out->u0));
+        } else if (op >= 0x45 && op <= 0xc4) {
+            continue;
+        } else if (op == 0xfc) {
+            if (in->simd_op > 11u || in->memory_index > 65535u) goto ineligible;
+            out->subop = (uint8_t)in->simd_op;
+            out->aux16 = (uint16_t)in->memory_index;
+            out->u0 = in->u32_imm;
+            out->u1 = in->source_memory_index;
+        } else if (op == 0xfe) {
+            if (in->simd_op > 255u || in->memory_index > 65535u) goto ineligible;
+            out->subop = (uint8_t)in->simd_op;
+            out->aux16 = (uint16_t)in->memory_index;
+            out->u1 = in->u64_imm;
+        } else {
+            goto ineligible;
+        }
+    }
+
+    /* Second pass: fuse common adjacent non-control scalar sequences without
+     * altering fast_code indices so all branch/yield targets stay invariant. */
+    for (uint32_t i = 0; i < func->code_size; i++) {
+        uint8_t op0 = fast[i].opcode;
+        if (i + 2u < func->code_size && op0 == 0x20u && fast[i + 1u].opcode == 0x41u) {
+            uint8_t op2 = fast[i + 2u].opcode;
+            if (op2 == 0x6au || op2 == 0x6bu) {
+                fast[i].opcode = (op2 == 0x6au) ?
+                    (uint8_t)EXEC_FAST_OP_LGET_CONST_ADD32 :
+                    (uint8_t)EXEC_FAST_OP_LGET_CONST_SUB32;
+                fast[i].u1 = (uint64_t)fast[i + 1u].u0;
+                fast[i + 1u].opcode = (uint8_t)EXEC_FAST_OP_FUSED_SKIP;
+                fast[i + 2u].opcode = (uint8_t)EXEC_FAST_OP_FUSED_SKIP;
+                i += 2u;
+                continue;
+            }
+        }
+        if (i + 1u >= func->code_size) continue;
+        uint8_t op1 = fast[i + 1u].opcode;
+        if (op0 == 0x20u && op1 == 0x28u) {
+            fast[i].opcode = (uint8_t)EXEC_FAST_OP_LGET_I32_LOAD;
+            fast[i].aux16 = fast[i + 1u].aux16;
+            fast[i].u1 = fast[i + 1u].u1;
+        } else if (op0 == 0x20u && op1 == 0x29u) {
+            fast[i].opcode = (uint8_t)EXEC_FAST_OP_LGET_I64_LOAD;
+            fast[i].aux16 = fast[i + 1u].aux16;
+            fast[i].u1 = fast[i + 1u].u1;
+        } else if (op0 == 0x20u && op1 == 0x20u) {
+            fast[i].opcode = (uint8_t)EXEC_FAST_OP_LGET_LGET;
+            fast[i].u1 = (uint64_t)fast[i + 1u].u0;
+        } else if (op0 == 0x20u && op1 == 0x21u) {
+            fast[i].opcode = (uint8_t)EXEC_FAST_OP_LGET_LSET;
+            fast[i].u1 = (uint64_t)fast[i + 1u].u0;
+        } else if (op0 == 0x41u && op1 == 0x6au) {
+            fast[i].opcode = (uint8_t)EXEC_FAST_OP_CONST_I32_ADD;
+        } else if (op0 == 0x41u && op1 == 0x21u) {
+            fast[i].opcode = (uint8_t)EXEC_FAST_OP_CONST_LSET;
+            fast[i].u1 = (uint64_t)fast[i + 1u].u0;
+        } else if (op0 == 0x45u && op1 == 0x0du) {
+            fast[i].opcode = (uint8_t)EXEC_FAST_OP_I32_EQZ_BR_IF;
+            fast[i].u0 = fast[i + 1u].u0;
+        } else if (op0 == 0x46u && op1 == 0x0du) {
+            fast[i].opcode = (uint8_t)EXEC_FAST_OP_I32_EQ_BR_IF;
+            fast[i].u0 = fast[i + 1u].u0;
+        } else if (op0 == 0x47u && op1 == 0x0du) {
+            fast[i].opcode = (uint8_t)EXEC_FAST_OP_I32_NE_BR_IF;
+            fast[i].u0 = fast[i + 1u].u0;
+        } else {
+            continue;
+        }
+        fast[i + 1u].opcode = (uint8_t)EXEC_FAST_OP_FUSED_SKIP;
+        i++;
+    }
+
+    func->fast_code = fast;
+    func->fast_code_size = func->code_size;
+    func->fast_eligible = 1;
+    return;
+
+ineligible:
+    free(fast);
+}
+
 exec_status exec_materialize_function(waste_exec_engine *engine,
                                       uint32_t defined_index,
                                       exec_error *error) {
@@ -1757,6 +1948,9 @@ exec_status exec_materialize_function(waste_exec_engine *engine,
     decoded.local_count = 0;
     decoded.code = NULL;
     decoded.code_size = 0;
+    decoded.fast_code = NULL;
+    decoded.fast_code_size = 0;
+    decoded.fast_eligible = 0;
     decoded.encoded_body = NULL;
     decoded.encoded_body_size = 0;
     decoded.validated = 0;
@@ -1768,6 +1962,7 @@ exec_status exec_materialize_function(waste_exec_engine *engine,
         exec_dispose_function(&decoded);
         return status;
     }
+    compile_fast_code(engine, &decoded);
     free(function->locals);
     free(function->encoded_body);
     *function = decoded;

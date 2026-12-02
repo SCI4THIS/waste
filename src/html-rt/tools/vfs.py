@@ -343,7 +343,7 @@ def install(root, legacy=None, component=None, source=None, libc_profile="legacy
             # A profile can replace a full runtime with a smaller linked image.
             # Remove the component-owned image before publishing its new files
             # so files omitted by the selected profile cannot remain mounted.
-            remove.append("/usr/lib/jvm/waste-openjdk-21")
+            remove.extend(["/usr/lib/jvm/waste-openjdk-21", "/usr/bin/javac"])
             java_paths = []
             for item in sorted(src.rglob("*")):
                 if item.is_symlink():
@@ -449,7 +449,7 @@ def _audit_archive_against_source(manifest, read, source_root):
         if arc_data == src_data:
             continue
         rel = path.lstrip("/")
-        if rel == stage_uncompress.PLANTUML_RELPATH:
+        if rel in stage_uncompress.ZIP_STORED_RELPATHS:
             stage_uncompress.verify_jar_equivalence(arc_data, src_data)
         elif rel == stage_uncompress.JIMAGE_RELPATH:
             stage_uncompress.verify_jimage_equivalence(arc_data, src_data)

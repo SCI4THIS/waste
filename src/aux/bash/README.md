@@ -37,6 +37,14 @@ shell. Background jobs run concurrently: blocked sleeps let sibling processes
 and the parent run, while CPU-bound jobs rotate on interpreter time slices.
 Foreground input and the earliest background deadline both wake the session.
 
+Bash's `time` keyword measures elapsed time with shared libc's monotonic clock
+in both native and browser runtimes, independently of CPU accounting. Default
+output, `time -p`, `TIMEFORMAT`, nested commands and pipelines retain their
+normal formatting and exit statuses. `%U`, `%S` and `%P` display `unavailable`:
+the guest cannot measure user/system CPU time, and the exported `times` and
+`getrusage` compatibility functions return `ENOSYS`. They must remain disabled
+in the package configure answers. An empty `TIMEFORMAT` still suppresses output.
+
 `cc.sh` uses the mounted guest SDK and package-private headers, without host
 header fallback. Configure function answers are derived from the actual shared
 libc provider; `config.site` selects supported kernel imports and overrides
@@ -78,6 +86,22 @@ arrays/functions/arithmetic, exit and failure statuses, file I/O, pipelines,
 substitution, script arguments and exit status, nested WAST commands,
 background subshell sleeps, background wait and delayed interactive input. It also checks
 `ldd` reports the shared libc dependency.
+
+Run the controlled timing regression through the native sanitizer, browser C
+exports and packaged worker with:
+
+```sh
+python3 src/engine/test/guest-session/guest-session-check.py \
+  --native build/cli-rt/private/guest-session-sanitize \
+  --scenario bash-timing --page build/html-rt/bash.html
+node src/html-rt/test/offline-browser.cjs build/html-rt/bash.html \
+  --guest-session-only=src/vfs/root/test/guest-session/bash-timing.json
+```
+
+The shared contract freezes realtime and advances only monotonic time while
+commands wait for input. It checks exact fractional durations, seconds/minutes
+rounding carries, default/POSIX/custom/suppressed output, nested timing,
+pipeline failure status and explicit unavailable CPU fields.
 
 Bash is GPL-licensed; retain upstream `COPYING`. Before distributing a binary,
 run `make -C src/aux bash-source-package` and provide the generated

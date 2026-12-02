@@ -8,10 +8,14 @@
 #include <stdint.h>
 
 void *memcpy(void *dst, const void *src, size_t n) {
+#if defined(__wasm__) && defined(__wasm_bulk_memory__)
+    return __builtin_memcpy(dst, src, n);
+#else
     unsigned char *d = dst;
     const unsigned char *s = src;
     for (size_t i = 0; i < n; i++) d[i] = s[i];
     return dst;
+#endif
 }
 
 int memcmp(const void *a, const void *b, size_t n) {
@@ -23,9 +27,13 @@ int memcmp(const void *a, const void *b, size_t n) {
 }
 
 void *memset(void *dst, int c, size_t n) {
+#if defined(__wasm__) && defined(__wasm_bulk_memory__)
+    return __builtin_memset(dst, c, n);
+#else
     unsigned char *d = dst;
     for (size_t i = 0; i < n; i++) d[i] = (unsigned char)c;
     return dst;
+#endif
 }
 
 int strcmp(const char *a, const char *b) {
@@ -61,6 +69,9 @@ int strncmp(const char *a, const char *b, size_t n) {
 }
 
 void *memmove(void *dst, const void *src, size_t n) {
+#if defined(__wasm__) && defined(__wasm_bulk_memory__)
+    return __builtin_memmove(dst, src, n);
+#else
     unsigned char *d = dst;
     const unsigned char *s = src;
     if (d < s) {
@@ -69,6 +80,7 @@ void *memmove(void *dst, const void *src, size_t n) {
         for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
     }
     return dst;
+#endif
 }
 
 void *memchr(const void *source, int value, size_t length) {

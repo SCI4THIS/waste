@@ -377,6 +377,7 @@ static exec_status restore_process_snapshot(const process_snapshot *snapshot,
         capsule->region_count = snapshot->region_count;
         capsule->region_capacity = snapshot->region_count;
     }
+    native_process_sync_memory_access_flags(capsule);
     return EXEC_OK;
 }
 

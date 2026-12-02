@@ -1,0 +1,26 @@
+#!/usr/bin/bash
+jvm_args=()
+javac_args=()
+stop_j=0
+for arg in "$@"; do
+  if [ "$stop_j" -eq 0 ]; then
+    case "$arg" in
+      --)
+        stop_j=1
+        javac_args+=("$arg")
+        ;;
+      -J)
+        javac_args+=("$arg")
+        ;;
+      -J*)
+        jvm_args+=("${arg#-J}")
+        ;;
+      *)
+        javac_args+=("$arg")
+        ;;
+    esac
+  else
+    javac_args+=("$arg")
+  fi
+done
+exec /usr/bin/java "${jvm_args[@]}" --add-modules ALL-DEFAULT -m jdk.compiler/com.sun.tools.javac.Main "${javac_args[@]}"

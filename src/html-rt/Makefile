@@ -27,7 +27,10 @@ $(BROWSER_ALLOCATOR_TEST_DIR)/browser-allocator-sanitize.o: lib/stdlib.c $(REPO_
 $(BROWSER_ALLOCATOR_TEST): $(REPO_ROOT)/src/html-rt/test/c-browser-allocator.c $(BROWSER_ALLOCATOR_TEST_DIR)/browser-allocator-sanitize.o
 	$(HOST_CC) $(BROWSER_ALLOCATOR_FLAGS) -Wl,--gc-sections $^ -o $@
 
-WASM_CC_FLAGS := --target=wasm32 -O2 -std=c11 -Wall -Wextra \
+WASM_TAIL_CALL ?= 0
+WASM_LTO ?= 1
+WASM_CODEGEN_FLAGS := --target=wasm32 -O3 $(if $(filter 1,$(WASM_TAIL_CALL)),-mtail-call)
+WASM_CC_FLAGS := $(WASM_CODEGEN_FLAGS) $(if $(filter 1,$(WASM_LTO)),-emit-llvm) -std=c11 -Wall -Wextra \
 	-fno-builtin -DYYDEBUG=0 -DWASTE_ENGINE -nostdlib \
 	-I$(ENGINE_DIR) -I$(ENGINE_DIR)/lib/include -I$(WAST_GEN_DIR)
 
@@ -63,7 +66,7 @@ ENGINE_HEADERS := $(ENGINE_DIR)/lib/json.h $(ENGINE_DIR)/wat/types.h $(ENGINE_DI
 	$(ENGINE_DIR)/wasm/leb.h \
 	$(ENGINE_DIR)/wasm/reader.h $(ENGINE_DIR)/wasm/writer.h \
 	$(ENGINE_DIR)/wasm/module.h $(ENGINE_DIR)/wasm/decode.h \
-	$(ENGINE_DIR)/op/validate.h $(WAST_GEN_DIR)/dispatch_gen.h \
+	$(ENGINE_DIR)/op/validate.h $(ENGINE_DIR)/op/exec_fast_ops.inc $(WAST_GEN_DIR)/dispatch_gen.h \
 	$(ENGINE_DIR)/instantiate.h $(ENGINE_DIR)/runtime_internal.h
 
 ENGINE_HEADERS += $(ENGINE_DIR)/process_driver.h $(ENGINE_DIR)/vfs.h $(ENGINE_DIR)/../config.h $(ENGINE_DIR)/guest_posix.h $(ENGINE_DIR)/include/waste.h
@@ -339,11 +342,19 @@ $(BUILD_DIR)/thread-lifecycle-check.o: $(ENGINE_DIR)/test/thread-lifecycle.c \
 	mkdir -p $(BUILD_DIR)
 	clang $(WASM_CC_FLAGS) -I$(JAVA_TLS_FIXTURE_DIR) -c $< -o $@
 
+# Merge bitcode inputs into a single Wasm object when WASM_LTO=1 to achieve
+# cross-TU inlining while bypassing wasm-ld's crashing LTO plugin.
+define link_wasm_target
+	$(if $(filter 1,$(WASM_LTO)), \
+		llvm-link $(1) -o $(2).bc && \
+		clang $(WASM_CODEGEN_FLAGS) -Wno-override-module -c $(2).bc -o $(2).lto.o && \
+		env LD_LIBRARY_PATH=$(WASM_LD_LIB) $(WASM_LD) $(3) $(2).lto.o -o $(2), \
+		env LD_LIBRARY_PATH=$(WASM_LD_LIB) $(WASM_LD) $(3) $(1) -o $(2))
+endef
+
 $(BUILD_DIR)/thread-lifecycle-check.wasm: $(BUILD_DIR)/thread-lifecycle-check.o $(ENGINE_OBJS) \
 		$(WASM_LIB_SHARED_O) $(WASM_LIB_WASM_O) $(WAST_TAB_WASM_O) $(WAST_LEX_WASM_O)
-	env LD_LIBRARY_PATH=$(WASM_LD_LIB) $(WASM_LD) --no-entry --export-memory \
-		--export=main --initial-memory=67108864 --max-memory=$(HTML_RUNTIME_MAX_MEMORY) \
-		-z stack-size=8388608 $^ -o $@
+	$(call link_wasm_target,$^,$@,--no-entry --export-memory --export=main --initial-memory=67108864 --max-memory=$(HTML_RUNTIME_MAX_MEMORY) -z stack-size=8388608)
 
 $(BUILD_DIR)/process-lifecycle-check.o: $(ENGINE_DIR)/test/process-lifecycle.c $(ENGINE_HEADERS)
 	mkdir -p $(BUILD_DIR)
@@ -351,9 +362,7 @@ $(BUILD_DIR)/process-lifecycle-check.o: $(ENGINE_DIR)/test/process-lifecycle.c $
 
 $(BUILD_DIR)/process-lifecycle-check.wasm: $(BUILD_DIR)/process-lifecycle-check.o $(ENGINE_OBJS) \
 		$(WASM_LIB_SHARED_O) $(WASM_LIB_WASM_O) $(WAST_TAB_WASM_O) $(WAST_LEX_WASM_O)
-	env LD_LIBRARY_PATH=$(WASM_LD_LIB) $(WASM_LD) --no-entry --export-memory \
-		--export=main --initial-memory=67108864 --max-memory=$(HTML_RUNTIME_MAX_MEMORY) \
-		-z stack-size=8388608 $^ -o $@
+	$(call link_wasm_target,$^,$@,--no-entry --export-memory --export=main --initial-memory=67108864 --max-memory=$(HTML_RUNTIME_MAX_MEMORY) -z stack-size=8388608)
 
 $(BUILD_DIR)/direct-start-check.o: ../cli-rt/test/direct-start.c $(ENGINE_HEADERS)
 	mkdir -p $(BUILD_DIR)
@@ -361,18 +370,11 @@ $(BUILD_DIR)/direct-start-check.o: ../cli-rt/test/direct-start.c $(ENGINE_HEADER
 
 $(BUILD_DIR)/direct-start-check.wasm: $(BUILD_DIR)/direct-start-check.o $(ENGINE_OBJS) \
 		$(WASM_LIB_SHARED_O) $(WASM_LIB_WASM_O) $(WAST_TAB_WASM_O) $(WAST_LEX_WASM_O)
-	env LD_LIBRARY_PATH=$(WASM_LD_LIB) $(WASM_LD) --no-entry --export-memory \
-		--export=malloc --export=free --initial-memory=67108864 --max-memory=$(HTML_RUNTIME_MAX_MEMORY) \
-		-z stack-size=8388608 $^ -o $@
+	$(call link_wasm_target,$^,$@,--no-entry --export-memory --export=malloc --export=free --initial-memory=67108864 --max-memory=$(HTML_RUNTIME_MAX_MEMORY) -z stack-size=8388608)
 
 $(WAST_WASM_TARGET): $(ENGINE_OBJS) $(RT_OBJS) $(WASM_LIB_SHARED_O) $(WASM_LIB_WASM_O) \
 		$(WAST_TAB_WASM_O) $(WAST_LEX_WASM_O)
-	env LD_LIBRARY_PATH=$(WASM_LD_LIB) $(WASM_LD) --no-entry --export-memory \
-		--initial-memory=67108864 --max-memory=$(HTML_RUNTIME_MAX_MEMORY) -z stack-size=8388608 \
-		$(WASM_LIB_SHARED_O) $(WASM_LIB_WASM_O) \
-		$(ENGINE_OBJS) $(RT_OBJS) \
-		$(WAST_TAB_WASM_O) $(WAST_LEX_WASM_O) \
-		-o $(WAST_WASM_TARGET)
+	$(call link_wasm_target,$(WASM_LIB_SHARED_O) $(WASM_LIB_WASM_O) $(ENGINE_OBJS) $(RT_OBJS) $(WAST_TAB_WASM_O) $(WAST_LEX_WASM_O),$@,--no-entry --export-memory --initial-memory=67108864 --max-memory=$(HTML_RUNTIME_MAX_MEMORY) -z stack-size=8388608)
 
 # Guest libc and fixture generation are owned by the aux package.
 .PHONY: libc-shared libc-shared-install
@@ -426,7 +428,9 @@ vfs-install-app:
 	$(PYTHON) tools/vfs.py install --component app --source $(REPO_ROOT)/src/html-rt/src
 
 clean:
-	rm -f $(WAST_WASM_TARGET) $(XZAUX_WASM_TARGET) $(XZ_OBJS) $(ENGINE_OBJS) $(RT_OBJS) \
+	rm -f $(WAST_WASM_TARGET) $(WAST_WASM_TARGET).bc $(WAST_WASM_TARGET).lto.o \
+		$(BUILD_DIR)/*.wasm.bc $(BUILD_DIR)/*.wasm.lto.o \
+		$(XZAUX_WASM_TARGET) $(XZ_OBJS) $(ENGINE_OBJS) $(RT_OBJS) \
 		$(WASM_LIB_SHARED_O) $(WASM_LIB_WASM_O) \
 		$(WAST_TAB_WASM_O) $(WAST_LEX_WASM_O)
 

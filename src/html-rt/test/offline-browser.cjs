@@ -18,6 +18,7 @@ const plantumlClassProbe = process.argv.includes("--plantuml-class");
 const plantumlGraphvizClassProbe = process.argv.includes("--plantuml-graphviz-class");
 const plantumlActivityProbe = process.argv.includes("--plantuml-activity");
 const javaRuntimeProbe = process.argv.includes("--java-runtime");
+const javaJavacProbe = process.argv.includes("--java-javac");
 const focusedSessionFlag = process.argv.find(arg => arg.startsWith("--guest-session-only="));
 const root = path.resolve(__dirname, "../../..");
 const artifacts = path.join(root, "build/html-rt/offline-browser-check");
@@ -404,6 +405,31 @@ async function waitSession(session, name = "waits", contractPath) {
           Buffer.from(screenshot.data, "base64"));
         await call("Target.closeTarget", {targetId});
         console.log("PASS offline browser Java: file:// page, no external requests, screenshot saved");
+        continue;
+      }
+      if (javaJavacProbe) {
+        const javacCommand = "/usr/bin/javac -J-Xmx64m -version && " +
+          "/usr/bin/javac -J-Xmx64m -d /tmp /root/test/aux/java/HelloSimple.java && " +
+          "/usr/bin/java -cp /tmp HelloSimple; printf \"__JAVAC_BROWSER_STATUS_%s__\\n\" \"$?\"";
+        await evaluate(sessionId, `document.querySelector('#terminal-input').value =
+          ${JSON.stringify(javacCommand)};
+          document.querySelector('#terminal-form').dispatchEvent(new Event('submit', {cancelable: true}));`);
+        await until(sessionId, `document.querySelector('#terminal-transcript').textContent
+          .includes('__JAVAC_BROWSER_STATUS_0__')`, 1800000);
+        const javacTranscript = await evaluate(sessionId,
+          "document.querySelector('#terminal-transcript').textContent");
+        assert.match(javacTranscript, /javac 21\./,
+          "browser javac should report Java 21");
+        assert(javacTranscript.includes("hello from Java"),
+          "browser javac-compiled class should execute and print hello from Java");
+        const pageEvents = events.filter(event => event.sessionId === sessionId);
+        const requests = pageEvents.filter(event => event.method === "Network.requestWillBeSent")
+          .map(event => event.params.request.url);
+        assert(requests.includes(url), "javac check must run in the actual file:// page");
+        assert(requests.every(request => request === url || /^(data:|blob:)/.test(request)),
+          "offline javac page requested an external runtime resource");
+        await call("Target.closeTarget", {targetId});
+        console.log("PASS offline browser javac: version, compile, execution and no external requests");
         continue;
       }
       if (plantumlClassProbe) {

@@ -24,8 +24,12 @@ void exec_dispose_function_code(exec_func *function) {
         if (instruction->opcode == 0x1f) free(instruction->catches);
     }
     free(function->code);
+    free(function->fast_code);
     function->code = NULL;
+    function->fast_code = NULL;
     function->code_size = 0;
+    function->fast_code_size = 0;
+    function->fast_eligible = 0;
 }
 
 void exec_dispose_function(exec_func *function) {
@@ -116,6 +120,16 @@ exec_status exec_clone_engine(const waste_exec_engine *source,
     clone->evaluator.jump_snapshots = NULL;
     clone->evaluator.jump_snapshot_count = 0;
     clone->evaluator.jump_snapshot_capacity = 0;
+    clone->evaluator.fast_slots = NULL;
+    clone->evaluator.fast_slot_capacity = 0;
+    clone->evaluator.fast_slot_top = 0;
+    clone->evaluator.fast_controls = NULL;
+    clone->evaluator.fast_control_capacity = 0;
+    clone->evaluator.fast_control_top = 0;
+    clone->evaluator.fast_frames = NULL;
+    clone->evaluator.fast_frame_capacity = 0;
+    clone->evaluator.validate_scratch = NULL;
+    clone->evaluator.validate_scratch_capacity = 0;
     memset(clone->evaluator.local_frames, 0, sizeof(clone->evaluator.local_frames));
     memset(clone->evaluator.operand_frames, 0, sizeof(clone->evaluator.operand_frames));
     memset(clone->evaluator.control_frames, 0, sizeof(clone->evaluator.control_frames));

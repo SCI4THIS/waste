@@ -446,6 +446,26 @@ static exec_status guest_posix_getppid(void *data, const wasm_value *args,
                                results, result_count);
 }
 
+/* Internal helper invocations from host POSIX adapters run synchronously
+ * inside an active guest syscall and must never yield to the JS pump. */
+static exec_status guest_posix_invoke_sync(exec_execution_control *control,
+        waste_exec_engine *target, uint32_t function,
+        const wasm_value *args, int arg_count, wasm_value *results,
+        int *result_count, exec_error *error) {
+    uint64_t quantum = control ? control->pump_quantum_ns : 0;
+    if (control) {
+        control->pump_quantum_ns = 0;
+        control->synchronous_callbacks++;
+    }
+    exec_status status = exec_invoke(
+        target, function, args, arg_count, results, result_count, error);
+    if (control) {
+        control->synchronous_callbacks--;
+        control->pump_quantum_ns = quantum;
+    }
+    return status;
+}
+
 /* Resolve the caller's guest errno slot through its normal libc export. This
  * keeps errno in the instance's linear memory and avoids a host-global slot. */
 static void guest_posix_set_errno(native_store *store,
@@ -470,8 +490,9 @@ static void guest_posix_set_errno(native_store *store,
                 return;
         }
     }
-    if (exec_invoke(errno_engine, index, NULL, 0,
-                    &result, &result_count, &ignored) != EXEC_OK ||
+    if (guest_posix_invoke_sync(errno_engine->execution_control, errno_engine,
+                                index, NULL, 0, &result, &result_count,
+                                &ignored) != EXEC_OK ||
         result_count != 1 || result.type != WASM_VALTYPE_I32)
         return;
     exec_memory *memory = caller->memory;
@@ -903,14 +924,10 @@ static exec_status guest_posix_handle_signal(native_store *store,
     posix_sigset saved_mask;
     if (posix_kernel_signal_enter_handler(store->kernel, signal, entry_mask, &saved_mask))
         return exec_fail(error, EXEC_ERROR_TRAP, "cannot mask signal handler");
-    uint64_t quantum = control->pump_quantum_ns;
-    control->pump_quantum_ns = 0;
-    control->synchronous_callbacks++;
     wasm_value argument = i32_value((uint32_t)signal);
     int count = 0;
-    exec_status status = exec_invoke(target, function, &argument, 1, NULL, &count, error);
-    control->synchronous_callbacks--;
-    control->pump_quantum_ns = quantum;
+    exec_status status = guest_posix_invoke_sync(
+        control, target, function, &argument, 1, NULL, &count, error);
     posix_kernel_signal_leave_handler(store->kernel, &saved_mask);
     if (status != EXEC_OK) posix_kernel_cancel_wait(store->kernel);
     return status;
@@ -2347,8 +2364,10 @@ static exec_status guest_posix_getcwd(void *data, const wasm_value *args,
          * guest fallback path and could recurse through gnulib's getcwd
          * implementation. Use the engine's bounded pathname limit. */
         malloc_arg.i32 = POSIX_PATH_MAX;
-        if (exec_invoke((waste_exec_engine *)caller, malloc_index, &malloc_arg, 1,
-                        &malloc_result, &malloc_result_count, error) != EXEC_OK ||
+        if (guest_posix_invoke_sync(caller->execution_control,
+                                    (waste_exec_engine *)caller, malloc_index,
+                                    &malloc_arg, 1, &malloc_result,
+                                    &malloc_result_count, error) != EXEC_OK ||
             malloc_result_count != 1)
             return guest_posix_result(0, results, result_count);
         offset = (uint32_t)malloc_result.i32;

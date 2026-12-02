@@ -60,7 +60,107 @@
  }
 --- a/execute_cmd.c
 +++ b/execute_cmd.c
-@@ -1475,7 +1475,7 @@
+@@ -1257,6 +1257,18 @@
+   char abuf[INT_STRLEN_BOUND(time_t) + 1];
+   int ind, aind;
+ 
++  /* Round before splitting minutes/seconds so a fractional carry is kept. */
++  if (prec != 0 && prec != 6)
++    {
++      int quantum = maxvals[6 - prec];
++      sec_fraction = ((sec_fraction + quantum / 2) / quantum) * quantum;
++      if (sec_fraction >= 1000000)
++        {
++          sec++;
++          sec_fraction -= 1000000;
++        }
++    }
++
+   ind = 0;
+   abuf[sizeof(abuf) - 1] = '\0';
+ 
+@@ -1289,27 +1301,6 @@
+      and 999999 (microseconds). */
+   if (prec != 0)
+     {
+-      /* We round here because we changed timeval_to_secs to return
+-	 microseconds and normalized clock_t_to_secs's fractional return
+-	 value to microseconds, deferring the work to be done to now.
+-
+-	 sec_fraction is in microseconds. Take the value, cut off what we
+-	 don't want, round up if necessary, then convert back to
+-	 microseconds. */
+-      if (prec != 6)
+-	{
+-	  int frac, rest, maxval;
+-
+-	  maxval = maxvals[6 - prec];
+-	  frac = sec_fraction / maxval;
+-	  rest = sec_fraction % maxval;
+-
+-	  if (rest >= maxval/2)
+-	  frac++;
+-
+-	  sec_fraction = frac * (1000000 / maxvals[prec]);
+-	}
+-  
+       buf[ind++] = locale_decpoint ();
+       for (aind = 1; aind <= prec; aind++)
+ 	{
+@@ -1379,9 +1370,17 @@
+ 	  if (cpu > 10000)
+ 	    cpu = 10000;
+ #endif
+-	  sum = cpu / 100;
+-	  sum_frac = (cpu % 100) * 10;
+-	  len = mkfmt (ts, 2, 0, sum, sum_frac);
++          if (cpu < 0)
++            {
++              strcpy (ts, "unavailable");
++              len = strlen (ts);
++            }
++          else
++            {
++              sum = cpu / 100;
++              sum_frac = (cpu % 100) * 10;
++              len = mkfmt (ts, 2, 0, sum, sum_frac);
++            }
+ 	  RESIZE_MALLOCED_BUFFER (str, sindex, len, ssize, 64);
+ 	  strcpy (str + sindex, ts);
+ 	  sindex += len;
+@@ -1401,8 +1400,14 @@
+ 	      lng = 1;
+ 	      s++;
+ 	    }
+-	  if (*s == 'R' || *s == 'E')
+-	    len = mkfmt (ts, prec, lng, rs, rsf);
++          if (((*s == 'R' || *s == 'E') && rs < 0) ||
++              (*s == 'U' && us < 0) || (*s == 'S' && ss < 0))
++            {
++              strcpy (ts, "unavailable");
++              len = strlen (ts);
++            }
++          else if (*s == 'R' || *s == 'E')
++            len = mkfmt (ts, prec, lng, rs, rsf);
+ 	  else if (*s == 'U')
+ 	    len = mkfmt (ts, prec, lng, us, usf);
+ 	  else if (*s == 'S')
+@@ -1437,6 +1442,14 @@
+   volatile procenv_t save_top_level;
+   volatile int old_subshell, old_flags;
+ 
++#if defined (WASTE_WASM)
++  struct timespec elapsed_before, elapsed_after;
++  int elapsed_available;
++
++  /* WASTE supplies monotonic wall time independently of CPU accounting. */
++  elapsed_available = clock_gettime (CLOCK_MONOTONIC, &elapsed_before) == 0;
++#endif
++
+ #if defined (HAVE_GETRUSAGE) && defined (HAVE_GETTIMEOFDAY)
+   struct timeval real, user, sys;
+   struct timeval before, after;
+@@ -1475,7 +1488,7 @@
        selfb.ru_utime.tv_sec = kidsb.ru_utime.tv_sec = selfb.ru_stime.tv_sec = kidsb.ru_stime.tv_sec = 0;
        selfb.ru_utime.tv_usec = kidsb.ru_utime.tv_usec = selfb.ru_stime.tv_usec = kidsb.ru_stime.tv_usec = 0;
        before = shellstart;
@@ -69,3 +169,35 @@
        before.tms_utime = before.tms_stime = before.tms_cutime = before.tms_cstime = 0;
        tbefore = shell_start_time;
  #endif
+@@ -1546,6 +1559,31 @@
+ #  else
+   rs = us = ss = 0;
+   rsf = usf = ssf = cpu = 0;
++#  endif
++#endif
++
++#if defined (WASTE_WASM)
++  if (elapsed_available &&
++      clock_gettime (CLOCK_MONOTONIC, &elapsed_after) == 0 &&
++      (elapsed_after.tv_sec > elapsed_before.tv_sec ||
++       (elapsed_after.tv_sec == elapsed_before.tv_sec &&
++        elapsed_after.tv_nsec >= elapsed_before.tv_nsec)))
++    {
++      long nanoseconds = elapsed_after.tv_nsec - elapsed_before.tv_nsec;
++      rs = elapsed_after.tv_sec - elapsed_before.tv_sec;
++      if (nanoseconds < 0)
++        {
++          rs--;
++          nanoseconds += 1000000000;
++        }
++      rsf = nanoseconds / 1000;
++    }
++  else
++    rs = -1;
++#  if !defined (HAVE_GETRUSAGE) && !defined (HAVE_TIMES)
++  /* Host wall clocks cannot supply guest user/system CPU statistics. */
++  us = ss = -1;
++  cpu = -1;
+ #  endif
+ #endif
+ 

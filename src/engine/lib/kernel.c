@@ -1761,6 +1761,10 @@ static int signal_bit_test(const posix_sigset *set, int signal) {
     return (set->words[bit / 32] >> (bit % 32)) & 1;
 }
 
+static inline int signal_set_empty(const posix_sigset *set) {
+    return !(set->words[0] | set->words[1] | set->words[2] | set->words[3]);
+}
+
 static int first_unmasked_pending(const posix_kernel *kernel) {
     for (int signal = 1; signal <= POSIX_SIGNAL_MAX; signal++)
         if (posix_kernel_signal_pending(kernel, signal) &&
@@ -2080,6 +2084,7 @@ static void route_terminal_signals(posix_kernel *kernel) {
             ofd->terminal.controlling_session_id != kernel->session_id ||
             ofd->terminal.foreground_pgid != kernel->process_group_id)
             continue;
+        if (signal_set_empty(&ofd->terminal.pending_signals)) return;
         for (int signal = 1; signal <= POSIX_SIGNAL_MAX; signal++) {
             if (signal_bit_test(&ofd->terminal.pending_signals, signal)) {
                 signal_bit_clear(&ofd->terminal.pending_signals, signal);
@@ -2102,6 +2107,10 @@ int posix_kernel_signal_interrupt(posix_kernel *kernel) {
     if (!kernel) return 0;
     posix_kernel_alarm_poll(kernel);
     route_terminal_signals(kernel);
+    posix_thread_context *thread = posix_kernel_thread(kernel);
+    if (signal_set_empty(&kernel->pending_signals) &&
+        (!thread || signal_set_empty(&thread->pending_signals)))
+        return 0;
     discard_ready_default_notifications(kernel);
     int signal = first_unmasked_pending(kernel);
     if (!signal) return 0;
@@ -2113,10 +2122,14 @@ int posix_kernel_signal_default_pending(posix_kernel *kernel) {
     if (!kernel) return 0;
     posix_kernel_alarm_poll(kernel);
     route_terminal_signals(kernel);
+    posix_thread_context *thread = posix_kernel_thread(kernel);
+    if (signal_set_empty(&kernel->pending_signals) &&
+        (!thread || signal_set_empty(&thread->pending_signals)))
+        return 0;
     for (int signal = 1; signal <= POSIX_SIGNAL_MAX; signal++)
         if (posix_kernel_signal_pending(kernel, signal) &&
             (signal == POSIX_SIGKILL || signal == POSIX_SIGSTOP ||
-             !signal_bit_test(&posix_kernel_thread(kernel)->signal_mask, signal)) &&
+             !signal_bit_test(&thread->signal_mask, signal)) &&
             kernel->signal_disposition[signal] == POSIX_SIGNAL_DEFAULT &&
             signal != 17 && signal != 18 && signal != 23 && signal != POSIX_SIGWINCH)
             return signal;

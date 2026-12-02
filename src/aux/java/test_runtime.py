@@ -354,6 +354,8 @@ def main() -> int:
                         help="verify yielding dependency teardown through JNI")
     parser.add_argument("--classloader-unload-only", action="store_true",
                         help="run automatic JDK class-loader native library unloading")
+    parser.add_argument("--javac-only", action="store_true",
+                        help="run installed guest /usr/bin/javac compilation and execution acceptance")
     args = parser.parse_args()
     try:
         runner = args.runner.resolve(strict=True)
@@ -377,7 +379,7 @@ def main() -> int:
                    [FIXTURES / "JavaArchiveProbe.java"] if args.jar_only else
                    [FIXTURES / "JavaStreamEncodingProbe.java"] if args.stream_only else
                    [FIXTURES / "JavaGraphvizProcessProbe.java"] if args.graphviz_only else
-                   [] if args.stack_metrics_only else
+                   [] if (args.stack_metrics_only or args.javac_only) else
                    [FIXTURES / "JavaProcessBuilderProbe.java"] if args.process_only else
                    [FIXTURES / name for name in
                     ("JavaClassLoaderRaceProbe.java", "JavaClassLoaderRaceTarget.java")]
@@ -404,6 +406,24 @@ def main() -> int:
             subprocess.run([str(javac_path()), "--release", "21", "-d", str(classes),
                             *(str(source) for source in sources)], check=True)
 
+        if args.javac_only:
+            javac = root / "usr/bin/javac"
+            ctsym = root / "usr/lib/jvm/waste-openjdk-21/lib/ct.sym"
+            bash = root / "usr/bin/bash"
+            if not javac.is_file() or not ctsym.is_file():
+                raise ValueError("installed /usr/bin/javac or lib/ct.sym is missing; run install-java first")
+            output = run_guest(
+                runner, root, bash, [],
+                ["--norc", "-c",
+                 "/usr/bin/javac -J-Xmx64m -version && "
+                 "/usr/bin/javac -J-Xmx64m -d /tmp /root/test/aux/java/HelloSimple.java && "
+                 "/usr/bin/java -cp /tmp HelloSimple"],
+                timeout_ms=720000,
+            )
+            if "javac 21." not in output or "hello from Java\n" not in output:
+                raise RuntimeError(f"unexpected guest javac output: {output!r}")
+            print("Java guest javac acceptance passed: /usr/bin/javac -J-Xmx64m -version, compile and java run")
+            return 0
         if args.process_only:
             run_guest(runner, root, module,
                       [("/tmp/JavaProcessBuilderProbe.class",

@@ -119,21 +119,29 @@ static int native_process_validate_memory_access(
     native_process_capsule *capsule = (native_process_capsule *)context;
     exec_error *error = (exec_error *)error_pointer;
     if (!capsule || !length) return 0;
-    native_thread_execution *selected = native_process_capsule_thread(capsule);
-    if (selected && selected->tls_initializing && (access & EXEC_MEMORY_PROT_WRITE)) {
-        const native_thread_storage *storage = selected->storage;
-        uint64_t end = storage ? (storage->first_page + storage->page_count) * EXEC_PAGE_SIZE : 0;
-        if (!storage || memory != capsule->engine->memory || offset < storage->stack_low ||
-            offset > end || length > end - offset)
-            return exec_fail(error, EXEC_ERROR_UNSUPPORTED, "TLS initializer writes outside its arena");
+    if (access & EXEC_MEMORY_PROT_WRITE) {
+        native_thread_execution *selected = capsule->selected_tid ?
+            native_process_capsule_thread(capsule) : &capsule->initial_thread;
+        if (selected && selected->tls_initializing) {
+            const native_thread_storage *storage = selected->storage;
+            uint64_t end = storage ? (storage->first_page + storage->page_count) * EXEC_PAGE_SIZE : 0;
+            if (!storage || memory != capsule->engine->memory || offset < storage->stack_low ||
+                offset > end || length > end - offset)
+                return exec_fail(error, EXEC_ERROR_UNSUPPORTED, "TLS initializer writes outside its arena");
+        }
     }
     /* Ordinary accesses to writable/readable pages need no arena-list walk. */
     int check_guards = 0;
     if (capsule->thread_storage && memory && memory->page_protection) {
         uint64_t first = offset / EXEC_PAGE_SIZE;
         uint64_t last = (offset + length - 1) / EXEC_PAGE_SIZE;
-        for (uint64_t page = first; page <= last && page < memory->pages; page++)
-            if (!memory->page_protection[page]) { check_guards = 1; break; }
+        if (first == last) {
+            if (first < memory->pages && !memory->page_protection[first])
+                check_guards = 1;
+        } else {
+            for (uint64_t page = first; page <= last && page < memory->pages; page++)
+                if (!memory->page_protection[page]) { check_guards = 1; break; }
+        }
     }
     for (const native_thread_storage *storage = check_guards ? capsule->thread_storage : NULL;
          storage; storage = storage->next) {
@@ -178,6 +186,47 @@ static int native_process_validate_memory_access(
         }
     }
     return 0;
+}
+
+void native_process_sync_memory_access_flags(native_process_capsule *capsule) {
+    if (!capsule || !capsule->engine || !capsule->engine->memory) return;
+    exec_memory *memory = capsule->engine->memory;
+    if (capsule->engine && capsule->engine->execution_control)
+        capsule->engine->execution_control->fast_stack_bounds_valid = 0;
+    if (memory->access_check != native_process_validate_memory_access) {
+        memory->fast_access_mask = 0;
+        memory->fast_exclude_first_page = 0;
+        memory->fast_exclude_page_count = 0;
+        return;
+    }
+    uint64_t first_page = UINT64_MAX;
+    uint64_t end_page = 0;
+    for (uint32_t i = 0; i < capsule->file_mapping_count; i++) {
+        const native_process_file_mapping *mapping = &capsule->file_mappings[i];
+        if (!mapping->length) continue;
+        uint64_t start = mapping->address / EXEC_PAGE_SIZE;
+        uint64_t end = mapping->address <= UINT64_MAX - mapping->length ?
+            (mapping->address + mapping->length - 1u) / EXEC_PAGE_SIZE + 1u :
+            memory->pages;
+        if (start < first_page) first_page = start;
+        if (end > end_page) end_page = end;
+    }
+    if (first_page < end_page) {
+        memory->fast_exclude_first_page = first_page;
+        memory->fast_exclude_page_count = end_page - first_page;
+    } else {
+        memory->fast_exclude_first_page = 0;
+        memory->fast_exclude_page_count = 0;
+    }
+    uint8_t mask = EXEC_MEMORY_PROT_READ | EXEC_MEMORY_PROT_WRITE;
+    for (const native_thread_execution *thread = &capsule->initial_thread;
+         thread; thread = thread->next) {
+        if (thread->tls_initializing) {
+            mask = EXEC_MEMORY_PROT_READ;
+            break;
+        }
+    }
+    memory->fast_access_mask = mask;
 }
 
 int native_store_complete_process_handler(native_store *store,
@@ -1017,6 +1066,8 @@ int native_store_select_thread(native_store *store, uint64_t tid) {
         if (target->modules[i].tls_global)
             target->modules[i].tls_global->value.i32 = (int32_t)target->modules[i].tls_base;
     capsule->selected_tid = tid;
+    if (capsule->engine && capsule->engine->execution_control)
+        capsule->engine->execution_control->fast_stack_bounds_valid = 0;
     return 0;
 }
 
@@ -1048,6 +1099,7 @@ int native_store_remove_thread(native_store *store, uint64_t tid) {
     free(removed);
     capsule->thread_count--;
     if (capsule->thread_count == 1) native_process_capsule_discard_thread_graph(capsule);
+    native_process_sync_memory_access_flags(capsule);
     return 0;
 }
 
@@ -1567,6 +1619,7 @@ static int native_process_bind_engine_memory(
     engine->memory->virtual_max_pages = engine->memory->is_64 ?
         EXEC_MEM64_MAX_PAGES : EXEC_MEM32_MAX_PAGES;
     engine->memory->process_virtual_memory = 1;
+    native_process_sync_memory_access_flags(capsule);
     return 0;
 }
 
@@ -1799,6 +1852,7 @@ static void native_process_capsule_commit_file_mapping_release(
     capsule->file_mappings = replacement;
     capsule->file_mapping_count = count;
     capsule->file_mapping_capacity = count;
+    native_process_sync_memory_access_flags(capsule);
 }
 
 int native_process_capsule_mmap_backing_range(native_process_capsule *capsule,
@@ -2022,6 +2076,7 @@ int native_process_capsule_record_file_mapping(
         (native_process_file_mapping){address, length, file_offset,
                                       file_object, (uint8_t)(shared != 0),
                                       (uint8_t)(writable != 0)};
+    native_process_sync_memory_access_flags(capsule);
     /* The caller transfers its retained object reference to this record. */
     return 0;
 }
@@ -2154,6 +2209,7 @@ int native_process_capsule_clone(native_process_capsule *destination,
         destination->file_mapping_count = source->file_mapping_count;
         destination->file_mapping_capacity = source->file_mapping_count;
     }
+    native_process_sync_memory_access_flags(destination);
     if (source->region_count) {
         destination->regions = malloc((size_t)source->region_count *
                                       sizeof(*destination->regions));
@@ -2325,6 +2381,7 @@ int native_store_set_active_process(native_store *store, int pid) {
     if (!process || process->zombie) return -POSIX_ECHILD;
     store->active_pid = pid;
     store->kernel = process->kernel;
+    store->execution_control.fast_stack_bounds_valid = 0;
     /* A closed/replaced fd 0 does not revoke inherited stream aliases.
      * Adapter availability follows OFD identity across the whole table. */
     store->kernel_terminal = 0;
@@ -2390,6 +2447,7 @@ void native_store_commit_exec_threads(native_store *store) {
     native_process_free_scalar_spares(capsule);
     capsule->scalar_call_storage = 0;
     capsule->thread_stack_global = NULL;
+    store->execution_control.fast_stack_bounds_valid = 0;
     native_thread_storage_clear(capsule, 1);
     posix_kernel_thread_exec(store->kernel);
 }
@@ -2447,6 +2505,7 @@ void native_store_commit_exec_preparation(native_store *store,
         memset(&prepared->capsule, 0, sizeof(prepared->capsule));
         process->capsule.initial_thread = survivor;
         process->capsule.selected_tid = survivor.tid;
+        store->execution_control.fast_stack_bounds_valid = 0;
         process->capsule.generation = old.generation;
         process->capsule.kernel = prepared->kernel;
         process->kernel = store->kernel = prepared->kernel;

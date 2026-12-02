@@ -71,20 +71,6 @@ static exec_status detach_memory_page(exec_memory *memory, uint64_t page,
     return EXEC_OK;
 }
 
-/* ---- Stack and value helpers ---- */
-
-int stack_push(exec_stack *s, wasm_value v) {
-    if (s->top >= EXEC_MAX_STACK) return 0;
-    s->vals[s->top++] = v;
-    return 1;
-}
-
-int stack_pop(exec_stack *s, wasm_value *out) {
-    if (s->top <= 0) return 0;
-    *out = s->vals[--s->top];
-    return 1;
-}
-
 /* ---- Arithmetic and memory helpers ---- */
 
 static exec_status memory_fault(exec_error *error,
@@ -98,13 +84,6 @@ static exec_status memory_fault(exec_error *error,
         error->memory_fault_access = access;
     }
     return exec_fail(error, EXEC_ERROR_TRAP, message);
-}
-
-int address_value(const wasm_value *value, int is_64, uint64_t *out) {
-    if (value->type != (is_64 ? WASM_VALTYPE_I64 : WASM_VALTYPE_I32))
-        return 0;
-    *out = is_64 ? (uint64_t)value->i64 : (uint64_t)(uint32_t)value->i32;
-    return 1;
 }
 
 uint64_t load_le(const uint8_t *memory, size_t address, uint32_t width) {
@@ -1005,6 +984,38 @@ exec_status memory_address(exec_memory *memory, uint64_t base, uint64_t offset,
     return EXEC_OK;
 }
 
+typedef struct {
+    uint8_t width;
+    uint8_t valtype;
+    uint8_t sign_extend;
+} exec_scalar_mem_desc;
+
+static const exec_scalar_mem_desc EXEC_SCALAR_MEM_DESCS[0x3f - 0x28] = {
+    [0x28 - 0x28] = {4, WASM_VALTYPE_I32, 0},
+    [0x29 - 0x28] = {8, WASM_VALTYPE_I64, 0},
+    [0x2a - 0x28] = {4, WASM_VALTYPE_F32, 0},
+    [0x2b - 0x28] = {8, WASM_VALTYPE_F64, 0},
+    [0x2c - 0x28] = {1, WASM_VALTYPE_I32, 1},
+    [0x2d - 0x28] = {1, WASM_VALTYPE_I32, 0},
+    [0x2e - 0x28] = {2, WASM_VALTYPE_I32, 1},
+    [0x2f - 0x28] = {2, WASM_VALTYPE_I32, 0},
+    [0x30 - 0x28] = {1, WASM_VALTYPE_I64, 1},
+    [0x31 - 0x28] = {1, WASM_VALTYPE_I64, 0},
+    [0x32 - 0x28] = {2, WASM_VALTYPE_I64, 1},
+    [0x33 - 0x28] = {2, WASM_VALTYPE_I64, 0},
+    [0x34 - 0x28] = {4, WASM_VALTYPE_I64, 1},
+    [0x35 - 0x28] = {4, WASM_VALTYPE_I64, 0},
+    [0x36 - 0x28] = {4, WASM_VALTYPE_I32, 0},
+    [0x37 - 0x28] = {8, WASM_VALTYPE_I64, 0},
+    [0x38 - 0x28] = {4, WASM_VALTYPE_F32, 0},
+    [0x39 - 0x28] = {8, WASM_VALTYPE_F64, 0},
+    [0x3a - 0x28] = {1, WASM_VALTYPE_I32, 0},
+    [0x3b - 0x28] = {2, WASM_VALTYPE_I32, 0},
+    [0x3c - 0x28] = {1, WASM_VALTYPE_I64, 0},
+    [0x3d - 0x28] = {2, WASM_VALTYPE_I64, 0},
+    [0x3e - 0x28] = {4, WASM_VALTYPE_I64, 0},
+};
+
 exec_status exec_memory_instruction(waste_exec_context *context,
                                     const exec_instr *instr,
                                     exec_error *err) {
@@ -1012,82 +1023,76 @@ exec_status exec_memory_instruction(waste_exec_context *context,
     exec_stack *stack = context->operand_stack;
 
     if (instr->opcode >= 0x28 && instr->opcode <= 0x35) {
-        wasm_value base, value;
+        if (stack->top <= 0)
+            return exec_fail(err, EXEC_ERROR_TRAP, "load address missing");
+        wasm_value *base = &stack->vals[stack->top - 1];
         size_t address = 0;
         exec_memory *memory = eng->memories[instr->memory_index];
-        if (!stack_pop(stack, &base))
-            return exec_fail(err, EXEC_ERROR_TRAP, "load address missing");
-        const wasm_opcode_info *op_info =
-            wasm_opcode_get_info(instr->opcode);
-        uint32_t width = op_info ? op_info->load_width : 0;
+        exec_scalar_mem_desc desc = EXEC_SCALAR_MEM_DESCS[instr->opcode - 0x28];
+        uint32_t width = desc.width;
         if (!width || width > 8)
             return exec_fail(err, EXEC_ERROR_TRAP, "invalid scalar load width");
-        value.type = (wasm_valtype)op_info->result_type;
-        int sign = op_info->sign_extend;
-        uint64_t base_address = memory->is_64 ? (uint64_t)base.i64 :
-                                               (uint64_t)(uint32_t)base.i32;
-        exec_status status = memory_address(memory, base_address,
-                                            instr->u64_imm, width,
-                                            &address, err);
+        uint64_t base_address = memory->is_64 ? (uint64_t)base->i64 :
+                                               (uint64_t)(uint32_t)base->i32;
+        exec_status status = exec_memory_address_inline(
+            memory, base_address, instr->u64_imm, width, &address, err);
         if (status != EXEC_OK) return status;
-        uint8_t bytes[8];
-        if (exec_memory_read(memory, address, bytes, width, err) != EXEC_OK)
-            return err->status;
-        uint64_t bits = load_le(bytes, 0, width);
-        if (sign && width < 8 &&
+        uint64_t bits = 0;
+        status = exec_memory_read_scalar_fast(memory, address, width, &bits, err);
+        if (status != EXEC_OK) return status;
+        if (desc.sign_extend && width < 8 &&
             (bits & ((uint64_t)1 << (width * 8u - 1u))))
             bits |= UINT64_MAX << (width * 8u);
-        memset(value.nan_mode, 0, sizeof(value.nan_mode));
-        if (value.type == WASM_VALTYPE_I32)
-            value.i32 = (int32_t)bits;
-        else if (value.type == WASM_VALTYPE_I64)
-            value.i64 = (int64_t)bits;
-        else if (value.type == WASM_VALTYPE_F32) {
-            uint32_t word = (uint32_t)bits;
-            memcpy(&value.f32, &word, sizeof(word));
+        if (desc.valtype == WASM_VALTYPE_I32) {
+            base->type = WASM_VALTYPE_I32;
+            base->i32 = (int32_t)(uint32_t)bits;
+        } else if (desc.valtype == WASM_VALTYPE_I64) {
+            base->type = WASM_VALTYPE_I64;
+            base->i64 = (int64_t)bits;
         } else {
-            memcpy(&value.f64, &bits, sizeof(bits));
+            base->type = (wasm_valtype)desc.valtype;
+            memset(base->nan_mode, 0, sizeof(base->nan_mode));
+            if (desc.valtype == WASM_VALTYPE_F32) {
+                uint32_t word = (uint32_t)bits;
+                memcpy(&base->f32, &word, sizeof(word));
+            } else {
+                memcpy(&base->f64, &bits, sizeof(bits));
+            }
         }
-        if (!stack_push(stack, value))
-            return exec_fail(err, EXEC_ERROR_TRAP, "stack overflow");
         return EXEC_OK;
     }
 
     if (instr->opcode >= 0x36 && instr->opcode <= 0x3e) {
-        wasm_value value, base;
+        if (stack->top < 2)
+            return exec_fail(err, EXEC_ERROR_TRAP,
+                             "store operands missing");
+        const wasm_value *value = &stack->vals[stack->top - 1];
+        const wasm_value *base = &stack->vals[stack->top - 2];
         size_t address = 0;
         uint64_t bits;
         exec_memory *memory = eng->memories[instr->memory_index];
-        if (!stack_pop(stack, &value) || !stack_pop(stack, &base))
-            return exec_fail(err, EXEC_ERROR_TRAP,
-                             "store operands missing");
-        const wasm_opcode_info *st_info =
-            wasm_opcode_get_info(instr->opcode);
-        uint32_t width = st_info ? st_info->load_width : 0;
+        exec_scalar_mem_desc desc = EXEC_SCALAR_MEM_DESCS[instr->opcode - 0x28];
+        uint32_t width = desc.width;
         if (!width || width > 8)
             return exec_fail(err, EXEC_ERROR_TRAP, "invalid scalar store width");
-        if (st_info->operand_type == WASM_VALTYPE_F32) {
+        if (desc.valtype == WASM_VALTYPE_F32) {
             uint32_t word;
-            memcpy(&word, &value.f32, sizeof(word));
+            memcpy(&word, &value->f32, sizeof(word));
             bits = word;
-        } else if (st_info->operand_type == WASM_VALTYPE_F64) {
-            memcpy(&bits, &value.f64, sizeof(bits));
-        } else if (st_info->operand_type == WASM_VALTYPE_I64) {
-            bits = (uint64_t)value.i64;
+        } else if (desc.valtype == WASM_VALTYPE_F64) {
+            memcpy(&bits, &value->f64, sizeof(bits));
+        } else if (desc.valtype == WASM_VALTYPE_I64) {
+            bits = (uint64_t)value->i64;
         } else {
-            bits = (uint32_t)value.i32;
+            bits = (uint32_t)value->i32;
         }
-        uint64_t base_address = memory->is_64 ? (uint64_t)base.i64 :
-                                               (uint64_t)(uint32_t)base.i32;
-        exec_status status = memory_address(memory, base_address,
-                                            instr->u64_imm, width,
-                                            &address, err);
+        uint64_t base_address = memory->is_64 ? (uint64_t)base->i64 :
+                                               (uint64_t)(uint32_t)base->i32;
+        exec_status status = exec_memory_address_inline(
+            memory, base_address, instr->u64_imm, width, &address, err);
         if (status != EXEC_OK) return status;
-        uint8_t bytes[8];
-        store_le(bytes, 0, bits, width);
-        if (exec_memory_write(memory, address, bytes, width, err) != EXEC_OK)
-            return err->status;
-        return EXEC_OK;
+        stack->top -= 2;
+        return exec_memory_write_scalar_fast(memory, address, bits, width, err);
     }
 
     exec_memory *memory = instr->memory_index < eng->memory_count ?
@@ -1107,35 +1112,82 @@ exec_status exec_memory_instruction(waste_exec_context *context,
         delta.type != (memory->is_64 ? WASM_VALTYPE_I64 : WASM_VALTYPE_I32))
         return exec_fail(err, EXEC_ERROR_TRAP,
                          "memory.grow operand missing");
-    uint64_t old_pages = memory->linear_pages;
     uint64_t add = memory->is_64 ? (uint64_t)delta.i64 :
                                    (uint64_t)(uint32_t)delta.i32;
+    uint64_t res = 0;
+    exec_status st = exec_fast_memory_grow(eng, instr->memory_index, &add, err);
+    if (st != EXEC_OK) return st;
+    res = add;
+    wasm_value out = memory->is_64 ? i64_value(res) : i32_value((uint32_t)res);
+    if (!stack_push(stack, out))
+        return exec_fail(err, EXEC_ERROR_TRAP, "stack overflow");
+    return EXEC_OK;
+}
+
+exec_status exec_fast_memory_grow(waste_exec_engine *eng,
+                                  uint32_t memory_index,
+                                  uint64_t *slot_inout,
+                                  exec_error *err) {
+    exec_memory *memory = memory_index < eng->memory_count ?
+                          eng->memories[memory_index] : NULL;
+    if (!memory)
+        return exec_fail(err, EXEC_ERROR_TRAP, "memory missing");
+    uint64_t old_pages = memory->linear_pages;
+    uint64_t add = memory->is_64 ? *slot_inout : (uint64_t)(uint32_t)*slot_inout;
     uint64_t limit = memory->is_64 ? EXEC_MEM64_MAX_PAGES :
                                      EXEC_MEM32_MAX_PAGES;
     int failed = old_pages > UINT64_MAX - add;
     uint64_t pages = failed ? 0 : old_pages + add;
+    exec_error resize_error = {0};
     if (failed || pages > limit ||
         (memory->has_max && pages > memory->max_pages) ||
-        pages > SIZE_MAX / EXEC_PAGE_SIZE) {
-        wasm_value failure = memory->is_64 ? i64_value(UINT64_MAX) :
-                                             i32_value(UINT32_MAX);
-        if (!stack_push(stack, failure))
-            return exec_fail(err, EXEC_ERROR_TRAP, "stack overflow");
+        pages > SIZE_MAX / EXEC_PAGE_SIZE ||
+        exec_memory_resize_pages(memory, pages, &resize_error) != EXEC_OK) {
+        *slot_inout = memory->is_64 ? UINT64_MAX : (uint64_t)UINT32_MAX;
         return EXEC_OK;
     }
-    exec_error resize_error = {0};
-    if (exec_memory_resize_pages(memory, pages, &resize_error) != EXEC_OK) {
-        wasm_value failure = memory->is_64 ? i64_value(UINT64_MAX) :
-                                             i32_value(UINT32_MAX);
-        if (!stack_push(stack, failure))
-            return exec_fail(err, EXEC_ERROR_TRAP, "stack overflow");
-        return EXEC_OK;
-    }
-    wasm_value old = memory->is_64 ? i64_value(old_pages) :
-                                     i32_value((uint32_t)old_pages);
-    if (!stack_push(stack, old))
-        return exec_fail(err, EXEC_ERROR_TRAP, "stack overflow");
+    *slot_inout = memory->is_64 ? old_pages : (uint64_t)(uint32_t)old_pages;
+    (void)err;
     return EXEC_OK;
+}
+
+static exec_status memory_copy_bounds(exec_memory *dst_memory,
+                                      exec_memory *src_memory,
+                                      uint64_t dst, uint64_t src, uint64_t n,
+                                      exec_error *err) {
+    uint64_t dst_pages = dst_memory->process_virtual_memory ?
+        dst_memory->pages : dst_memory->linear_pages;
+    uint64_t src_pages = src_memory->process_virtual_memory ?
+        src_memory->pages : src_memory->linear_pages;
+    uint64_t dst_size = dst_pages * EXEC_PAGE_SIZE;
+    uint64_t src_size = src_pages * EXEC_PAGE_SIZE;
+    if (dst > dst_size || n > dst_size - dst ||
+        src > src_size || n > src_size - src || n > SIZE_MAX)
+        return exec_fail(err, EXEC_ERROR_TRAP, "out of bounds memory access");
+    return exec_memory_copy(dst_memory, dst, src_memory, src, (size_t)n, err);
+}
+
+static exec_status memory_fill_bounds(exec_memory *memory, uint64_t dst,
+                                      uint8_t val, uint64_t n, exec_error *err) {
+    uint64_t visible_pages = memory->process_virtual_memory ?
+        memory->pages : memory->linear_pages;
+    uint64_t size = visible_pages * EXEC_PAGE_SIZE;
+    if (dst > size || n > size - dst || n > SIZE_MAX)
+        return exec_fail(err, EXEC_ERROR_TRAP, "out of bounds memory access");
+    return exec_memory_fill(memory, dst, val, (size_t)n, err);
+}
+
+static exec_status memory_init_bounds(waste_exec_engine *eng,
+                                      exec_memory *memory, uint32_t seg,
+                                      uint64_t dst, uint32_t src, uint32_t n,
+                                      exec_error *err) {
+    uint32_t data_length = eng->data_dropped[seg] ? 0 : eng->data_seg_lengths[seg];
+    uint64_t visible_pages = memory->process_virtual_memory ?
+        memory->pages : memory->linear_pages;
+    uint64_t size = visible_pages * EXEC_PAGE_SIZE;
+    if (dst > size || n > size - dst || src > data_length || n > data_length - src)
+        return exec_fail(err, EXEC_ERROR_TRAP, "out of bounds memory access");
+    return exec_memory_write(memory, dst, eng->data_segs[seg] + src, n, err);
 }
 
 exec_status exec_memory_bulk(waste_exec_context *context,
@@ -1163,18 +1215,7 @@ exec_status exec_memory_bulk(waste_exec_context *context,
             !address_value(&n_v, length_is_64, &n))
             return exec_fail(err, EXEC_ERROR_TRAP,
                              "memory.copy operand type mismatch");
-        uint64_t dst_pages = dst_memory->process_virtual_memory ?
-            dst_memory->pages : dst_memory->linear_pages;
-        uint64_t src_pages = src_memory->process_virtual_memory ?
-            src_memory->pages : src_memory->linear_pages;
-        uint64_t dst_size = dst_pages * EXEC_PAGE_SIZE;
-        uint64_t src_size = src_pages * EXEC_PAGE_SIZE;
-        if (dst > dst_size || n > dst_size - dst ||
-            src > src_size || n > src_size - src || n > SIZE_MAX)
-            return exec_fail(err, EXEC_ERROR_TRAP,
-                             "out of bounds memory access");
-        return exec_memory_copy(dst_memory, dst, src_memory, src,
-                                (size_t)n, err);
+        return memory_copy_bounds(dst_memory, src_memory, dst, src, n, err);
     }
 
     if (subopcode == 11) { /* memory.fill */
@@ -1193,14 +1234,7 @@ exec_status exec_memory_bulk(waste_exec_context *context,
             value.type != WASM_VALTYPE_I32)
             return exec_fail(err, EXEC_ERROR_TRAP,
                              "memory.fill operand type mismatch");
-        uint64_t visible_pages = memory->process_virtual_memory ?
-            memory->pages : memory->linear_pages;
-        uint64_t size = visible_pages * EXEC_PAGE_SIZE;
-        if (dst > size || n > size - dst || n > SIZE_MAX)
-            return exec_fail(err, EXEC_ERROR_TRAP,
-                             "out of bounds memory access");
-        return exec_memory_fill(memory, dst, (uint8_t)value.i32,
-                                (size_t)n, err);
+        return memory_fill_bounds(memory, dst, (uint8_t)value.i32, n, err);
     }
 
     if (subopcode == 8) { /* memory.init */
@@ -1221,24 +1255,184 @@ exec_status exec_memory_bulk(waste_exec_context *context,
             src_v.type != WASM_VALTYPE_I32 || n_v.type != WASM_VALTYPE_I32)
             return exec_fail(err, EXEC_ERROR_TRAP,
                              "memory.init operand type mismatch");
-        uint32_t data_length = eng->data_dropped[instr->u32_imm] ? 0 :
-            eng->data_seg_lengths[instr->u32_imm];
-        uint64_t visible_pages = memory->process_virtual_memory ?
-            memory->pages : memory->linear_pages;
-        uint64_t size = visible_pages * EXEC_PAGE_SIZE;
-        if (dst > size || n > size - dst ||
-            src > data_length || n > data_length - src)
-            return exec_fail(err, EXEC_ERROR_TRAP,
-                             "out of bounds memory access");
-        return exec_memory_write(memory, dst,
-                                 eng->data_segs[instr->u32_imm] + src,
-                                 n, err);
+        return memory_init_bounds(eng, memory, instr->u32_imm, dst, src, n, err);
     }
 
     if (instr->u32_imm >= eng->data_count)
         return exec_fail(err, EXEC_ERROR_TRAP,
                          "data segment index out of range");
     eng->data_dropped[instr->u32_imm] = 1;
+    return EXEC_OK;
+}
+
+exec_status exec_fast_memory_bulk(waste_exec_engine *eng,
+                                  const exec_fast_op *op,
+                                  uint64_t **sp_inout,
+                                  exec_error *err) {
+    uint64_t *sp = *sp_inout;
+    uint32_t sub = op->subop;
+    if (sub == 10u) {
+        if (op->aux16 >= eng->memory_count || op->u1 >= eng->memory_count)
+            return exec_fail(err, EXEC_ERROR_TRAP, "memory index out of range");
+        exec_memory *dst_m = eng->memories[op->aux16];
+        exec_memory *src_m = eng->memories[(uint32_t)op->u1];
+        sp -= 3;
+        *sp_inout = sp;
+        uint64_t dst = dst_m->is_64 ? sp[0] : (uint64_t)(uint32_t)sp[0];
+        uint64_t src = src_m->is_64 ? sp[1] : (uint64_t)(uint32_t)sp[1];
+        uint64_t n = (dst_m->is_64 && src_m->is_64) ? sp[2] : (uint64_t)(uint32_t)sp[2];
+        return memory_copy_bounds(dst_m, src_m, dst, src, n, err);
+    }
+    if (sub == 11u) {
+        if (op->aux16 >= eng->memory_count)
+            return exec_fail(err, EXEC_ERROR_TRAP, "memory index out of range");
+        exec_memory *memory = eng->memories[op->aux16];
+        sp -= 3;
+        *sp_inout = sp;
+        uint64_t dst = memory->is_64 ? sp[0] : (uint64_t)(uint32_t)sp[0];
+        uint64_t n = memory->is_64 ? sp[2] : (uint64_t)(uint32_t)sp[2];
+        return memory_fill_bounds(memory, dst, (uint8_t)sp[1], n, err);
+    }
+    if (sub == 8u) {
+        if (op->aux16 >= eng->memory_count || op->u0 >= eng->data_count)
+            return exec_fail(err, EXEC_ERROR_TRAP, "memory.init index out of range");
+        exec_memory *memory = eng->memories[op->aux16];
+        sp -= 3;
+        *sp_inout = sp;
+        uint64_t dst = memory->is_64 ? sp[0] : (uint64_t)(uint32_t)sp[0];
+        return memory_init_bounds(eng, memory, op->u0, dst,
+                                  (uint32_t)sp[1], (uint32_t)sp[2], err);
+    }
+    if (op->u0 >= eng->data_count)
+        return exec_fail(err, EXEC_ERROR_TRAP, "data segment index out of range");
+    eng->data_dropped[op->u0] = 1;
+    return EXEC_OK;
+}
+
+static exec_status atomic_core_execute(waste_exec_engine *engine,
+                                      exec_memory *memory,
+                                      const wasm_atomic_info *info,
+                                      uint64_t imm_offset,
+                                      uint64_t address,
+                                      uint64_t operand,
+                                      uint64_t replacement,
+                                      int64_t timeout_val,
+                                      uint64_t *result_out,
+                                      exec_error *error) {
+    uint32_t width = info->width;
+    if (!width || width > 8u || (width & (width - 1u)))
+        return exec_fail(error, EXEC_ERROR_TRAP, "invalid atomic access width");
+    if (info->kind == WASM_ATOMIC_WAIT && !memory->is_shared)
+        return exec_fail(error, EXEC_ERROR_TRAP, "atomic wait on unshared memory");
+    if ((address + imm_offset) & (width - 1u))
+        return exec_fail(error, EXEC_ERROR_TRAP, "unaligned atomic memory access");
+    size_t effective = 0;
+    exec_status status = exec_memory_address_inline(
+        memory, address, imm_offset, width, &effective, error);
+    if (status != EXEC_OK) return status;
+    uint64_t old = 0, next = operand;
+    int write = info->kind != WASM_ATOMIC_LOAD && info->kind != WASM_ATOMIC_WAIT &&
+                info->kind != WASM_ATOMIC_NOTIFY;
+    if (info->kind != WASM_ATOMIC_STORE) {
+        status = exec_memory_read_scalar_fast(memory, effective, width, &old, error);
+        if (status != EXEC_OK) return status;
+    }
+    uint32_t wait_result = 0;
+    exec_execution_control *control = engine->execution_control;
+    if (info->kind == WASM_ATOMIC_WAIT) {
+        if (control && control->atomic_wait) {
+            status = control->atomic_wait(control->atomic_context, engine, memory,
+                effective, operand, width, timeout_val, &wait_result, error);
+            if (status != EXEC_OK) return status;
+        } else if (old != operand) wait_result = 1;
+        else if (!timeout_val) wait_result = 2;
+        else return exec_fail(error, EXEC_ERROR_UNSUPPORTED, "atomic wait requires a scheduler");
+    } else if (info->kind == WASM_ATOMIC_NOTIFY) {
+        if (memory->is_shared && control && control->atomic_notify) {
+            status = control->atomic_notify(control->atomic_context, memory, effective,
+                (uint32_t)operand, &wait_result, error);
+            if (status != EXEC_OK) return status;
+        }
+    } else {
+        switch (info->kind) {
+        case WASM_ATOMIC_ADD: next = old + operand; break;
+        case WASM_ATOMIC_SUB: next = old - operand; break;
+        case WASM_ATOMIC_AND: next = old & operand; break;
+        case WASM_ATOMIC_OR: next = old | operand; break;
+        case WASM_ATOMIC_XOR: next = old ^ operand; break;
+        case WASM_ATOMIC_CMPXCHG: {
+            uint64_t mask = width == 8 ? UINT64_MAX :
+                (UINT64_C(1) << (8 * width)) - 1;
+            write = old == (operand & mask);
+            next = replacement;
+            break;
+        }
+        default: break;
+        }
+        if (write) {
+            status = exec_memory_write_scalar_fast(memory, effective, next, width, error);
+            if (status != EXEC_OK) return status;
+        }
+    }
+    if (info->kind == WASM_ATOMIC_WAIT || info->kind == WASM_ATOMIC_NOTIFY)
+        *result_out = (uint64_t)wait_result;
+    else
+        *result_out = old;
+    return EXEC_OK;
+}
+
+exec_status exec_fast_atomic_slow(waste_exec_engine *engine,
+                                  const exec_fast_op *op,
+                                  uint64_t **sp_inout,
+                                  exec_error *error) {
+    wasm_atomic_info info;
+    if (!wasm_atomic_get_info(op->subop, &info))
+        return exec_fail(error, EXEC_ERROR_TRAP, "invalid atomic opcode");
+    if (info.kind == WASM_ATOMIC_FENCE) return EXEC_OK;
+    uint32_t width = info.width;
+    if (!width || width > 8 || (width & (width - 1u)))
+        return exec_fail(error, EXEC_ERROR_TRAP, "invalid atomic access width");
+    if (op->aux16 >= engine->memory_count)
+        return exec_fail(error, EXEC_ERROR_TRAP, "unknown atomic memory");
+    exec_memory *memory = engine->memories[op->aux16];
+    uint64_t *sp = *sp_inout;
+    int pop_n = info.kind == WASM_ATOMIC_WAIT ? 3 :
+                info.kind == WASM_ATOMIC_CMPXCHG ? 3 :
+                info.kind == WASM_ATOMIC_LOAD ? 1 : 2;
+    uint64_t base_raw = sp[-pop_n];
+    uint64_t address = memory->is_64 ? base_raw : (uint64_t)(uint32_t)base_raw;
+    uint64_t operand = 0, replacement = 0;
+    int64_t timeout_val = 0;
+    if (info.kind == WASM_ATOMIC_WAIT) {
+        operand = info.value_type == WASM_VALTYPE_I32 ?
+            (uint64_t)(uint32_t)sp[-2] : sp[-2];
+        timeout_val = (int64_t)sp[-1];
+    } else if (info.kind == WASM_ATOMIC_CMPXCHG) {
+        operand = info.value_type == WASM_VALTYPE_I32 ?
+            (uint64_t)(uint32_t)sp[-2] : sp[-2];
+        replacement = info.value_type == WASM_VALTYPE_I32 ?
+            (uint64_t)(uint32_t)sp[-1] : sp[-1];
+    } else if (info.kind != WASM_ATOMIC_LOAD) {
+        operand = info.value_type == WASM_VALTYPE_I32 ?
+            (uint64_t)(uint32_t)sp[-1] : sp[-1];
+    }
+    uint64_t result_bits = 0;
+    exec_status st = atomic_core_execute(
+        engine, memory, &info, op->u1, address, operand, replacement,
+        timeout_val, &result_bits, error);
+    if (st == EXEC_YIELD) {
+        /* Leave base, expected, and timeout on *sp_inout for retry on resume. */
+        return st;
+    }
+    if (st != EXEC_OK) return st;
+    sp -= pop_n;
+    if (info.kind != WASM_ATOMIC_STORE) {
+        int i32_out = (info.kind == WASM_ATOMIC_WAIT ||
+                       info.kind == WASM_ATOMIC_NOTIFY ||
+                       info.value_type == WASM_VALTYPE_I32);
+        *sp++ = i32_out ? (uint64_t)(uint32_t)result_bits : result_bits;
+    }
+    *sp_inout = sp;
     return EXEC_OK;
 }
 
@@ -1274,77 +1468,30 @@ exec_status exec_atomic_instruction(waste_exec_context *context,
     uint64_t address;
     if (!address_value(&base, memory->is_64, &address))
         return exec_fail(error, EXEC_ERROR_TRAP, "atomic address type mismatch");
-    if (info.kind == WASM_ATOMIC_WAIT && !memory->is_shared)
-        return exec_fail(error, EXEC_ERROR_TRAP, "atomic wait on unshared memory");
-    if ((address + instr->u64_imm) & (width - 1u))
-        return exec_fail(error, EXEC_ERROR_TRAP, "unaligned atomic memory access");
-    size_t effective = 0;
-    exec_status status = memory_address(memory, address, instr->u64_imm, width, &effective, error);
-    if (status != EXEC_OK) return status;
     uint64_t operand = info.value_type == WASM_VALTYPE_I32 ?
         (uint64_t)(uint32_t)expected.i32 : (uint64_t)expected.i64;
-    uint8_t bytes[8];
-    uint64_t old = 0, next = operand;
-    int write = info.kind != WASM_ATOMIC_LOAD && info.kind != WASM_ATOMIC_WAIT &&
-                info.kind != WASM_ATOMIC_NOTIFY;
-    if (info.kind != WASM_ATOMIC_STORE) {
-        status = exec_memory_read(memory, effective, bytes, width, error);
-        if (status != EXEC_OK) return status;
-        old = load_le(bytes, 0, width);
+    uint64_t replacement = info.value_type == WASM_VALTYPE_I32 ?
+        (uint64_t)(uint32_t)value.i32 : (uint64_t)value.i64;
+    uint64_t result_bits = 0;
+    exec_status status = atomic_core_execute(
+        engine, memory, &info, instr->u64_imm, address, operand, replacement,
+        timeout.i64, &result_bits, error);
+    if (status == EXEC_YIELD) {
+        if (!stack_push(stack, base) || !stack_push(stack, expected) || !stack_push(stack, timeout))
+            return exec_fail(error, EXEC_ERROR_TRAP, "atomic retry stack overflow");
+        return status;
     }
-    uint32_t result = 0;
-    exec_execution_control *control = engine->execution_control;
-    if (info.kind == WASM_ATOMIC_WAIT) {
-        /* A scheduler callback owns retry/completion state. It must process a
-         * registered completion before rechecking a possibly changed word. */
-        if (control && control->atomic_wait) {
-            status = control->atomic_wait(control->atomic_context, engine, memory,
-                effective, operand, width, timeout.i64, &result, error);
-            if (status == EXEC_YIELD) {
-                if (!stack_push(stack, base) || !stack_push(stack, expected) || !stack_push(stack, timeout))
-                    return exec_fail(error, EXEC_ERROR_TRAP, "atomic retry stack overflow");
-                return status;
-            }
-            if (status != EXEC_OK) return status;
-        } else if (old != operand) result = 1;
-        else if (!timeout.i64) result = 2;
-        else return exec_fail(error, EXEC_ERROR_UNSUPPORTED, "atomic wait requires a scheduler");
-    } else if (info.kind == WASM_ATOMIC_NOTIFY) {
-        if (memory->is_shared && control && control->atomic_notify) {
-            status = control->atomic_notify(control->atomic_context, memory, effective,
-                (uint32_t)operand, &result, error);
-            if (status != EXEC_OK) return status;
-        }
-    } else {
-        switch (info.kind) {
-        case WASM_ATOMIC_ADD: next = old + operand; break;
-        case WASM_ATOMIC_SUB: next = old - operand; break;
-        case WASM_ATOMIC_AND: next = old & operand; break;
-        case WASM_ATOMIC_OR: next = old | operand; break;
-        case WASM_ATOMIC_XOR: next = old ^ operand; break;
-        case WASM_ATOMIC_CMPXCHG: {
-            uint64_t mask = width == 8 ? UINT64_MAX :
-                (UINT64_C(1) << (8 * width)) - 1;
-            write = old == (operand & mask);
-            next = info.value_type == WASM_VALTYPE_I32 ?
-                (uint64_t)(uint32_t)value.i32 : (uint64_t)value.i64;
-            break;
-        }
-        default: break;
-        }
-        if (write) {
-            store_le(bytes, 0, next, width);
-            status = exec_memory_write(memory, effective, bytes, width, error);
-            if (status != EXEC_OK) return status;
-        }
-    }
+    if (status != EXEC_OK) return status;
     if (info.kind == WASM_ATOMIC_STORE) return EXEC_OK;
     wasm_value output = {0};
     output.type = info.kind == WASM_ATOMIC_WAIT || info.kind == WASM_ATOMIC_NOTIFY ?
         WASM_VALTYPE_I32 : info.value_type;
-    if (info.kind == WASM_ATOMIC_WAIT || info.kind == WASM_ATOMIC_NOTIFY) output.i32 = (int32_t)result;
-    else if (output.type == WASM_VALTYPE_I32) output.i32 = (int32_t)old;
-    else output.i64 = (int64_t)old;
+    if (info.kind == WASM_ATOMIC_WAIT || info.kind == WASM_ATOMIC_NOTIFY)
+        output.i32 = (int32_t)(uint32_t)result_bits;
+    else if (output.type == WASM_VALTYPE_I32)
+        output.i32 = (int32_t)(uint32_t)result_bits;
+    else
+        output.i64 = (int64_t)result_bits;
     return stack_push(stack, output) ? EXEC_OK :
         exec_fail(error, EXEC_ERROR_TRAP, "atomic result stack overflow");
 }

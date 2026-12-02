@@ -1825,7 +1825,10 @@ wasm_validation_status validate_op_table_driven(wasm_validate_context *ctx,
 static wasm_validation_status validate_function_body(
     const waste_exec_engine *eng, const exec_func *func,
     const exec_instr *code, uint32_t code_size,
-    uint32_t *failure_instruction) {
+    uint32_t *failure_instruction,
+    uint32_t stop_pc, wasm_valtype *out_stack, int *out_top,
+    uint16_t *max_stack_out, uint16_t *max_control_out,
+    void **scratch_buf, uint32_t *scratch_cap) {
     if (func->type_index >= eng->type_count) return WASM_VALIDATION_INVALID;
     const exec_func_type *signature = &eng->types[func->type_index];
     if (signature->param_count < 0 ||
@@ -1834,14 +1837,32 @@ static wasm_validation_status validate_function_body(
         return WASM_VALIDATION_INVALID;
     wasm_valtype stack[WASM_VALIDATION_STACK];
     int top = 0;
+    int max_top = 0;
+    int max_ctrl = 1;
     /* Deep generated switches must not reserve the full configured bound on
      * the native/browser C stack. A body cannot enter more controls than it
      * has instructions; allocate only that bounded working set. */
     size_t control_capacity = code_size < EXEC_MAX_CONTROL ?
         (size_t)code_size + 1 : (size_t)EXEC_MAX_CONTROL + 1;
-    wasm_validation_control *controls =
-        malloc(control_capacity * sizeof(*controls));
-    if (!controls) return WASM_VALIDATION_ALLOCATION_FAILED;
+    if (stop_pc != UINT32_MAX && func->validated && func->max_control > 0 &&
+        (size_t)func->max_control + 1u < control_capacity) {
+        control_capacity = (size_t)func->max_control + 1u;
+    }
+    wasm_validation_control *controls = NULL;
+    int owns_controls = 1;
+    if (scratch_buf && scratch_cap) {
+        owns_controls = 0;
+        if (*scratch_cap < control_capacity) {
+            void *grown = realloc(*scratch_buf, control_capacity * sizeof(*controls));
+            if (!grown) return WASM_VALIDATION_ALLOCATION_FAILED;
+            *scratch_buf = grown;
+            *scratch_cap = (uint32_t)control_capacity;
+        }
+        controls = (wasm_validation_control *)*scratch_buf;
+    } else {
+        controls = malloc(control_capacity * sizeof(*controls));
+        if (!controls) return WASM_VALIDATION_ALLOCATION_FAILED;
+    }
     uint8_t initialized[(EXEC_MAX_LOCALS + 7) / 8];
     int control_top = 0;
     memset(&controls[0], 0, sizeof(controls[0]));
@@ -1866,12 +1887,20 @@ static wasm_validation_status validate_function_body(
     vctx.control_top = &control_top;
     vctx.initialized = initialized;
 
+    const int debug_trace = getenv("WAST_DEBUG_VALIDATE_TRACE") != NULL;
     wasm_validation_status result = WASM_VALIDATION_INVALID;
     for (uint32_t pc = 0; pc < code_size; pc++) {
+        if (pc == stop_pc) {
+            if (out_top) *out_top = top;
+            if (out_stack && top > 0)
+                memcpy(out_stack, stack, (size_t)top * sizeof(out_stack[0]));
+            result = WASM_VALIDATION_VALID;
+            break;
+        }
         const exec_instr *instr = &code[pc];
         *failure_instruction = pc;
 
-        if (getenv("WAST_DEBUG_VALIDATE_TRACE"))
+        if (debug_trace)
             fprintf(stderr, "validate pc=%u op=%02x top=%d control=%d height=%d unreachable=%d\n",
                     pc, instr->opcode, top, control_top,
                     controls[control_top].height,
@@ -1883,13 +1912,20 @@ static wasm_validation_status validate_function_body(
             break;
         }
 
+        if (top > max_top) max_top = top;
         wasm_validation_status status = dispatch->validate(&vctx, instr);
+        if (top > max_top) max_top = top;
+        if (control_top + 1 > max_ctrl) max_ctrl = control_top + 1;
         if (status != WASM_VALIDATION_CONTINUE) {
             result = status;
             break;
         }
     }
-    free(controls);
+    if (owns_controls) free(controls);
+    if (max_stack_out)
+        *max_stack_out = (uint16_t)(max_top > WASM_VALIDATION_STACK ? WASM_VALIDATION_STACK : max_top);
+    if (max_control_out)
+        *max_control_out = (uint16_t)(max_ctrl > EXEC_MAX_CONTROL ? EXEC_MAX_CONTROL : max_ctrl);
     return result;
 }
 
@@ -1990,8 +2026,10 @@ wasm_validation_result wasm_validate_function(
         return result;
     }
 
+    uint16_t max_stack = 0, max_control = 1;
     result.status = validate_function_body(
-        engine, function, code, code_size, &result.instruction);
+        engine, function, code, code_size, &result.instruction,
+        UINT32_MAX, NULL, NULL, &max_stack, &max_control, NULL, NULL);
     if (result.instruction < code_size) {
         result.opcode = code[result.instruction].opcode;
         result.subopcode = code[result.instruction].simd_op;
@@ -1999,9 +2037,24 @@ wasm_validation_result wasm_validate_function(
     if (result.status == WASM_VALIDATION_VALID) {
         for (uint32_t i = 0; i < code_size; i++)
             record_instruction_resolution(engine, function, &code[i]);
+        function->max_stack = max_stack;
+        function->max_control = max_control;
         function->validated = 1;
     }
     return result;
+}
+
+int wasm_validate_stack_types_at_pc(
+    const waste_exec_engine *engine, const exec_func *function,
+    uint32_t target_pc, wasm_valtype *out_types, int *out_top,
+    void **scratch_buf, uint32_t *scratch_cap) {
+    if (!engine || !function || !function->code || target_pc >= function->code_size)
+        return 0;
+    uint32_t fail = 0;
+    return validate_function_body(
+        engine, function, function->code, function->code_size, &fail,
+        target_pc, out_types, out_top, NULL, NULL,
+        scratch_buf, scratch_cap) == WASM_VALIDATION_VALID;
 }
 
 wasm_validation_status validate_op_atomic(wasm_validate_context *ctx, const exec_instr *instr) {

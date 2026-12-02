@@ -4,6 +4,9 @@ globalThis.WASTE_CONFIG = Object.freeze({"BROWSER_RESULT_BYTES":256,"BROWSER_RES
 let guestSuitePending = 0, guestSuiteSequence = 0;
 let renderTestPending = 0;
 let clipboardPending = 0;
+let vfsStageQueue = [];
+let vfsStageDone = false;
+let vfsStageNotify = null;
 
 function decodeB64(text) {
   const raw = atob(text), bytes = new Uint8Array(raw.length);
@@ -393,23 +396,49 @@ function flushPendingEvents() {
 
 /* Bytes come from the existing tar extractor (or direct staging fetches).
  * The C inventory validator owns guest metadata and content verification. */
+function stageVfsBytes(exp, bytes, call) {
+  const view = new Uint8Array(bytes);
+  const ptr = exp.waste_wast_alloc(view.length || 1);
+  if (!ptr) throw new Error("Installed VFS allocation failed");
+  try {
+    new Uint8Array(exp.memory.buffer, ptr, view.length).set(view);
+    if (call(ptr, view.length) !== 0) throw new Error("Invalid installed VFS files or metadata");
+  } finally { exp.waste_wast_free(ptr); }
+}
+
 function stageInstalledVfs(exp, vfs) {
-  const submit = (bytes, call) => {
-    bytes = new Uint8Array(bytes);
-    const ptr = exp.waste_wast_alloc(bytes.length || 1);
-    if (!ptr) throw new Error("Installed VFS allocation failed");
-    try {
-      new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes);
-      if (call(ptr, bytes.length) !== 0) throw new Error("Invalid installed VFS files or metadata");
-    } finally { exp.waste_wast_free(ptr); }
-  };
-  submit(vfs.inventory, exp.waste_wast_stage_vfs_inventory);
-  for (const file of vfs.files)
-    submit(file.bytes, (ptr, size) => exp.waste_wast_stage_vfs_file(file.index, ptr, size));
+  stageVfsBytes(exp, vfs.inventory, exp.waste_wast_stage_vfs_inventory);
+  vfs.inventory = null;
+  for (const file of vfs.files) {
+    stageVfsBytes(exp, file.bytes, (ptr, size) => exp.waste_wast_stage_vfs_file(file.index, ptr, size));
+    file.bytes = null;
+  }
+  vfs.files = null;
   if (exp.waste_wast_vfs_ready() !== 0) throw new Error("Incomplete installed VFS");
 }
 
-async function run(wasmBuf, source, probeBuf, packagedFiles, buildMtime, vfs, vfsPaths = [], executionLimits, suiteRequest, directShell = false) {
+async function stageStreamedVfs(exp, vfs) {
+  stageVfsBytes(exp, vfs.inventory, exp.waste_wast_stage_vfs_inventory);
+  vfs.inventory = null;
+  self.postMessage({type: "vfs-ack"});
+  while (!terminated) {
+    if (!vfsStageQueue.length) {
+      if (vfsStageDone) break;
+      await new Promise(resolve => { vfsStageNotify = resolve; });
+      continue;
+    }
+    const batch = vfsStageQueue.shift();
+    for (const file of batch) {
+      stageVfsBytes(exp, file.bytes, (ptr, size) => exp.waste_wast_stage_vfs_file(file.index, ptr, size));
+      file.bytes = null;
+    }
+    self.postMessage({type: "vfs-ack"});
+  }
+  if (terminated) return;
+  if (exp.waste_wast_vfs_ready() !== 0) throw new Error("Incomplete installed VFS");
+}
+
+async function run(wasmBuf, source, probeBuf, packagedFiles, buildMtime, vfs, vfsPaths = [], executionLimits, suiteRequest, directShell = false, vfsStream = false) {
   const wasmBytes = new Uint8Array(wasmBuf);
   const hostFloat = (ptr, length, asF32) => {
     const bytes = new Uint8Array(engineMemory.buffer, ptr, length);
@@ -446,7 +475,10 @@ async function run(wasmBuf, source, probeBuf, packagedFiles, buildMtime, vfs, vf
     exp.waste_wast_enable_test_suite?.();
     exp.waste_wast_enable_render_test?.();
   }
-  if (vfs) stageInstalledVfs(exp, vfs);
+  if (vfsStream) {
+    await stageStreamedVfs(exp, vfs);
+    if (terminated) return;
+  } else if (vfs) stageInstalledVfs(exp, vfs);
   if (buildMtime && exp.waste_wast_stage_build_mtime) {
     const seconds = buildMtime.sec;
     const staged = exp.waste_wast_stage_build_mtime(
@@ -591,9 +623,9 @@ async function run(wasmBuf, source, probeBuf, packagedFiles, buildMtime, vfs, vf
       !exp.waste_wast_set_memory_budget_pages ||
       exp.waste_wast_set_memory_budget_pages(memoryPages) !== 0)
     throw new Error("Invalid resident memory limit");
-  // Interactive Bash and suites use the same scheduling default as native.
-  // A runnable child must let the engine revisit other processes' deadlines.
-  const pump = executionLimits?.pumpQuantumMs ?? WASTE_CONFIG.EXECUTION_DEFAULT_PUMP_QUANTUM_MS;
+  // Interactive Bash uses a 50ms pump slice so compute workloads yield ~20Hz;
+  // explicit test/runner executionLimits override it cleanly.
+  const pump = executionLimits?.pumpQuantumMs ?? 50;
   if (!Number.isInteger(pump) || pump < 0 || pump > WASTE_CONFIG.EXECUTION_MAX_PUMP_QUANTUM_MS ||
       !exp.waste_wast_set_pump_quantum_ms ||
       exp.waste_wast_set_pump_quantum_ms(pump) !== 0)
@@ -644,6 +676,21 @@ async function run(wasmBuf, source, probeBuf, packagedFiles, buildMtime, vfs, vf
     limitTimer = setTimeout(wakeLimit, 10);
   };
   if (Number.isFinite(duration)) limitTimer = setTimeout(wakeLimit, duration);
+  const pumpChannel = typeof MessageChannel === "function" ? new MessageChannel() : null;
+  let pumpResolve = null;
+  if (pumpChannel) {
+    pumpChannel.port1.onmessage = () => {
+      const resolve = pumpResolve;
+      pumpResolve = null;
+      if (resolve) resolve();
+    };
+  }
+  const yieldPump = pumpChannel
+    ? () => new Promise(resolve => {
+        pumpResolve = resolve;
+        pumpChannel.port2.postMessage(null);
+      })
+    : () => new Promise(resolve => setTimeout(resolve, 0));
   try {
   let yielded = directShell ? exp.waste_wast_start_shell() : exp.waste_wast_run_script(scriptPtr, scriptLength);
   flushOutput();
@@ -664,8 +711,10 @@ async function run(wasmBuf, source, probeBuf, packagedFiles, buildMtime, vfs, vf
     if (waitKind === 6) { /* EXEC_YIELD_PUMP: cooperative timeslice */
       /* Drain the event loop so any pending onmessage (notably a cancel
        * request) runs before we re-enter the engine.  No wait was published
-       * because the engine is still runnable; this is the pump handshake. */
-      await new Promise(resolve => setTimeout(resolve, 0));
+       * because the engine is still runnable; this is the pump handshake.
+       * Use an unclamped MessageChannel macrotask when available to avoid
+       * Chrome's >=4ms nested setTimeout clamping. */
+      await yieldPump();
       if (terminated) break;
       yielded = exp.waste_wast_resume();
       flushOutput();
@@ -785,6 +834,16 @@ async function run(wasmBuf, source, probeBuf, packagedFiles, buildMtime, vfs, vf
     exitStatus: exp.waste_wast_guest_exit_status?.() || 0});
   } finally {
     if (limitTimer !== null) clearTimeout(limitTimer);
+    if (pumpResolve) {
+      const resolve = pumpResolve;
+      pumpResolve = null;
+      resolve();
+    }
+    if (pumpChannel) {
+      pumpChannel.port1.onmessage = null;
+      pumpChannel.port1.close();
+      pumpChannel.port2.close();
+    }
     exp.waste_wast_free?.(scriptPtr);
   }
 }
@@ -801,11 +860,20 @@ self.onmessage = function(e) {
     }).catch(error => self.postMessage({type: "done", ok: false,
       error: error && (error.stack || error.message) || String(error)}));
   } else if (msg.type === "start") {
+    vfsStageQueue = [];
+    vfsStageDone = false;
+    vfsStageNotify = null;
     run(msg.wasmBytes, msg.source, msg.probeBytes, msg.vfsFiles || [],
-        msg.buildMtime, msg.vfs, msg.vfsPaths, msg.executionLimits, msg.suite, Boolean(msg.shell)).catch(error => {
+        msg.buildMtime, msg.vfs, msg.vfsPaths, msg.executionLimits, msg.suite, Boolean(msg.shell), Boolean(msg.vfsStream)).catch(error => {
       self.postMessage({type: "done", ok: false,
         error: error && (error.stack || error.message) || String(error)});
     });
+  } else if (msg.type === "vfs-batch") {
+    vfsStageQueue.push(msg.files || []);
+    if (vfsStageNotify) { const resolve = vfsStageNotify; vfsStageNotify = null; resolve(); }
+  } else if (msg.type === "vfs-done") {
+    vfsStageDone = true;
+    if (vfsStageNotify) { const resolve = vfsStageNotify; vfsStageNotify = null; resolve(); }
   } else if (msg.type === "input") {
     const bytes = new Uint8Array(msg.bytes);
     if (!engineReady) {
@@ -947,6 +1015,7 @@ self.onmessage = function(e) {
     if (guestSuitePending) self.postMessage({type: "guest-suite-cancel", id: guestSuitePending});
     guestSuitePending = 0;
     terminated = true;
+    if (vfsStageNotify) { const resolve = vfsStageNotify; vfsStageNotify = null; resolve(); }
     if (ioResolve) { ioResolve(); ioResolve = null; }
   }
 };

@@ -1,19 +1,23 @@
 #!/usr/bin/env node
 "use strict";
 const {config} = require("../runtime-config.cjs");
-const {treeVfs, packageVfs, stageVfs} = require("../vfs-package.cjs");
+const {treeManifest, treeVfs, packageVfs, stageVfs} = require("../vfs-package.cjs");
 // The production worker consumes exactly the native/export-probe contract.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const {createHash} = require("node:crypto");
 const {Worker} = require("node:worker_threads");
-const {readOfflinePackage} = require("../offline-html-package.cjs");
+const {readOfflinePackage, assertPackagedVfsMatchesTree} = require("../offline-html-package.cjs");
 const page = readOfflinePackage(process.argv[2]);
 const scenario = JSON.parse(fs.readFileSync(process.argv[3]));
 const screen = scenario.events.some(event => event.screen)
   ? require("../terminal-screen.cjs")(page.read("root/app/terminal/model.js")) : null;
 const manifest = JSON.parse(page.read("vfs-manifest.json"));
+const sourceRoot = process.argv[4];
+const sourceManifest = sourceRoot ? treeManifest(sourceRoot) : null;
+if (sourceManifest)
+  assertPackagedVfsMatchesTree(page, sourceRoot, () => sourceManifest);
 if (scenario.fixture === "src/vfs/usr/share/waste/launch.wast")
   assert.deepEqual(page.read("launch.wast"), fs.readFileSync(scenario.fixture));
 const vfs = packageVfs(page);
@@ -166,6 +170,7 @@ const wait = async predicate => {
     total:done.total, exitStatus:done.exitStatus,
     results:done.results,
     manifestSha256:sha256(Buffer.from(JSON.stringify(manifest))), output,
+    ...(sourceManifest ? {sourceManifestSha256:sha256(Buffer.from(JSON.stringify(sourceManifest)))} : {}),
     ...(screen ? {terminalScreens: screen.checks} : {}),
     ...(diagnosticResults ? {diagnosticResults} : {})}));
 })().catch(error => {

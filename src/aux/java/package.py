@@ -37,7 +37,7 @@ def stage(image: Path, launcher: Path, output: Path) -> None:
             if not relative.parts or relative.parts[0] not in {"lib", "conf", "legal", "release"}:
                 continue
             if source.is_symlink():
-                if source.suffix in {".a", ".symbols"} or source.name == "ct.sym":
+                if source.suffix in {".a", ".symbols"}:
                     continue
                 resolved = source.resolve(strict=True)
                 if not resolved.is_relative_to(image.parent):
@@ -47,7 +47,7 @@ def stage(image: Path, launcher: Path, output: Path) -> None:
                 continue
             if not source.is_file():
                 raise ValueError(f"JDK image contains a non-regular file: {source}")
-            if source.suffix in {".a", ".symbols"} or source.name in {"ct.sym", "src.zip"}:
+            if source.suffix in {".a", ".symbols"} or source.name == "src.zip":
                 continue
             destination = runtime / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -68,6 +68,16 @@ def stage(image: Path, launcher: Path, output: Path) -> None:
         shutil.copy2(launcher, command)
         command.chmod(0o755)
 
+        release_text = (runtime / "release").read_text() if (runtime / "release").is_file() else ""
+        has_compiler = "jdk.compiler" in release_text
+        if has_compiler:
+            javac_source = REPO / "src/aux/java/javac"
+            if not javac_source.is_file():
+                raise ValueError(f"WASTE javac launcher wrapper is missing: {javac_source}")
+            javac_command = temporary / "usr/bin/javac"
+            shutil.copy2(javac_source, javac_command)
+            javac_command.chmod(0o755)
+
         pins = json.loads((REPO / "src/aux/java/sources.json").read_text())
         profile = temporary / "usr/share/waste/java-profile.json"
         profile.parent.mkdir(parents=True, exist_ok=True)
@@ -76,6 +86,7 @@ def stage(image: Path, launcher: Path, output: Path) -> None:
             "runtime": "OpenJDK Zero 21, wasm32-unknown-waste",
             "source_revision": pins["sources"]["jdk21u"]["revision"],
             "launcher": "/usr/bin/java",
+            **({"javac": "/usr/bin/javac"} if has_compiler else {}),
             "java_home": "/usr/lib/jvm/waste-openjdk-21",
             "libc_profile": "shared-v1",
         }, indent=2) + "\n")

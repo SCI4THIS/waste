@@ -82,6 +82,9 @@ typedef struct {
     void *atomic_context;
     exec_status (*stack_check)(void *, const waste_exec_engine *, uint32_t, exec_error *);
     void *stack_context;
+    uint8_t fast_stack_bounds_valid;
+    uint32_t fast_stack_low;
+    uint32_t fast_stack_high;
     /* Libc mutation scopes defer peer threads and caught handlers, while
      * ordinary pump/cancellation/resource checks remain enabled. */
     int (*mutation_active)(void *);
@@ -260,6 +263,9 @@ struct exec_memory {
     uint8_t is_64;
     uint8_t is_shared;
     uint8_t process_virtual_memory;
+    uint8_t fast_access_mask;
+    uint64_t fast_exclude_first_page;
+    uint64_t fast_exclude_page_count;
     exec_memory_access_check access_check;
     void *access_check_context;
     exec_memory_limit_check limit_check;

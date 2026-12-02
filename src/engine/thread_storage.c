@@ -44,6 +44,8 @@ static native_thread_storage **storage_link(native_process_capsule *capsule,
  * Reaping therefore compacts metadata without allocating during teardown. */
 static void release_storage(native_process_capsule *capsule, native_thread_storage *storage) {
     exec_memory *memory = capsule->engine ? capsule->engine->memory : NULL;
+    if (capsule->engine && capsule->engine->execution_control)
+        capsule->engine->execution_control->fast_stack_bounds_valid = 0;
     uint64_t first = storage->first_page, end = first + storage->page_count;
     if (memory) {
         if (memory->atomic_control && memory->atomic_control->atomic_memory_invalidated)
@@ -242,6 +244,7 @@ int native_store_create_thread_with_storage(native_store *store, uint32_t functi
     native_thread_execution *thread = native_process_capsule_find_thread(capsule, tid);
     thread->storage = storage;
     storage->owner_tid = tid;
+    store->execution_control.fast_stack_bounds_valid = 0;
     *tid_out = tid;
     return 0;
 }
@@ -298,8 +301,14 @@ exec_status native_store_check_stack(void *context, const waste_exec_engine *eng
     native_thread_execution *thread = native_process_capsule_thread(capsule);
     (void)engine;
     if (!thread || !thread->storage) return EXEC_OK;
-    if (value >= thread->storage->stack_low && value <= thread->storage->stack_high && !(value & 15))
+    if (value >= thread->storage->stack_low && value <= thread->storage->stack_high && !(value & 15)) {
+        if (store->execution_control.stack_context == store) {
+            store->execution_control.fast_stack_low = thread->storage->stack_low;
+            store->execution_control.fast_stack_high = thread->storage->stack_high;
+            store->execution_control.fast_stack_bounds_valid = 1;
+        }
         return EXEC_OK;
+    }
     exec_status status = exec_fail(error, EXEC_ERROR_TRAP, "thread C stack bounds exceeded");
     if (error) {
         error->signal = POSIX_SIGSEGV;

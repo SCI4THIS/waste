@@ -31,8 +31,10 @@ ac_cv_func_strtoll=no
 ac_cv_func_strtoull=no
 ac_cv_func_gethostbyname=no
 ac_cv_func_getpeername=no
-# Provider exports lacking the selected public SDK declarations/layouts.
+# CPU accounting entry points exist for compatibility but return ENOSYS.
 ac_cv_func_getrusage=no
+ac_cv_func_times=no
+# Provider exports lacking the selected public SDK declarations/layouts.
 ac_cv_func_getservent=no
 ac_cv_func_imaxdiv=no
 # rename is implemented by the engine kernel.
