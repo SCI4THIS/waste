@@ -341,7 +341,22 @@ async function startShell(event) {
     };
     const transfer = [wasmBytes, inventory, ...vfsFiles.map(file => file.bytes.buffer)];
     const vfsPaths = vfsManifest.entries.map(entry => entry.path);
-    if (typeof readInstalledVfsEntry === "function") {
+    const compressedChunks = typeof g !== "undefined" ? g.compressed_chunks : null;
+    if (compressedChunks && compressedChunks.length && typeof XZAUX_URL !== "undefined") {
+      const xzauxBytes = await fetch(XZAUX_URL).then(response => {
+        if (!response.ok) throw new Error("unable to load xz-embedded");
+        return response.arrayBuffer();
+      });
+      if (worker !== shellWorker) return;
+      transfer.push(xzauxBytes);
+      const manifestEntries = vfsManifest.entries.map((entry, index) => ({
+        index, path: entry.path, role: entry.role,
+      }));
+      shellWorker.postMessage({
+        type: "start", shell: true, wasmBytes, vfsFiles, vfsPaths,
+        vfsXz: {inventory, manifestEntries, chunks: compressedChunks, xzauxBytes},
+      }, transfer);
+    } else if (typeof readInstalledVfsEntry === "function") {
       const ackPromise = waitVfsAck();
       shellWorker.postMessage({
         type: "start", shell: true, wasmBytes, vfs: {inventory, files: []},

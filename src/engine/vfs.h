@@ -30,5 +30,7 @@ int waste_vfs_set_file(waste_vfs *vfs, uint32_t index, const uint8_t *bytes, siz
 int waste_vfs_take_file(waste_vfs *vfs, uint32_t index, uint8_t *bytes, size_t length);
 int waste_vfs_ready(const waste_vfs *vfs);
 int waste_vfs_mount(struct posix_kernel *kernel, const waste_vfs *vfs);
+/* Mount entries while moving allocated file buffers into the kernel without copying. */
+int waste_vfs_mount_take(struct posix_kernel *kernel, waste_vfs *vfs);
 void waste_vfs_free(waste_vfs *vfs);
 #endif

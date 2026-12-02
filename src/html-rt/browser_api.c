@@ -1228,7 +1228,7 @@ static int browser_session_begin(void) {
                            browser_guest_monotonic_now, NULL);
     (void)native_store_bind_interpreter_paths(g_yield_context.store);
     if (g_boot_vfs.count) {
-        int rc = waste_vfs_mount(g_yield_context.store->kernel, &g_boot_vfs);
+        int rc = waste_vfs_mount_take(g_yield_context.store->kernel, &g_boot_vfs);
         waste_vfs_free(&g_boot_vfs);
         if (rc) {
             add_result(0, "(vfs)", "cannot mount installed VFS files");
@@ -1661,6 +1661,12 @@ __attribute__((export_name("waste_wast_stage_vfs_file")))
 int32_t waste_wast_stage_vfs_file(uint32_t index, uint32_t ptr, uint32_t size) {
     if (g_yield_active) return -1;
     return waste_vfs_set_file(&g_boot_vfs, index, (const uint8_t *)(uintptr_t)ptr, size);
+}
+
+__attribute__((export_name("waste_wast_stage_vfs_file_take")))
+int32_t waste_wast_stage_vfs_file_take(uint32_t index, uint32_t ptr, uint32_t size) {
+    if (g_yield_active) return -1;
+    return waste_vfs_take_file(&g_boot_vfs, index, (uint8_t *)(uintptr_t)ptr, size);
 }
 
 __attribute__((export_name("waste_wast_vfs_ready")))

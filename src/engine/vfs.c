@@ -262,3 +262,16 @@ int waste_vfs_mount(struct posix_kernel *kernel, const waste_vfs *vfs) {
     }
     return 0;
 }
+
+int waste_vfs_mount_take(struct posix_kernel *kernel, waste_vfs *vfs) {
+    if (!kernel || !waste_vfs_ready(vfs)) return -1;
+    for (uint32_t i = 0; i < vfs->count; i++) {
+        waste_vfs_entry *e = &vfs->entries[i];
+        int rc = posix_kernel_path_take_data(kernel, e->path, &e->metadata,
+                                             e->data, (size_t)e->metadata.size);
+        if (rc) return rc;
+        e->data = NULL;
+        e->ready = 0;
+    }
+    return 0;
+}

@@ -254,10 +254,11 @@ static int file_object_resize(posix_file_object *object, size_t size) {
     return 1;
 }
 
-static posix_file_object *file_object_create(const uint8_t *data,
-                                             size_t length,
-                                             const posix_path_metadata *metadata,
-                                             waste_resource_budget *resources) {
+static posix_file_object *file_object_create_common(const uint8_t *data,
+                                                    uint8_t *adopted,
+                                                    size_t length,
+                                                    const posix_path_metadata *metadata,
+                                                    waste_resource_budget *resources) {
     posix_file_object *object = calloc(1, sizeof(*object));
     if (!object) return NULL;
     object->refs = 1;
@@ -265,13 +266,32 @@ static posix_file_object *file_object_create(const uint8_t *data,
     object->metadata = *metadata;
     object->resources = resources;
     int symlink = metadata->kind == POSIX_NODE_SYMLINK;
+    if (adopted && !symlink && length > 0) {
+        if (length > WASTE_FILE_MAX_BYTES ||
+            !waste_resource_reserve(resources, WASTE_RESOURCE_FILESYSTEM, length)) {
+            free(object);
+            return NULL;
+        }
+        object->data = adopted;
+        object->data_capacity = length;
+        object->resource_bytes = length;
+        return object;
+    }
     if (length || symlink) {
         if (!file_object_resize(object, length)) { free(object); return NULL; }
         if (length) memcpy(object->data, data, length);
         if (symlink) object->data[length] = 0;
         object->data_capacity = length;
     }
+    if (adopted) free(adopted);
     return object;
+}
+
+static posix_file_object *file_object_create(const uint8_t *data,
+                                             size_t length,
+                                             const posix_path_metadata *metadata,
+                                             waste_resource_budget *resources) {
+    return file_object_create_common(data, NULL, length, metadata, resources);
 }
 
 static posix_path_metadata *node_metadata(posix_kernel_path_node *node) {
@@ -586,9 +606,10 @@ int posix_kernel_path_add(posix_kernel *kernel, const char *path,
     return posix_kernel_path_add_data(kernel, path, metadata, NULL, 0);
 }
 
-static int path_install_object(posix_kernel *kernel, const char *path,
-                                const posix_path_metadata *metadata,
-                                const uint8_t *data, size_t data_length) {
+static int path_install_object_common(posix_kernel *kernel, const char *path,
+                                      const posix_path_metadata *metadata,
+                                      const uint8_t *data, uint8_t *adopted,
+                                      size_t data_length) {
     char normalized[POSIX_PATH_NODE_NAME_MAX];
     int result = path_normalize(kernel, (const uint8_t *)path,
                                 bounded_length(path), normalized);
@@ -597,8 +618,9 @@ static int path_install_object(posix_kernel *kernel, const char *path,
     if (!node && kernel->path_node_count >= POSIX_PATH_NODE_MAX)
         return -POSIX_ENOMEM;
     posix_file_object *file = metadata->kind != POSIX_NODE_DIRECTORY ?
-        file_object_create(data, data_length, metadata, kernel->resources) : NULL;
+        file_object_create_common(data, adopted, data_length, metadata, kernel->resources) : NULL;
     if (metadata->kind != POSIX_NODE_DIRECTORY && !file) return -POSIX_ENOMEM;
+    if (metadata->kind == POSIX_NODE_DIRECTORY && adopted) free(adopted);
     if (!node) {
         node = &kernel->path_nodes[kernel->path_node_count++];
         memset(node, 0, sizeof(*node));
@@ -614,6 +636,12 @@ static int path_install_object(posix_kernel *kernel, const char *path,
     return 0;
 }
 
+static int path_install_object(posix_kernel *kernel, const char *path,
+                               const posix_path_metadata *metadata,
+                               const uint8_t *data, size_t data_length) {
+    return path_install_object_common(kernel, path, metadata, data, NULL, data_length);
+}
+
 int posix_kernel_path_add_data(posix_kernel *kernel, const char *path,
                                const posix_path_metadata *metadata,
                                const uint8_t *data, size_t data_length) {
@@ -625,6 +653,19 @@ int posix_kernel_path_add_data(posix_kernel *kernel, const char *path,
     size_t length = bounded_length(path);
     if (length == 0 || length >= POSIX_PATH_MAX) return -POSIX_EINVAL;
     return path_install_object(kernel, path, metadata, data, data_length);
+}
+
+int posix_kernel_path_take_data(posix_kernel *kernel, const char *path,
+                                const posix_path_metadata *metadata,
+                                uint8_t *data, size_t data_length) {
+    if (!kernel || !path || !metadata ||
+        posix_path_metadata_validate(metadata) < 0) return -POSIX_EINVAL;
+    if (metadata->kind != POSIX_NODE_REGULAR && data_length != 0)
+        return -POSIX_EINVAL;
+    if (data_length > 0 && !data) return -POSIX_EFAULT;
+    size_t length = bounded_length(path);
+    if (length == 0 || length >= POSIX_PATH_MAX) return -POSIX_EINVAL;
+    return path_install_object_common(kernel, path, metadata, data, data, data_length);
 }
 
 int posix_kernel_path_add_symlink(posix_kernel *kernel, const char *path,

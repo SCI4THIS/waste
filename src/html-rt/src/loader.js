@@ -180,7 +180,7 @@ function decodeBase122(strData) {
 
 /* Streaming ustar tar unpacker fed directly by xzaux.wasm output chunks,
  * avoiding any 368+ MB contiguous intermediate tar buffer allocation. */
-function createTarStreamUnpacker(onEntry) {
+function createTarStreamUnpacker(onEntry, shouldStore) {
   const headerBuf = new Uint8Array(512);
   const utf8Fatal = new TextDecoder("utf-8", {fatal: true});
   let headerPos = 0;
@@ -188,6 +188,7 @@ function createTarStreamUnpacker(onEntry) {
   let entryOffset = 0;
   let entryRemaining = 0;
   let entryName = "";
+  let skipEntry = false;
   let padRemaining = 0;
   let eof = false;
 
@@ -240,7 +241,8 @@ function createTarStreamUnpacker(onEntry) {
       return;
     }
     entryName = norm || "";
-    entryBytes = new Uint8Array(size);
+    skipEntry = !entryName || Boolean(shouldStore && !shouldStore(entryName));
+    entryBytes = skipEntry ? null : new Uint8Array(size);
     entryOffset = 0;
     entryRemaining = size;
     padRemaining = (512 - (size % 512)) % 512;
@@ -252,13 +254,14 @@ function createTarStreamUnpacker(onEntry) {
       while (pos < chunk.byteLength && !eof) {
         if (entryRemaining > 0) {
           const take = Math.min(entryRemaining, chunk.byteLength - pos);
-          entryBytes.set(chunk.subarray(pos, pos + take), entryOffset);
+          if (!skipEntry) entryBytes.set(chunk.subarray(pos, pos + take), entryOffset);
           entryOffset += take;
           entryRemaining -= take;
           pos += take;
           if (entryRemaining === 0) {
-            if (entryName) onEntry(entryName, "file", entryBytes.byteLength, entryBytes);
+            if (entryName) onEntry(entryName, "file", entryOffset, skipEntry ? null : entryBytes);
             entryBytes = null;
+            skipEntry = false;
           }
           continue;
         }
@@ -289,7 +292,7 @@ function createTarStreamUnpacker(onEntry) {
 }
 
 /* xzaux.wasm-based streaming XZ -> tar extraction over compressed chunks. */
-async function decompressArchiveStream(nextCompressedChunk, onEntry) {
+async function decompressArchiveStream(nextCompressedChunk, onEntry, shouldStore) {
   var xzUrl = (typeof XZAUX_URL !== "undefined") ? XZAUX_URL : null;
   if (!g.xzauxModule && !xzUrl) throw new Error("no XZ decompressor available");
   var xzSource = g.xzauxModule || await fetch(xzUrl).then(function(r) {
@@ -301,7 +304,7 @@ async function decompressArchiveStream(nextCompressedChunk, onEntry) {
   var chunkOffset = 0;
   var outputLength = 0;
   var memory = null;
-  var unpacker = createTarStreamUnpacker(onEntry);
+  var unpacker = createTarStreamUnpacker(onEntry, shouldStore);
 
   var imports = {env: {
     input_chunk: function(buf, buflen) {
@@ -447,9 +450,11 @@ async function boot(callback, onProgress) {
   }, function(name, type, size, entryBytes) {
     if (Object.prototype.hasOwnProperty.call(g.tar_hash, name))
       throw new Error("Unsafe or duplicate tar path");
-    g.tar_hash[name] = packageFile(entryBytes);
+    g.tar_hash[name] = entryBytes ? packageFile(entryBytes) : null;
     g.tar_meta[name] = {type: type, size: size};
     fileCount++;
+  }, function(name) {
+    return !/^(?:bin|etc|lib|tmp|usr|var|root\/test)\//.test(name);
   });
 
   g.compressed_chunks = compressedChunks;

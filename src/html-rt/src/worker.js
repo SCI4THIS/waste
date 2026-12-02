@@ -394,21 +394,33 @@ function flushPendingEvents() {
 
 /* Bytes come from the existing tar extractor (or direct staging fetches).
  * The C inventory validator owns guest metadata and content verification. */
-function stageVfsBytes(exp, bytes, call) {
+function stageVfsBytes(exp, bytes, call, take = false) {
   const view = new Uint8Array(bytes);
   const ptr = exp.waste_wast_alloc(view.length || 1);
   if (!ptr) throw new Error("Installed VFS allocation failed");
+  let taken = false;
   try {
     new Uint8Array(exp.memory.buffer, ptr, view.length).set(view);
     if (call(ptr, view.length) !== 0) throw new Error("Invalid installed VFS files or metadata");
-  } finally { exp.waste_wast_free(ptr); }
+    taken = take && view.length > 0;
+  } finally {
+    if (!taken) exp.waste_wast_free(ptr);
+  }
+}
+
+function stageVfsFile(exp, index, bytes) {
+  if (exp.waste_wast_stage_vfs_file_take && bytes.byteLength > 0) {
+    stageVfsBytes(exp, bytes, (ptr, size) => exp.waste_wast_stage_vfs_file_take(index, ptr, size), true);
+  } else {
+    stageVfsBytes(exp, bytes, (ptr, size) => exp.waste_wast_stage_vfs_file(index, ptr, size), false);
+  }
 }
 
 function stageInstalledVfs(exp, vfs) {
   stageVfsBytes(exp, vfs.inventory, exp.waste_wast_stage_vfs_inventory);
   vfs.inventory = null;
   for (const file of vfs.files) {
-    stageVfsBytes(exp, file.bytes, (ptr, size) => exp.waste_wast_stage_vfs_file(file.index, ptr, size));
+    stageVfsFile(exp, file.index, file.bytes);
     file.bytes = null;
   }
   vfs.files = null;
@@ -427,7 +439,7 @@ async function stageStreamedVfs(exp, vfs) {
     }
     const batch = vfsStageQueue.shift();
     for (const file of batch) {
-      stageVfsBytes(exp, file.bytes, (ptr, size) => exp.waste_wast_stage_vfs_file(file.index, ptr, size));
+      stageVfsFile(exp, file.index, file.bytes);
       file.bytes = null;
     }
     self.postMessage({type: "vfs-ack"});
@@ -436,7 +448,168 @@ async function stageStreamedVfs(exp, vfs) {
   if (exp.waste_wast_vfs_ready() !== 0) throw new Error("Incomplete installed VFS");
 }
 
-async function run(wasmBuf, source, probeBuf, packagedFiles, buildMtime, vfs, vfsPaths = [], executionLimits, suiteRequest, directShell = false, vfsStream = false) {
+async function stageXzVfs(exp, vfsXz) {
+  stageVfsBytes(exp, vfsXz.inventory, exp.waste_wast_stage_vfs_inventory);
+  vfsXz.inventory = null;
+  const fileIndexMap = new Map();
+  for (const entry of vfsXz.manifestEntries) {
+    if (entry.role === "file") fileIndexMap.set(entry.path.slice(1), entry.index);
+  }
+  vfsXz.manifestEntries = null;
+
+  const chunks = vfsXz.chunks;
+  const xzauxBytes = vfsXz.xzauxBytes;
+  vfsXz.chunks = null;
+  vfsXz.xzauxBytes = null;
+
+  const headerBuf = new Uint8Array(512);
+  const utf8Fatal = new TextDecoder("utf-8", {fatal: true});
+  let headerPos = 0, entryPtr = 0, entrySize = 0, entryOffset = 0;
+  let entryRemaining = 0, entryIndex = -1, padRemaining = 0, eof = false;
+
+  const readString = (offset, size) => {
+    const view = headerBuf.subarray(offset, offset + size);
+    const end = view.indexOf(0);
+    return utf8Fatal.decode(view.subarray(0, end < 0 ? size : end));
+  };
+  const readOctal = (offset, size) => {
+    const value = readString(offset, size).trim();
+    if (!/^[0-7]+$/.test(value)) throw new Error("Invalid tar number");
+    return parseInt(value, 8);
+  };
+  const parseHeader = () => {
+    const rawBase = readString(0, 100);
+    if (rawBase.length === 0) { eof = true; return; }
+    const typeCode = headerBuf[156];
+    const isDir = typeCode === 53;
+    if (!isDir && typeCode !== 0 && typeCode !== 48) throw new Error("Unsupported tar entry type");
+    const size = readOctal(124, 12);
+    if (!Number.isSafeInteger(size)) throw new Error("Truncated tar file");
+    let checksum = 0;
+    for (let i = 0; i < 512; i++) checksum += i >= 148 && i < 156 ? 32 : headerBuf[i];
+    if (checksum !== readOctal(148, 8)) throw new Error("Invalid tar checksum");
+    const prefix = readString(345, 155);
+    const fullName = (prefix ? prefix + "/" + rawBase : rawBase).replace(/^\.\//, "");
+    if (isDir) {
+      if (size > 0) padRemaining = Math.ceil(size / 512) * 512;
+      return;
+    }
+    const mapped = fileIndexMap.has(fullName) ? fileIndexMap.get(fullName) : -1;
+    if (size === 0) {
+      if (mapped >= 0) {
+        const ptr = exp.waste_wast_alloc(1);
+        if (!ptr) throw new Error("Installed VFS allocation failed");
+        try {
+          if (exp.waste_wast_stage_vfs_file(mapped, ptr, 0) !== 0)
+            throw new Error("Invalid installed VFS files or metadata");
+        } finally {
+          exp.waste_wast_free(ptr);
+        }
+      }
+      return;
+    }
+    entryIndex = mapped;
+    entrySize = size;
+    entryOffset = 0;
+    entryRemaining = size;
+    padRemaining = (512 - (size % 512)) % 512;
+    if (entryIndex >= 0) {
+      entryPtr = exp.waste_wast_alloc(size);
+      if (!entryPtr) throw new Error("Installed VFS allocation failed");
+    } else {
+      entryPtr = 0;
+    }
+  };
+  const pushTarChunk = chunk => {
+    let pos = 0;
+    while (pos < chunk.byteLength && !eof) {
+      if (entryRemaining > 0) {
+        const take = Math.min(entryRemaining, chunk.byteLength - pos);
+        if (entryPtr) {
+          new Uint8Array(exp.memory.buffer, entryPtr + entryOffset, take).set(
+            chunk.subarray(pos, pos + take));
+        }
+        entryOffset += take;
+        entryRemaining -= take;
+        pos += take;
+        if (entryRemaining === 0 && entryPtr) {
+          const ptr = entryPtr;
+          const idx = entryIndex;
+          const sz = entrySize;
+          entryPtr = 0;
+          if (exp.waste_wast_stage_vfs_file_take) {
+            if (exp.waste_wast_stage_vfs_file_take(idx, ptr, sz) !== 0) {
+              exp.waste_wast_free(ptr);
+              throw new Error("Invalid installed VFS files or metadata");
+            }
+          } else {
+            try {
+              if (exp.waste_wast_stage_vfs_file(idx, ptr, sz) !== 0)
+                throw new Error("Invalid installed VFS files or metadata");
+            } finally {
+              exp.waste_wast_free(ptr);
+            }
+          }
+        }
+        continue;
+      }
+      if (padRemaining > 0) {
+        const skip = Math.min(padRemaining, chunk.byteLength - pos);
+        padRemaining -= skip;
+        pos += skip;
+        continue;
+      }
+      const need = 512 - headerPos;
+      const take = Math.min(need, chunk.byteLength - pos);
+      headerBuf.set(chunk.subarray(pos, pos + take), headerPos);
+      headerPos += take;
+      pos += take;
+      if (headerPos === 512) {
+        headerPos = 0;
+        parseHeader();
+      }
+    }
+  };
+
+  let chunkIdx = 0, curChunk = null, chunkOffset = 0, xzMemory = null;
+  const {instance} = await WebAssembly.instantiate(xzauxBytes, {env: {
+    input_chunk(buf, buflen) {
+      while (true) {
+        if (!curChunk || chunkOffset >= curChunk.length) {
+          curChunk = chunkIdx < chunks.length ? chunks[chunkIdx] : null;
+          if (chunkIdx < chunks.length) chunks[chunkIdx++] = null;
+          chunkOffset = 0;
+          if (!curChunk) return 0;
+        }
+        const remaining = curChunk.length - chunkOffset;
+        if (remaining > 0) {
+          const n = Math.min(remaining, buflen);
+          new Uint8Array(xzMemory.buffer, buf, n).set(curChunk.subarray(chunkOffset, chunkOffset + n));
+          chunkOffset += n;
+          return n;
+        }
+      }
+    },
+    output_chunk(buf, buflen) {
+      pushTarChunk(new Uint8Array(xzMemory.buffer, buf, buflen));
+    },
+  }});
+  xzMemory = instance.exports.memory;
+  try {
+    const status = instance.exports.xzaux_wasm_main();
+    if (status !== 0) throw new Error("XZ decompression failed (code " + status + ")");
+    if (entryRemaining > 0 || padRemaining > 0) throw new Error("Truncated tar file");
+    for (let i = 0; i < headerPos; i++) {
+      if (headerBuf[i] !== 0) throw new Error("Truncated tar file");
+    }
+  } finally {
+    if (entryPtr) { exp.waste_wast_free(entryPtr); entryPtr = 0; }
+  }
+  if (terminated) return;
+  if (exp.waste_wast_vfs_ready() !== 0) throw new Error("Incomplete installed VFS");
+}
+
+async function run(wasmBuf, source, probeBuf, packagedFiles, buildMtime, vfs, vfsPaths = [], executionLimits, suiteRequest, directShell = false, vfsStream = false, vfsXz = null) {
   const wasmBytes = new Uint8Array(wasmBuf);
   const hostFloat = (ptr, length, asF32) => {
     const bytes = new Uint8Array(engineMemory.buffer, ptr, length);
@@ -473,7 +646,11 @@ async function run(wasmBuf, source, probeBuf, packagedFiles, buildMtime, vfs, vf
     exp.waste_wast_enable_test_suite?.();
     exp.waste_wast_enable_render_test?.();
   }
-  if (vfsStream) {
+  if (vfsXz) {
+    await stageXzVfs(exp, vfsXz);
+    vfsXz = null;
+    if (terminated) return;
+  } else if (vfsStream) {
     await stageStreamedVfs(exp, vfs);
     if (terminated) return;
   } else if (vfs) stageInstalledVfs(exp, vfs);
@@ -862,7 +1039,7 @@ self.onmessage = function(e) {
     vfsStageDone = false;
     vfsStageNotify = null;
     run(msg.wasmBytes, msg.source, msg.probeBytes, msg.vfsFiles || [],
-        msg.buildMtime, msg.vfs, msg.vfsPaths, msg.executionLimits, msg.suite, Boolean(msg.shell), Boolean(msg.vfsStream)).catch(error => {
+        msg.buildMtime, msg.vfs, msg.vfsPaths, msg.executionLimits, msg.suite, Boolean(msg.shell), Boolean(msg.vfsStream), msg.vfsXz || null).catch(error => {
       self.postMessage({type: "done", ok: false,
         error: error && (error.stack || error.message) || String(error)});
     });

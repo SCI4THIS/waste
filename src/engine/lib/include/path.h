@@ -144,6 +144,9 @@ int posix_kernel_path_add(struct posix_kernel *kernel, const char *path,
 int posix_kernel_path_add_data(struct posix_kernel *kernel, const char *path,
                                const posix_path_metadata *metadata,
                                const uint8_t *data, size_t length);
+int posix_kernel_path_take_data(struct posix_kernel *kernel, const char *path,
+                                const posix_path_metadata *metadata,
+                                uint8_t *data, size_t length);
 int posix_kernel_path_add_symlink(struct posix_kernel *kernel, const char *path,
                                   const posix_path_metadata *metadata,
                                   const char *target);
