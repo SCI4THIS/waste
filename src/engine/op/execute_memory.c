@@ -68,6 +68,7 @@ static exec_status detach_memory_page(exec_memory *memory, uint64_t page,
     memcpy(copy->bytes, old->bytes, EXEC_PAGE_SIZE);
     exec_memory_page_release(old);
     memory->page_data[page] = copy;
+    exec_memory_invalidate_fast_cache(memory);
     return EXEC_OK;
 }
 
@@ -264,6 +265,7 @@ exec_status exec_memory_prepare_write(exec_memory *memory, uint64_t offset,
             if (!memory->page_data[page])
                 return exec_fail(error, EXEC_ERROR_RESOURCE,
                                  "memory page allocation failed");
+            exec_memory_invalidate_fast_cache(memory);
         }
         status = detach_memory_page(memory, page, error);
         if (status != EXEC_OK) return status;
@@ -303,6 +305,7 @@ exec_status exec_memory_write(exec_memory *memory, uint64_t offset,
                 if (!memory->page_data[page])
                     return exec_fail(error, EXEC_ERROR_RESOURCE,
                                      "memory page allocation failed");
+                exec_memory_invalidate_fast_cache(memory);
             }
             if (detach_memory_page(memory, page, error) != EXEC_OK)
                 return error->status;
@@ -386,6 +389,7 @@ exec_status exec_memory_fill(exec_memory *memory, uint64_t offset,
             if (!memory->page_data[page])
                 return exec_fail(error, EXEC_ERROR_RESOURCE,
                                  "memory page allocation failed");
+            exec_memory_invalidate_fast_cache(memory);
         }
         if (detach_memory_page(memory, page, error) != EXEC_OK)
             return error->status;
@@ -411,6 +415,7 @@ void exec_memory_release(exec_memory *memory) {
     memory->mappings = NULL;
     memory->mapping_count = 0;
     memory->mapping_capacity = 0;
+    exec_memory_invalidate_fast_cache(memory);
 }
 
 exec_status exec_memory_resize_pages(exec_memory *memory, uint64_t pages,
@@ -490,6 +495,7 @@ exec_status exec_memory_resize_pages(exec_memory *memory, uint64_t pages,
     memory->page_protection = protection;
     memory->pages = pages;
     memory->linear_pages = pages;
+    exec_memory_invalidate_fast_cache(memory);
     return EXEC_OK;
 }
 
@@ -526,6 +532,7 @@ exec_status exec_memory_reserve_virtual_pages(exec_memory *memory,
     memory->page_data = grown;
     memory->page_protection = protection;
     memory->pages = pages;
+    exec_memory_invalidate_fast_cache(memory);
     return EXEC_OK;
 }
 
@@ -536,6 +543,7 @@ exec_status exec_memory_promote_linear_pages(exec_memory *memory,
         return exec_fail(error, EXEC_ERROR_TRAP,
                          "linear memory promotion is invalid");
     memory->linear_pages = pages;
+    exec_memory_invalidate_fast_cache(memory);
     return EXEC_OK;
 }
 
@@ -643,6 +651,8 @@ exec_status exec_memory_share_pages(exec_memory *destination,
         destination->page_data[destination_first + i] = pages[i];
     }
     invalidate_mapping_interests(destination, destination_first, page_count);
+    exec_memory_invalidate_fast_cache(destination);
+    if (source != destination) exec_memory_invalidate_fast_cache(source);
     free(pages);
     return EXEC_OK;
 mapping_fail:
@@ -665,6 +675,7 @@ exec_status exec_memory_bind_shared_page(exec_memory *memory,
         invalidate_mapping_interests(memory, page_index, 1);
     exec_memory_page_release(memory->page_data[page_index]);
     memory->page_data[page_index] = page;
+    exec_memory_invalidate_fast_cache(memory);
     return EXEC_OK;
 }
 
@@ -749,6 +760,7 @@ exec_status exec_memory_unmap_pages(exec_memory *memory, uint64_t first_page,
     memory->mappings = replacement;
     memory->mapping_count = replacement_count;
     memory->mapping_capacity = replacement_count;
+    exec_memory_invalidate_fast_cache(memory);
     return EXEC_OK;
 }
 
@@ -873,6 +885,7 @@ static exec_status memory_map_backing_pages(exec_memory *memory, uint64_t first_
     memory->mappings = replacement;
     memory->mapping_count = replacement_count;
     memory->mapping_capacity = replacement_count;
+    exec_memory_invalidate_fast_cache(memory);
     return EXEC_OK;
 }
 
@@ -961,6 +974,7 @@ exec_status exec_memory_set_protection(exec_memory *memory, uint64_t first_page,
     free(memory->mappings);
     memory->mappings = replacement;
     memory->mapping_count = replacement_count;
+    exec_memory_invalidate_fast_cache(memory);
     return EXEC_OK;
 }
 

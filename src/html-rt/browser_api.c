@@ -148,13 +148,20 @@ static exec_stop_reason g_execution_stop;
  * wall-clock nanoseconds of guest execution so the worker can drain its
  * event loop and process external cancel messages. */
 static uint32_t g_pump_quantum_ms;
+static uint64_t g_pump_clock_cached_ns;
+static uint32_t g_pump_clock_skip;
 static uint64_t browser_pump_clock_now(void *opaque) {
     (void)opaque;
     if (g_poll_clock_cached) {
         g_poll_clock_cached = 0;
+        g_pump_clock_cached_ns = g_execution_last_ns;
+        g_pump_clock_skip = 0;
         return g_execution_last_ns;
     }
-    return waste_browser_realtime_now(NULL);
+    if (g_pump_clock_cached_ns && (++g_pump_clock_skip & 7u) != 0u)
+        return g_pump_clock_cached_ns;
+    g_pump_clock_cached_ns = waste_browser_realtime_now(NULL);
+    return g_pump_clock_cached_ns;
 }
 /* Scripted deterministic clocks for host-independent guest tests.  The browser
  * execution-policy clock keeps real time; only the kernel-visible realtime and
@@ -1207,6 +1214,8 @@ static int browser_session_begin(void) {
             browser_pump_clock_now;
         g_yield_context.store->execution_control.pump_clock_context = NULL;
         g_yield_context.store->execution_control.last_pump_ns = 0;
+        g_pump_clock_cached_ns = 0;
+        g_pump_clock_skip = 0;
     }
     wast_process_handler_init(&g_yield_context.handler, g_yield_context.store,
                                browser_handler_result, NULL);

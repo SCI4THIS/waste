@@ -61,6 +61,7 @@ static void release_storage(native_process_capsule *capsule, native_thread_stora
             memory->page_data[page] = NULL;
             memory->page_protection[page] = 0;
         }
+        exec_memory_invalidate_fast_cache(memory);
         uint32_t count = 0;
         for (uint32_t i = 0; i < memory->mapping_count; i++) {
             exec_memory_mapping old = memory->mappings[i];
@@ -196,6 +197,7 @@ int native_store_prepare_thread_storage(native_store *store, uint32_t stack_byte
     memory->pages = pages;
     memory->mapping_count = mapping_count;
     memory->mapping_capacity = mapping_count;
+    exec_memory_invalidate_fast_cache(memory);
     free(capsule->regions);
     capsule->regions = regions;
     capsule->region_count++;

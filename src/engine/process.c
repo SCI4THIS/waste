@@ -197,6 +197,7 @@ void native_process_sync_memory_access_flags(native_process_capsule *capsule) {
         memory->fast_access_mask = 0;
         memory->fast_exclude_first_page = 0;
         memory->fast_exclude_page_count = 0;
+        exec_memory_invalidate_fast_cache(memory);
         return;
     }
     uint64_t first_page = UINT64_MAX;
@@ -227,6 +228,7 @@ void native_process_sync_memory_access_flags(native_process_capsule *capsule) {
         }
     }
     memory->fast_access_mask = mask;
+    exec_memory_invalidate_fast_cache(memory);
 }
 
 int native_store_complete_process_handler(native_store *store,
@@ -2179,6 +2181,7 @@ int native_process_capsule_clone(native_process_capsule *destination,
             destination->engine->memory->limit_check =
                 native_process_check_memory_limit;
             destination->engine->memory->limit_check_context = destination;
+            exec_memory_invalidate_fast_cache(destination->engine->memory);
         }
     }
     destination->initial_thread.root_func_idx = calling_thread->root_func_idx;

@@ -157,6 +157,7 @@ exec_status native_store_initialize_library_tls(native_store *store, waste_exec_
     memory->fast_access_mask = 0;
     memory->access_check = library_tls_access;
     memory->access_check_context = &guard;
+    exec_memory_invalidate_fast_cache(memory);
     selected->storage = scratch;
     store->execution_control.fast_stack_bounds_valid = 0;
     store->execution_control.pump_quantum_ns = 0;
@@ -185,6 +186,7 @@ exec_status native_store_initialize_library_tls(native_store *store, waste_exec_
     init.global->value.i32 = (int32_t)original_tls;
     memory->access_check = guard.previous;
     memory->access_check_context = guard.context;
+    exec_memory_invalidate_fast_cache(memory);
     native_process_sync_memory_access_flags(capsule);
     (void)native_store_release_thread_storage(store, scratch);
     if (status == EXEC_OK)

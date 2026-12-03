@@ -270,6 +270,8 @@ struct exec_memory {
     void *access_check_context;
     exec_memory_limit_check limit_check;
     void *limit_check_context;
+    uint64_t fast_byte_limit;
+    uint64_t fast_cache_epoch;
 };
 
 /* A single slot in a table: tracks the owning engine and its local function index.

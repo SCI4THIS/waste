@@ -48,8 +48,8 @@ void exec_evaluator_state_destroy(exec_evaluator_state *state) {
         free(state->jump_snapshots[i].locals);
     free(state->jump_snapshots);
     free(state->fast_slots);
-    free(state->fast_controls);
     free(state->fast_frames);
+    free(state->fast_mem_tlb);
     free(state->validate_scratch);
     memset(state, 0, sizeof(*state));
 }
@@ -287,7 +287,6 @@ exec_status exec_continuation_restore(exec_continuation *continuation,
     engine->evaluator.jump_snapshot_count = continuation->jump_snapshot_count;
     engine->evaluator.jump_snapshot_capacity = continuation->jump_snapshot_count;
     engine->evaluator.fast_slot_top = 0;
-    engine->evaluator.fast_control_top = 0;
     return EXEC_OK;
 }
 
@@ -1837,22 +1836,6 @@ static int exec_fast_grow_slots(exec_evaluator_state *ev, uint32_t needed) {
     return 1;
 }
 
-static int exec_fast_grow_controls(exec_evaluator_state *ev, uint32_t needed) {
-    if (ev->fast_control_capacity >= needed) return 1;
-    uint32_t cap = ev->fast_control_capacity ? ev->fast_control_capacity : 512u;
-    while (cap < needed) {
-        if (cap > UINT32_MAX / 2u) { cap = needed; break; }
-        cap *= 2u;
-    }
-    if (cap < needed) return 0;
-    exec_control *next = (exec_control *)realloc(
-        ev->fast_controls, (size_t)cap * sizeof(*next));
-    if (!next) return 0;
-    ev->fast_controls = next;
-    ev->fast_control_capacity = cap;
-    return 1;
-}
-
 static exec_status exec_fast_depth_exhausted(waste_exec_engine *eng,
                                              uint32_t base_depth, int cur_idx,
                                              uint32_t callee_func_idx,
@@ -1908,13 +1891,12 @@ static exec_status exec_fast_sync_to_evaluator(waste_exec_engine *eng,
                                                uint32_t leaf_pc,
                                                int mark_yield,
                                                exec_error *err) {
-    const exec_fast_frame *frames = eng->evaluator.fast_frames;
+    exec_fast_frame *frames = eng->evaluator.fast_frames;
     const uint64_t *slots = eng->evaluator.fast_slots;
-    const exec_control *fcontrols = eng->evaluator.fast_controls;
 
     for (int fi = 0; fi <= top_idx; fi++) {
         uint32_t d = base_depth + (uint32_t)fi;
-        const exec_fast_frame *f = &frames[d];
+        exec_fast_frame *f = &frames[d];
         const exec_func *func = &eng->funcs[f->defined_index];
         const exec_func_type *sig = &eng->types[func->type_index];
         uint32_t storage = f->local_total ? f->local_total : 1u;
@@ -1932,16 +1914,17 @@ static exec_status exec_fast_sync_to_evaluator(waste_exec_engine *eng,
             dst_locs[li] = exec_fast_to_value(func->locals[i], slots[f->locals_base + li]);
         }
 
-        if (f->control_top > 0) {
-            memcpy(eng->evaluator.control_frames[d], &fcontrols[f->control_base],
-                   (size_t)f->control_top * sizeof(exec_control));
-        }
+        uint32_t pc_for_types = (fi < top_idx) ? f->pc : leaf_pc;
+        int ctop = 0;
+        if (!exec_fast_analyze_controls(eng, func, pc_for_types, NULL, NULL, 0u,
+                                        eng->evaluator.control_frames[d], &ctop))
+            return exec_fail(err, EXEC_ERROR_TRAP, "control stack rebuild failed");
+        f->control_top = ctop;
 
         uint32_t op_top = (fi < top_idx) ?
             (frames[d + 1u].locals_base - f->stack_base) : leaf_sp_rel;
         if (op_top > EXEC_MAX_STACK)
             return exec_fail(err, EXEC_ERROR_TRAP, "operand stack overflow on yield sync");
-        uint32_t pc_for_types = (fi < top_idx) ? f->pc : leaf_pc;
         exec_stack *dst_stack = eng->evaluator.operand_frames[d];
         dst_stack->top = (int)op_top;
         for (uint32_t i = 0; i < op_top; i++)
@@ -1951,7 +1934,7 @@ static exec_status exec_fast_sync_to_evaluator(waste_exec_engine *eng,
             eng->evaluator.yield_frames[d].valid = 1;
             eng->evaluator.yield_frames[d].func_idx = f->func_idx;
             eng->evaluator.yield_frames[d].pc = pc_for_types;
-            eng->evaluator.yield_frames[d].control_top = f->control_top;
+            eng->evaluator.yield_frames[d].control_top = ctop;
         }
     }
     return EXEC_OK;
@@ -1962,7 +1945,6 @@ static exec_status exec_fast_load_yielded(waste_exec_engine *eng,
                                           const exec_func *func,
                                           exec_fast_frame *out_frame,
                                           uint32_t slots_base,
-                                          uint32_t ctrl_base,
                                           uint32_t *sp_rel_out,
                                           exec_error *err) {
     exec_yield_frame yf = eng->evaluator.yield_frames[depth];
@@ -1970,9 +1952,7 @@ static exec_status exec_fast_load_yielded(waste_exec_engine *eng,
     const exec_func_type *sig = &eng->types[func->type_index];
     uint32_t local_total = (uint32_t)sig->param_count + func->local_count;
     uint32_t need_slots = slots_base + local_total + func->max_stack + 4u;
-    uint32_t need_ctrl = ctrl_base + (func->max_control ? func->max_control : 1u);
-    if (!exec_fast_grow_slots(&eng->evaluator, need_slots) ||
-        !exec_fast_grow_controls(&eng->evaluator, need_ctrl))
+    if (!exec_fast_grow_slots(&eng->evaluator, need_slots))
         return exec_fail(err, EXEC_ERROR_RESOURCE, "fast frame growth failed");
 
     const wasm_value *src_locs = eng->evaluator.local_frames[depth];
@@ -1988,24 +1968,14 @@ static exec_status exec_fast_load_yielded(waste_exec_engine *eng,
     for (int i = 0; i < op_top; i++)
         dst_op[i] = exec_value_to_fast(&src_stack->vals[i]);
 
-    int ctop = yf.control_top;
-    if (ctop > 0 && eng->evaluator.control_frames[depth]) {
-        if ((uint32_t)ctop > func->max_control)
-            return exec_fail(err, EXEC_ERROR_TRAP, "resumed control stack overflow");
-        memcpy(&eng->evaluator.fast_controls[ctrl_base],
-               eng->evaluator.control_frames[depth],
-               (size_t)ctop * sizeof(exec_control));
-    }
-
     out_frame->func_idx = yf.func_idx;
     out_frame->defined_index = yf.func_idx - eng->import_func_count;
     out_frame->pc = yf.pc;
     out_frame->seg_start = yf.pc;
     out_frame->locals_base = slots_base;
     out_frame->stack_base = slots_base + local_total;
-    out_frame->control_base = ctrl_base;
     out_frame->local_total = (uint16_t)local_total;
-    out_frame->control_top = ctop;
+    out_frame->control_top = yf.control_top;
     out_frame->frame_generation = eng->evaluator.frame_generations[depth];
     *sp_rel_out = (uint32_t)op_top;
     return EXEC_OK;
@@ -2060,9 +2030,6 @@ static exec_status exec_fast_unwind_longjmp(waste_exec_engine *eng,
             for (uint32_t i = 0; i < op_top; i++)
                 eng->evaluator.fast_slots[f->stack_base + i] =
                     exec_value_to_fast(&ctx.operand_stack->vals[i]);
-            if (tmp_ctop > 0)
-                memcpy(&eng->evaluator.fast_controls[f->control_base],
-                       ctx.controls, (size_t)tmp_ctop * sizeof(exec_control));
             f->control_top = tmp_ctop;
             *restored_idx_out = fi;
             *restored_pc_out = tmp_pc + 1u;
@@ -2098,8 +2065,6 @@ static exec_status exec_fast_handle_safepoint(waste_exec_engine *eng,
             const exec_func *cur_func = &eng->funcs[f->defined_index];
             eng->evaluator.active_call_depth = base_depth + (uint32_t)cur_idx + 1u;
             eng->evaluator.fast_slot_top = f->stack_base + cur_func->max_stack + 4u;
-            eng->evaluator.fast_control_top =
-                f->control_base + (cur_func->max_control ? cur_func->max_control : 1u);
             stop = control->signal_deliver(control->signal_context, eng, err);
             if (stop == EXEC_ERROR_LONGJMP) {
                 int r_idx = -1;
@@ -2213,16 +2178,13 @@ static EXEC_NOINLINE exec_status exec_fast_trap_unreachable(
 
 static EXEC_NOINLINE exec_status exec_fast_grow_call_buffers(
         exec_evaluator_state *ev, uint32_t next_depth,
-        uint32_t need_slots, uint32_t need_ctrl, exec_error *err) {
+        uint32_t need_slots, exec_error *err) {
     if (ev->fast_frame_capacity <= next_depth &&
         !exec_fast_grow_frames(ev, next_depth + 1u))
         return exec_fail(err, EXEC_ERROR_RESOURCE, "fast frame alloc failed");
     if (ev->fast_slot_capacity < need_slots &&
         !exec_fast_grow_slots(ev, need_slots))
         return exec_fail(err, EXEC_ERROR_RESOURCE, "fast stack alloc failed");
-    if (ev->fast_control_capacity < need_ctrl &&
-        !exec_fast_grow_controls(ev, need_ctrl))
-        return exec_fail(err, EXEC_ERROR_RESOURCE, "fast control alloc failed");
     return EXEC_OK;
 }
 
@@ -2291,9 +2253,110 @@ EXEC_ALWAYS_INLINE int exec_fast_resolve_linear_page(
     return 0;
 }
 
-EXEC_ALWAYS_INLINE exec_status exec_fast_load_val(
-        exec_memory *memory, uint64_t base_raw, uint64_t offset,
+static const uint8_t exec_fast_zero_page[EXEC_PAGE_SIZE];
+
+static EXEC_NOINLINE exec_status exec_fast_load_tlb_miss(
+        exec_memory *memory, exec_fast_mem_tlb_entry *tlb,
+        uint64_t base_raw, uint64_t offset,
         uint32_t width, uint32_t kind_flags, uint64_t *out, exec_error *err) {
+    exec_memory_refresh_fast_cache(memory);
+    uint64_t page = 0;
+    size_t in_page = 0;
+    if (tlb && exec_fast_resolve_linear_page(
+            memory, base_raw, offset, width, EXEC_MEMORY_PROT_READ, &page, &in_page)) {
+        const exec_memory_page *pg = memory->page_data[page];
+        const uint8_t *rptr = pg ? pg->bytes : exec_fast_zero_page;
+        if (memory->fast_byte_limit && page < (UINT64_C(1) << 17)) {
+            exec_fast_mem_tlb_entry *entry = &tlb[page & EXEC_FAST_MEM_TLB_MASK];
+            entry->rtag = (memory->fast_cache_epoch << 17) | page;
+            entry->rptr = rptr;
+        }
+        uint64_t bits = exec_read_le_bytes(rptr + in_page, width);
+        if (kind_flags & 1u) {
+            if (width == 1u) bits = (uint64_t)(int64_t)(int8_t)(uint8_t)bits;
+            else if (width == 2u) bits = (uint64_t)(int64_t)(int16_t)(uint16_t)bits;
+            else if (width == 4u) bits = (uint64_t)(int64_t)(int32_t)(uint32_t)bits;
+        }
+        *out = (kind_flags & 2u) ? bits : (uint64_t)(uint32_t)bits;
+        return EXEC_OK;
+    }
+    return exec_fast_load_slow(memory, base_raw, offset, width, kind_flags, out, err);
+}
+
+static EXEC_NOINLINE exec_status exec_fast_store_tlb_miss(
+        exec_memory *memory, exec_fast_mem_tlb_entry *tlb,
+        uint64_t base_raw, uint64_t offset,
+        uint64_t bits, uint32_t width, exec_error *err) {
+    exec_memory_refresh_fast_cache(memory);
+    uint64_t page = 0;
+    size_t in_page = 0;
+    if (tlb && exec_fast_resolve_linear_page(
+            memory, base_raw, offset, width, EXEC_MEMORY_PROT_WRITE, &page, &in_page)) {
+        exec_memory_page *pg = memory->page_data[page];
+        if (pg && (pg->refs <= 1u || pg->shared)) {
+            if (memory->fast_byte_limit && page < (UINT64_C(1) << 17)) {
+                exec_fast_mem_tlb_entry *entry = &tlb[page & EXEC_FAST_MEM_TLB_MASK];
+                entry->wtag = (memory->fast_cache_epoch << 17) | page;
+                entry->wpg = pg;
+            }
+            exec_write_le_bytes(pg->bytes + in_page, bits, width);
+            pg->dirty = 1u;
+            return EXEC_OK;
+        }
+    }
+    exec_status st = exec_fast_store_slow(memory, base_raw, offset, bits, width, err);
+    if (st != EXEC_OK) return st;
+    if (tlb) {
+        exec_memory_refresh_fast_cache(memory);
+        if (exec_fast_resolve_linear_page(
+                memory, base_raw, offset, width, EXEC_MEMORY_PROT_WRITE, &page, &in_page)) {
+            exec_memory_page *pg = memory->page_data[page];
+            if (pg && (pg->refs <= 1u || pg->shared) &&
+                memory->fast_byte_limit && page < (UINT64_C(1) << 17)) {
+                exec_fast_mem_tlb_entry *entry = &tlb[page & EXEC_FAST_MEM_TLB_MASK];
+                entry->wtag = (memory->fast_cache_epoch << 17) | page;
+                entry->wpg = pg;
+                if ((memory->page_protection[page] & EXEC_MEMORY_PROT_READ) ==
+                    EXEC_MEMORY_PROT_READ) {
+                    entry->rtag = (memory->fast_cache_epoch << 17) | page;
+                    entry->rptr = pg->bytes;
+                }
+            }
+        }
+    }
+    return EXEC_OK;
+}
+
+EXEC_ALWAYS_INLINE exec_status exec_fast_load_val(
+        exec_memory *memory, int is_mem0, exec_fast_mem_tlb_entry *tlb,
+        uint64_t base_raw, uint64_t offset,
+        uint32_t width, uint32_t kind_flags, uint64_t *out, exec_error *err) {
+    if (__builtin_expect(is_mem0, 1)) {
+        uint64_t limit = memory->fast_byte_limit;
+        uint64_t base_addr = (uint64_t)(uint32_t)base_raw;
+        uint64_t effective = base_addr + offset;
+        size_t in_page = (size_t)(effective & (EXEC_PAGE_SIZE - 1u));
+        uint64_t page = effective >> 16;
+        if (__builtin_expect(
+                effective >= base_addr &&
+                effective <= limit &&
+                width <= limit - effective &&
+                in_page <= EXEC_PAGE_SIZE - width, 1)) {
+            uint64_t tag = (memory->fast_cache_epoch << 17) | page;
+            exec_fast_mem_tlb_entry *entry = &tlb[page & EXEC_FAST_MEM_TLB_MASK];
+            if (__builtin_expect(entry->rtag == tag, 1)) {
+                uint64_t bits = exec_read_le_bytes(entry->rptr + in_page, width);
+                if (kind_flags & 1u) {
+                    if (width == 1u) bits = (uint64_t)(int64_t)(int8_t)(uint8_t)bits;
+                    else if (width == 2u) bits = (uint64_t)(int64_t)(int16_t)(uint16_t)bits;
+                    else if (width == 4u) bits = (uint64_t)(int64_t)(int32_t)(uint32_t)bits;
+                }
+                *out = (kind_flags & 2u) ? bits : (uint64_t)(uint32_t)bits;
+                return EXEC_OK;
+            }
+        }
+        return exec_fast_load_tlb_miss(memory, tlb, base_raw, offset, width, kind_flags, out, err);
+    }
     uint64_t page = 0;
     size_t in_page = 0;
     if (__builtin_expect(exec_fast_resolve_linear_page(
@@ -2312,8 +2375,33 @@ EXEC_ALWAYS_INLINE exec_status exec_fast_load_val(
 }
 
 EXEC_ALWAYS_INLINE exec_status exec_fast_store_val(
-        exec_memory *memory, uint64_t base_raw, uint64_t offset,
+        exec_memory *memory, int is_mem0, exec_fast_mem_tlb_entry *tlb,
+        uint64_t base_raw, uint64_t offset,
         uint64_t bits, uint32_t width, exec_error *err) {
+    if (__builtin_expect(is_mem0, 1)) {
+        uint64_t limit = memory->fast_byte_limit;
+        uint64_t base_addr = (uint64_t)(uint32_t)base_raw;
+        uint64_t effective = base_addr + offset;
+        size_t in_page = (size_t)(effective & (EXEC_PAGE_SIZE - 1u));
+        uint64_t page = effective >> 16;
+        if (__builtin_expect(
+                effective >= base_addr &&
+                effective <= limit &&
+                width <= limit - effective &&
+                in_page <= EXEC_PAGE_SIZE - width, 1)) {
+            uint64_t tag = (memory->fast_cache_epoch << 17) | page;
+            exec_fast_mem_tlb_entry *entry = &tlb[page & EXEC_FAST_MEM_TLB_MASK];
+            if (__builtin_expect(entry->wtag == tag, 1)) {
+                exec_memory_page *pg = entry->wpg;
+                if (__builtin_expect(pg->refs <= 1u || pg->shared, 1)) {
+                    exec_write_le_bytes(pg->bytes + in_page, bits, width);
+                    pg->dirty = 1u;
+                    return EXEC_OK;
+                }
+            }
+        }
+        return exec_fast_store_tlb_miss(memory, tlb, base_raw, offset, bits, width, err);
+    }
     uint64_t page = 0;
     size_t in_page = 0;
     if (__builtin_expect(exec_fast_resolve_linear_page(
@@ -2329,22 +2417,31 @@ EXEC_ALWAYS_INLINE exec_status exec_fast_store_val(
 }
 
 EXEC_ALWAYS_INLINE exec_status exec_fast_scalar_load(
-        waste_exec_engine *eng, exec_memory *mem0, const exec_fast_op *op,
-        uint64_t *sp, uint32_t width, uint32_t kind_flags, exec_error *err) {
+        waste_exec_engine *eng, exec_memory *mem0, exec_fast_mem_tlb_entry *tlb,
+        const exec_fast_op *op, uint64_t *sp, uint32_t width,
+        uint32_t kind_flags, exec_error *err) {
     exec_memory *memory = op->aux16 == 0u ? mem0 : eng->memories[op->aux16];
     uint64_t *slot = sp - 1;
-    return exec_fast_load_val(memory, *slot, op->u1, width, kind_flags, slot, err);
+    return exec_fast_load_val(
+        memory, op->aux16 == 0u && mem0 != NULL, tlb, *slot, op->u1, width, kind_flags, slot, err);
+}
+
+EXEC_ALWAYS_INLINE void exec_fast_zero_locals(uint64_t *dst, uint32_t count) {
+    if (__builtin_expect(count <= 16u, 1)) {
+        for (uint32_t i = 0; i < count; i++) dst[i] = 0u;
+    } else {
+        memset(dst, 0, (size_t)count * sizeof(uint64_t));
+    }
 }
 
 EXEC_ALWAYS_INLINE exec_status exec_fast_scalar_store(
-        waste_exec_engine *eng, exec_memory *mem0, const exec_fast_op *op,
-        uint64_t **sp_io, uint32_t width, int is_64_val, exec_error *err) {
+        waste_exec_engine *eng, exec_memory *mem0, exec_fast_mem_tlb_entry *tlb,
+        const exec_fast_op *op, uint64_t *sp, uint32_t width,
+        int is_64_val, exec_error *err) {
     exec_memory *memory = op->aux16 == 0u ? mem0 : eng->memories[op->aux16];
-    uint64_t *sp = *sp_io;
     uint64_t bits = is_64_val ? sp[-1] : (uint64_t)(uint32_t)sp[-1];
-    exec_status st = exec_fast_store_val(memory, sp[-2], op->u1, bits, width, err);
-    if (__builtin_expect(st == EXEC_OK, 1)) *sp_io = sp - 2;
-    return st;
+    return exec_fast_store_val(
+        memory, op->aux16 == 0u && mem0 != NULL, tlb, sp[-2], op->u1, bits, width, err);
 }
 
 static EXEC_NOINLINE exec_status exec_fast_fc_op(
@@ -2389,17 +2486,15 @@ static EXEC_NOINLINE exec_status exec_fast_call_external(
         waste_exec_engine *eng, waste_exec_engine *teng,
         const exec_function_import *linked_imp, uint32_t target_idx,
         const exec_func_type *ctype, uint32_t pcount,
-        uint32_t base_depth, int cur_idx, uint32_t pc, int32_t control_top,
+        uint32_t base_depth, int cur_idx, uint32_t pc,
         const uint64_t *raw_args,
         uint64_t *raw_results_out, int *rcount_out, exec_error *err) {
     exec_evaluator_state *ev = &eng->evaluator;
     exec_fast_frame *f = &ev->fast_frames[base_depth + (uint32_t)cur_idx];
     const exec_func *func = &eng->funcs[f->defined_index];
     f->pc = pc;
-    f->control_top = control_top;
     ev->active_call_depth = base_depth + (uint32_t)cur_idx + 1u;
     ev->fast_slot_top = f->stack_base + func->max_stack + 4u;
-    ev->fast_control_top = f->control_base + (func->max_control ? func->max_control : 1u);
     for (int fi = 0; fi <= cur_idx; fi++)
         ev->call_func_trace[base_depth + (uint32_t)fi] =
             ev->fast_frames[base_depth + (uint32_t)fi].func_idx;
@@ -2616,9 +2711,9 @@ static EXEC_NOINLINE exec_status exec_fast_check_stack_global(
 }
 
 #define FAST_DISPATCH_ENTRIES(E) \
-    E(0x00), E(0x01), E(0x02), E(0x03), E(0x04), E(0x05), \
+    E(0x00), E(0x01), E(unsupported), E(unsupported), E(0x04), E(0x05), \
     E(unsupported), E(unsupported), E(unsupported), E(unsupported), E(unsupported), \
-    E(0x0b), E(0x0c), E(0x0d), E(0x0e), E(0x0f), \
+    E(unsupported), E(0x0c), E(0x0d), E(0x0e), E(0x0f), \
     E(0x10), E(0x11), E(0x10), E(0x11), \
     E(unsupported), E(unsupported), E(unsupported), E(unsupported), \
     E(unsupported), E(unsupported), \
@@ -2663,7 +2758,7 @@ static EXEC_NOINLINE exec_status exec_fast_check_stack_global(
     E(0xb6), \
     E(f64_conv), E(f64_conv), E(f64_conv), E(f64_conv), \
     E(0xbb), \
-    E(0x01), E(0x01), E(0x01), E(0x01), \
+    E(reinterp), E(reinterp), E(reinterp), E(reinterp), \
     E(i32_bits), E(i32_bits), \
     E(i64_bits), E(i64_bits), E(i64_bits), \
     E(unsupported), E(unsupported), E(unsupported), E(unsupported), \
@@ -2671,11 +2766,11 @@ static EXEC_NOINLINE exec_status exec_fast_check_stack_global(
     E(unsupported), E(unsupported), E(unsupported), \
     E(unsupported), E(unsupported), E(unsupported), E(unsupported), \
     E(unsupported), E(unsupported), E(unsupported), E(unsupported), \
-    E(unsupported), E(unsupported), E(unsupported), E(unsupported), \
+    E(0xd8), E(0xd9), E(unsupported), E(unsupported), \
     E(unsupported), E(unsupported), E(unsupported), E(unsupported), \
     E(0xe0), E(0xe1), E(0xe2), E(0xe3), E(0xe4), \
     E(0xe5), E(0xe6), E(0xe7), E(0xe8), E(0xe9), E(0xea), \
-    E(unsupported), E(unsupported), E(unsupported), E(unsupported), E(unsupported), \
+    E(0xeb), E(0xec), E(0xed), E(0xee), E(0xef), \
     E(0xf0), \
     E(unsupported), E(unsupported), E(unsupported), E(unsupported), \
     E(unsupported), E(unsupported), E(unsupported), E(unsupported), \
@@ -2706,9 +2801,11 @@ static EXEC_NOINLINE exec_status exec_fast_check_stack_global(
         uint32_t _npc = (next_pc_val); \
         uint32_t _sp_rel = (uint32_t)(sp - VM(frame_stack)); \
         int _lj = 0; \
-        VM(f)->pc = _npc; VM(f)->control_top = VM(ctrl_top); \
+        int _cidx = VM(cur_idx); \
+        VM(f)->pc = _npc; \
         exec_status _sf = exec_fast_handle_safepoint( \
-            VM(eng), VM(base_depth), &VM(cur_idx), &_npc, &_sp_rel, VM(err), &_lj); \
+            VM(eng), VM(base_depth), &_cidx, &_npc, &_sp_rel, VM(err), &_lj); \
+        VM(cur_idx) = _cidx; \
         if (_sf != EXEC_OK) { FAST_GOTO_FAIL(_sf); } \
         VM(control) = VM(eng)->execution_control; \
         VM(f) = &VM(ev)->fast_frames[VM(base_depth) + (uint32_t)VM(cur_idx)]; \
@@ -2717,9 +2814,7 @@ static EXEC_NOINLINE exec_status exec_fast_check_stack_global(
         locals = VM(ev)->fast_slots + VM(f)->locals_base; \
         VM(frame_stack) = VM(ev)->fast_slots + VM(f)->stack_base; \
         sp = VM(frame_stack) + _sp_rel; \
-        VM(controls) = VM(ev)->fast_controls + VM(f)->control_base; \
         if (_lj) { \
-            VM(ctrl_top) = VM(f)->control_top; \
             VM(seg_start) = _npc; \
             FAST_JUMP(_npc); \
         } \
@@ -2727,32 +2822,19 @@ static EXEC_NOINLINE exec_status exec_fast_check_stack_global(
     } \
 } while (0)
 
-#define FAST_DO_TAKE_BRANCH do { \
-    FAST_FLUSH_SEG(VM(br_pc)); \
-    if (VM(br_depth_rel) == (uint32_t)VM(ctrl_top)) { \
-        uint16_t arity = (uint16_t)VM(eng)->types[VM(func)->type_index].result_count; \
-        sp = exec_fast_carry(VM(frame_stack), sp, 0u, arity); \
+#define FAST_TAKE_STATIC_BRANCH(cur_op, br_at_pc) do { \
+    const exec_fast_op *_bop = (cur_op); \
+    FAST_FLUSH_SEG((br_at_pc)); \
+    if (_bop->subop & EXEC_FAST_OP_BR_RETURN) { \
         FAST_GOTO_RETURN(); \
     } \
-    { \
-        int target_index = VM(ctrl_top) - 1 - (int)VM(br_depth_rel); \
-        exec_control target = VM(controls)[target_index]; \
-        sp = exec_fast_carry(VM(frame_stack), sp, target.stack_height, target.branch_arity); \
-        if (target.kind == 0x03u) { \
-            VM(ctrl_top) = target_index + 1; \
-            uint32_t next_pc = target.start_pc; \
-            VM(seg_start) = next_pc; \
-            if (next_pc <= VM(br_pc)) { \
-                FAST_SAFEPOINT(next_pc); \
-            } \
-            FAST_JUMP(next_pc); \
-        } else { \
-            VM(ctrl_top) = target_index; \
-            uint32_t next_pc = target.end_pc + 1u; \
-            VM(seg_start) = next_pc; \
-            FAST_JUMP(next_pc); \
-        } \
+    sp = exec_fast_carry(VM(frame_stack), sp, _bop->aux16, (uint16_t)_bop->u1); \
+    uint32_t _next_pc = _bop->u0; \
+    VM(seg_start) = _next_pc; \
+    if (_bop->subop & EXEC_FAST_OP_BR_BACKWARD) { \
+        FAST_SAFEPOINT(_next_pc); \
     } \
+    FAST_JUMP(_next_pc); \
 } while (0)
 
 #define FAST_DO_TAIL_ENTER do { \
@@ -2761,41 +2843,36 @@ static EXEC_NOINLINE exec_status exec_fast_check_stack_global(
     { \
         uint32_t child_total_locals = VM(tail_pcount) + VM(tail_callee)->local_count; \
         uint32_t need_slots = VM(f)->locals_base + child_total_locals + VM(tail_callee)->max_stack + 4u; \
-        uint32_t need_ctrl = VM(f)->control_base + (VM(tail_callee)->max_control ? VM(tail_callee)->max_control : 1u); \
-        if (__builtin_expect(VM(ev)->fast_slot_capacity < need_slots || \
-                             VM(ev)->fast_control_capacity < need_ctrl, 0)) { \
+        if (__builtin_expect(VM(ev)->fast_slot_capacity < need_slots, 0)) { \
             uint32_t cur_sp_rel = (uint32_t)(sp - VM(frame_stack)); \
             uint32_t args_rel = (uint32_t)(VM(tail_args_ptr) - VM(frame_stack)); \
             exec_status st = exec_fast_grow_call_buffers( \
-                VM(ev), VM(base_depth) + (uint32_t)VM(cur_idx), need_slots, need_ctrl, VM(err)); \
+                VM(ev), VM(base_depth) + (uint32_t)VM(cur_idx), need_slots, VM(err)); \
             if (st != EXEC_OK) FAST_GOTO_FAIL(st); \
             VM(f) = &VM(ev)->fast_frames[VM(base_depth) + (uint32_t)VM(cur_idx)]; \
             locals = VM(ev)->fast_slots + VM(f)->locals_base; \
             VM(frame_stack) = VM(ev)->fast_slots + VM(f)->stack_base; \
             sp = VM(frame_stack) + cur_sp_rel; \
             VM(tail_args_ptr) = VM(frame_stack) + args_rel; \
-            VM(controls) = VM(ev)->fast_controls + VM(f)->control_base; \
         } \
         memmove(locals, VM(tail_args_ptr), (size_t)VM(tail_pcount) * sizeof(uint64_t)); \
-        if (VM(tail_callee)->local_count) \
-            memset(locals + VM(tail_pcount), 0, (size_t)VM(tail_callee)->local_count * sizeof(uint64_t)); \
+        exec_fast_zero_locals(locals + VM(tail_pcount), VM(tail_callee)->local_count); \
         VM(f)->func_idx = VM(tail_target_idx); \
         VM(f)->defined_index = VM(tail_cdef); \
         VM(f)->pc = 0; \
         VM(f)->seg_start = 0; \
         VM(f)->stack_base = VM(f)->locals_base + child_total_locals; \
         VM(f)->local_total = (uint16_t)child_total_locals; \
-        VM(f)->control_top = 0; \
         VM(f)->frame_generation = ++VM(ev)->frame_generations[VM(base_depth) + (uint32_t)VM(cur_idx)]; \
         VM(func) = VM(tail_callee); \
         code = VM(func)->fast_code; \
         VM(frame_stack) = VM(ev)->fast_slots + VM(f)->stack_base; \
         sp = VM(frame_stack); \
-        VM(ctrl_top) = 0; \
         VM(seg_start) = 0; \
-        pc_ptr = code; \
-        FAST_SAFEPOINT(0u); \
-        FAST_JUMP(0u); \
+        uint32_t entry_pc = VM(func)->fast_entry_pc; \
+        pc_ptr = code + entry_pc; \
+        FAST_SAFEPOINT(entry_pc); \
+        FAST_JUMP(entry_pc); \
     } \
 } while (0)
 
@@ -2804,25 +2881,24 @@ static EXEC_NOINLINE exec_status exec_fast_check_stack_global(
     exec_status sy = exec_fast_sync_to_evaluator( \
         VM(eng), VM(base_depth), VM(cur_idx), sp_rel_cur, FAST_CUR_PC(), 1, VM(err)); \
     VM(ev)->fast_slot_top = VM(entry_slot_top); \
-    VM(ev)->fast_control_top = VM(entry_ctrl_top); \
     return sy == EXEC_OK ? EXEC_YIELD : sy; \
 } while (0)
 
 #define FAST_DO_CALL_LONGJMP do { \
     int r_idx = -1; \
     uint32_t r_pc = 0, r_sp_rel = 0; \
+    int cidx = VM(cur_idx); \
     exec_status lj = exec_fast_unwind_longjmp( \
-        VM(eng), VM(base_depth), &VM(cur_idx), VM(err), &r_idx, &r_pc, &r_sp_rel); \
+        VM(eng), VM(base_depth), &cidx, VM(err), &r_idx, &r_pc, &r_sp_rel); \
+    VM(cur_idx) = cidx; \
     if (lj != EXEC_OK) FAST_GOTO_FAIL(lj); \
     VM(cur_idx) = r_idx; \
     VM(f) = &VM(ev)->fast_frames[VM(base_depth) + (uint32_t)VM(cur_idx)]; \
     VM(func) = &VM(eng)->funcs[VM(f)->defined_index]; \
     code = VM(func)->fast_code; \
-    VM(ctrl_top) = VM(f)->control_top; \
     locals = VM(ev)->fast_slots + VM(f)->locals_base; \
     VM(frame_stack) = VM(ev)->fast_slots + VM(f)->stack_base; \
     sp = VM(frame_stack) + r_sp_rel; \
-    VM(controls) = VM(ev)->fast_controls + VM(f)->control_base; \
     VM(seg_start) = r_pc; \
     FAST_JUMP(r_pc); \
 } while (0)
@@ -2843,7 +2919,6 @@ static EXEC_NOINLINE exec_status exec_fast_check_stack_global(
             } \
             if (VM(result_count)) *VM(result_count) = rcount; \
             VM(ev)->fast_slot_top = VM(entry_slot_top); \
-            VM(ev)->fast_control_top = VM(entry_ctrl_top); \
             return EXEC_OK; \
         } \
         const uint64_t *rvals = sp - rcount; \
@@ -2858,8 +2933,6 @@ static EXEC_NOINLINE exec_status exec_fast_check_stack_global(
         locals = VM(ev)->fast_slots + VM(f)->locals_base; \
         VM(frame_stack) = caller_frame_stack; \
         sp = caller_dst + rcount; \
-        VM(controls) = VM(ev)->fast_controls + VM(f)->control_base; \
-        VM(ctrl_top) = VM(f)->control_top; \
         uint32_t next_pc = VM(f)->pc + 1u; \
         VM(seg_start) = next_pc; \
         FAST_JUMP(next_pc); \
@@ -2874,19 +2947,15 @@ typedef struct exec_fast_tc_state {
     exec_fast_frame *vm_f;
     exec_func *vm_func;
     uint64_t *vm_frame_stack;
-    exec_control *vm_controls;
+    exec_fast_mem_tlb_entry *vm_tlb;
     exec_error *vm_err;
     wasm_value *vm_results_val;
     int *vm_result_count;
     uint64_t *vm_results_raw_out;
     uint32_t vm_base_depth;
     uint32_t vm_entry_slot_top;
-    uint32_t vm_entry_ctrl_top;
     int vm_cur_idx;
-    int32_t vm_ctrl_top;
     uint32_t vm_seg_start;
-    uint32_t vm_br_pc;
-    uint32_t vm_br_depth_rel;
     exec_func *vm_tail_callee;
     uint32_t vm_tail_cdef;
     uint32_t vm_tail_target_idx;
@@ -2901,10 +2970,8 @@ static const exec_fast_tc_fn exec_fast_tc_tbl[256];
 
 static exec_status exec_fast_tc_fail(exec_fast_tc_state *vm, exec_status st) {
     vm->vm_ev->fast_slot_top = vm->vm_entry_slot_top;
-    vm->vm_ev->fast_control_top = vm->vm_entry_ctrl_top;
     return st;
 }
-static exec_status exec_fast_tc_take_branch(TC_SIG);
 static exec_status exec_fast_tc_tail_enter(TC_SIG);
 static exec_status exec_fast_tc_sync_yield(TC_SIG);
 static exec_status exec_fast_tc_call_longjmp(TC_SIG);
@@ -2915,7 +2982,6 @@ static exec_status exec_fast_tc_func_return(TC_SIG);
 #define FAST_NEXT_N(n) do { pc_ptr += (n); __attribute__((musttail)) return exec_fast_tc_tbl[pc_ptr->opcode](TC_ARGS); } while (0)
 #define FAST_JUMP(target_pc) do { pc_ptr = code + (target_pc); __attribute__((musttail)) return exec_fast_tc_tbl[pc_ptr->opcode](TC_ARGS); } while (0)
 #define FAST_GOTO_FAIL(st_expr) return exec_fast_tc_fail(vm, (st_expr))
-#define FAST_GOTO_BRANCH() __attribute__((musttail)) return exec_fast_tc_take_branch(TC_ARGS)
 #define FAST_GOTO_RETURN() __attribute__((musttail)) return exec_fast_tc_func_return(TC_ARGS)
 #define FAST_GOTO_TAIL_ENTER() __attribute__((musttail)) return exec_fast_tc_tail_enter(TC_ARGS)
 #define FAST_GOTO_YIELD() return exec_fast_tc_sync_yield(TC_ARGS)
@@ -2927,7 +2993,6 @@ static exec_status exec_fast_tc_func_return(TC_SIG);
 
 #include "exec_fast_ops.inc"
 
-static exec_status exec_fast_tc_take_branch(TC_SIG) { FAST_DO_TAKE_BRANCH; }
 static exec_status exec_fast_tc_tail_enter(TC_SIG) { FAST_DO_TAIL_ENTER; }
 static exec_status exec_fast_tc_sync_yield(TC_SIG) { (void)locals; (void)code; (void)mem0; FAST_DO_SYNC_YIELD; }
 static exec_status exec_fast_tc_call_longjmp(TC_SIG) { (void)pc_ptr; FAST_DO_CALL_LONGJMP; }
@@ -2947,7 +3012,6 @@ static const exec_fast_tc_fn exec_fast_tc_tbl[256] = {
 #undef FAST_GOTO_YIELD
 #undef FAST_GOTO_TAIL_ENTER
 #undef FAST_GOTO_RETURN
-#undef FAST_GOTO_BRANCH
 #undef FAST_GOTO_FAIL
 #undef FAST_JUMP
 #undef FAST_NEXT_N
@@ -2973,7 +3037,6 @@ static exec_status exec_fast_invoke_core(waste_exec_engine *eng,
                                          int resuming) {
     exec_evaluator_state *ev = &eng->evaluator;
     uint32_t entry_slot_top = ev->fast_slot_top;
-    uint32_t entry_ctrl_top = ev->fast_control_top;
     uint32_t defined_index = func_idx - eng->import_func_count;
     exec_func *func = &eng->funcs[defined_index];
     const exec_func_type *sig = &eng->types[func->type_index];
@@ -2986,14 +3049,12 @@ static exec_status exec_fast_invoke_core(waste_exec_engine *eng,
     exec_fast_frame *f = &ev->fast_frames[base_depth];
     uint32_t pc = 0;
     uint32_t sp_rel = 0;
-    int32_t control_top = 0;
 
     if (__builtin_expect(resuming, 0)) {
         exec_status lst = exec_fast_load_yielded(
-            eng, base_depth, func, f, entry_slot_top, entry_ctrl_top, &sp_rel, err);
+            eng, base_depth, func, f, entry_slot_top, &sp_rel, err);
         if (lst != EXEC_OK) return lst;
         pc = f->pc;
-        control_top = f->control_top;
     } else {
         if (__builtin_expect(arg_count != sig->param_count, 0))
             return exec_fail(err, EXEC_ERROR_TRAP, "argument count mismatch");
@@ -3001,11 +3062,9 @@ static exec_status exec_fast_invoke_core(waste_exec_engine *eng,
             invalidate_jump_depth(eng, base_depth);
         uint32_t local_total = (uint32_t)arg_count + func->local_count;
         uint32_t need_slots = entry_slot_top + local_total + func->max_stack + 4u;
-        uint32_t need_ctrl = entry_ctrl_top + (func->max_control ? func->max_control : 1u);
-        if (__builtin_expect(ev->fast_slot_capacity < need_slots ||
-                             ev->fast_control_capacity < need_ctrl, 0)) {
+        if (__builtin_expect(ev->fast_slot_capacity < need_slots, 0)) {
             exec_status gs = exec_fast_grow_call_buffers(
-                ev, base_depth, need_slots, need_ctrl, err);
+                ev, base_depth, need_slots, err);
             if (gs != EXEC_OK) return gs;
         }
         f = &ev->fast_frames[base_depth];
@@ -3015,15 +3074,14 @@ static exec_status exec_fast_invoke_core(waste_exec_engine *eng,
         } else {
             for (int i = 0; i < arg_count; i++) dst_locs[i] = exec_value_to_fast(&args[i]);
         }
-        if (func->local_count)
-            memset(dst_locs + arg_count, 0, (size_t)func->local_count * sizeof(uint64_t));
+        exec_fast_zero_locals(dst_locs + arg_count, func->local_count);
+        pc = func->fast_entry_pc;
         f->func_idx = func_idx;
         f->defined_index = defined_index;
         f->pc = 0;
         f->seg_start = 0;
         f->locals_base = entry_slot_top;
         f->stack_base = entry_slot_top + local_total;
-        f->control_base = entry_ctrl_top;
         f->caller_post_sp_rel = 0;
         f->local_total = (uint16_t)local_total;
         f->control_top = 0;
@@ -3035,10 +3093,21 @@ static exec_status exec_fast_invoke_core(waste_exec_engine *eng,
     uint64_t *locals = ev->fast_slots + f->locals_base;
     uint64_t *frame_stack = ev->fast_slots + f->stack_base;
     uint64_t *sp = frame_stack + sp_rel;
-    exec_control *controls = ev->fast_controls + f->control_base;
     const exec_fast_op *code = func->fast_code;
     const exec_fast_op *pc_ptr = code + (pc < func->fast_code_size ? pc : func->fast_code_size);
     exec_memory * const mem0 = eng->memory_count ? eng->memories[0] : NULL;
+    if (__builtin_expect(!ev->fast_mem_tlb, 0)) {
+        ev->fast_mem_tlb = calloc(EXEC_FAST_MEM_TLB_SIZE, sizeof(*ev->fast_mem_tlb));
+        if (!ev->fast_mem_tlb) {
+            ev->fast_slot_top = entry_slot_top;
+            return exec_fail(err, EXEC_ERROR_RESOURCE, "fast mem tlb alloc failed");
+        }
+    }
+    exec_fast_mem_tlb_entry * const tlb = ev->fast_mem_tlb;
+    if (__builtin_expect(ev->fast_mem_tlb_memory != mem0, 0)) {
+        memset(tlb, 0, EXEC_FAST_MEM_TLB_SIZE * sizeof(*tlb));
+        ev->fast_mem_tlb_memory = mem0;
+    }
     exec_execution_control *control = eng->execution_control;
 
     if (__builtin_expect(control &&
@@ -3046,12 +3115,13 @@ static exec_status exec_fast_invoke_core(waste_exec_engine *eng,
         uint32_t sp_rel_cur = (uint32_t)(sp - frame_stack);
         uint32_t npc = pc;
         int lj = 0;
-        f->pc = npc; f->control_top = control_top;
+        int cidx = cur_idx;
+        f->pc = npc;
         exec_status sf = exec_fast_handle_safepoint(
-            eng, base_depth, &cur_idx, &npc, &sp_rel_cur, err, &lj);
+            eng, base_depth, &cidx, &npc, &sp_rel_cur, err, &lj);
+        cur_idx = cidx;
         if (sf != EXEC_OK) {
             ev->fast_slot_top = entry_slot_top;
-            ev->fast_control_top = entry_ctrl_top;
             return sf;
         }
         control = eng->execution_control;
@@ -3061,16 +3131,12 @@ static exec_status exec_fast_invoke_core(waste_exec_engine *eng,
         locals = ev->fast_slots + f->locals_base;
         frame_stack = ev->fast_slots + f->stack_base;
         sp = frame_stack + sp_rel_cur;
-        controls = ev->fast_controls + f->control_base;
         if (lj) {
-            control_top = f->control_top;
             seg_start = npc;
             pc_ptr = code + npc;
         }
     }
 
-    uint32_t br_pc = 0;
-    uint32_t br_depth_rel = 0;
     exec_func *tail_callee = NULL;
     uint32_t tail_cdef = 0;
     uint32_t tail_target_idx = 0;
@@ -3085,19 +3151,15 @@ static exec_status exec_fast_invoke_core(waste_exec_engine *eng,
         .vm_f = f,
         .vm_func = func,
         .vm_frame_stack = frame_stack,
-        .vm_controls = controls,
+        .vm_tlb = tlb,
         .vm_err = err,
         .vm_results_val = results_val,
         .vm_result_count = result_count,
         .vm_results_raw_out = results_raw_out,
         .vm_base_depth = base_depth,
         .vm_entry_slot_top = entry_slot_top,
-        .vm_entry_ctrl_top = entry_ctrl_top,
         .vm_cur_idx = cur_idx,
-        .vm_ctrl_top = control_top,
         .vm_seg_start = seg_start,
-        .vm_br_pc = br_pc,
-        .vm_br_depth_rel = br_depth_rel,
         .vm_tail_callee = tail_callee,
         .vm_tail_cdef = tail_cdef,
         .vm_tail_target_idx = tail_target_idx,
@@ -3120,19 +3182,15 @@ static exec_status exec_fast_invoke_core(waste_exec_engine *eng,
 #define VM_f f
 #define VM_func func
 #define VM_frame_stack frame_stack
-#define VM_controls controls
+#define VM_tlb tlb
 #define VM_err err
 #define VM_results_val results_val
 #define VM_result_count result_count
 #define VM_results_raw_out results_raw_out
 #define VM_base_depth base_depth
 #define VM_entry_slot_top entry_slot_top
-#define VM_entry_ctrl_top entry_ctrl_top
 #define VM_cur_idx cur_idx
-#define VM_ctrl_top control_top
 #define VM_seg_start seg_start
-#define VM_br_pc br_pc
-#define VM_br_depth_rel br_depth_rel
 #define VM_tail_callee tail_callee
 #define VM_tail_cdef tail_cdef
 #define VM_tail_target_idx tail_target_idx
@@ -3141,7 +3199,6 @@ static exec_status exec_fast_invoke_core(waste_exec_engine *eng,
 #define VM(x) VM_##x
 
 #define FAST_GOTO_FAIL(st_expr) do { fail_status = (st_expr); goto fast_fail; } while (0)
-#define FAST_GOTO_BRANCH() goto fast_take_branch
 #define FAST_GOTO_RETURN() goto fast_func_return
 #define FAST_GOTO_TAIL_ENTER() goto fast_tail_enter
 #define FAST_GOTO_YIELD() goto fast_sync_yield
@@ -3179,9 +3236,6 @@ static exec_status exec_fast_invoke_core(waste_exec_engine *eng,
 #include "exec_fast_ops.inc"
     FAST_DISPATCH_END()
 
-fast_take_branch:
-    FAST_DO_TAKE_BRANCH;
-
 fast_tail_enter:
     FAST_DO_TAIL_ENTER;
 
@@ -3196,7 +3250,6 @@ fast_func_return:
 
 fast_fail:
     ev->fast_slot_top = entry_slot_top;
-    ev->fast_control_top = entry_ctrl_top;
     return fail_status;
 
 #undef FAST_JUMP
@@ -3212,7 +3265,6 @@ fast_fail:
 #undef FAST_GOTO_YIELD
 #undef FAST_GOTO_TAIL_ENTER
 #undef FAST_GOTO_RETURN
-#undef FAST_GOTO_BRANCH
 #undef FAST_GOTO_FAIL
 #undef VM
 #undef VM_tail_args_ptr
@@ -3220,19 +3272,15 @@ fast_fail:
 #undef VM_tail_target_idx
 #undef VM_tail_cdef
 #undef VM_tail_callee
-#undef VM_br_depth_rel
-#undef VM_br_pc
 #undef VM_seg_start
-#undef VM_ctrl_top
 #undef VM_cur_idx
-#undef VM_entry_ctrl_top
 #undef VM_entry_slot_top
 #undef VM_base_depth
 #undef VM_results_raw_out
 #undef VM_result_count
 #undef VM_results_val
 #undef VM_err
-#undef VM_controls
+#undef VM_tlb
 #undef VM_frame_stack
 #undef VM_func
 #undef VM_f

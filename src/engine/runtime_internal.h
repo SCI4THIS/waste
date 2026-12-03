@@ -130,20 +130,44 @@ enum {
     EXEC_FAST_CALL_LINKED = 1u << 2
 };
 
+enum {
+    EXEC_FAST_OP_BR_RETURN   = 1u << 0,
+    EXEC_FAST_OP_BR_BACKWARD = 1u << 1
+};
+
+enum {
+    EXEC_FAST_BR_BACKWARD   = 1u << 14,
+    EXEC_FAST_BR_RETURN     = 1u << 15,
+    EXEC_FAST_BR_ARITY_MASK = (1u << 14) - 1u
+};
+
+typedef struct {
+    uint32_t target_pc;
+    uint16_t stack_height;
+    uint16_t arity_and_flags; /* arity in bits 0..13; EXEC_FAST_BR_* in bits 14..15 */
+} exec_fast_branch_target;
+
 /* Internal fused/control fast opcodes placed in exec_fast_op (0xe0..0xef unused by Wasm). */
 enum {
-    EXEC_FAST_OP_LGET_I32_LOAD    = 0xe0, /* local.get u0 + i32.load mem=aux16 off=u1 (+2) */
-    EXEC_FAST_OP_LGET_I64_LOAD    = 0xe1, /* local.get u0 + i64.load mem=aux16 off=u1 (+2) */
-    EXEC_FAST_OP_LGET_CONST_ADD32 = 0xe2, /* local.get u0 + i32.const u1 + i32.add (+3) */
-    EXEC_FAST_OP_LGET_CONST_SUB32 = 0xe3, /* local.get u0 + i32.const u1 + i32.sub (+3) */
-    EXEC_FAST_OP_I32_EQZ_BR_IF    = 0xe4, /* i32.eqz + br_if u0 (+2) */
-    EXEC_FAST_OP_CONST_I32_ADD    = 0xe5, /* i32.const u0 + i32.add (+2) */
-    EXEC_FAST_OP_LGET_LGET        = 0xe6, /* local.get u0 + local.get u1 (+2) */
-    EXEC_FAST_OP_LGET_LSET        = 0xe7, /* local.get u0 + local.set u1 (+2) */
-    EXEC_FAST_OP_CONST_LSET       = 0xe8, /* i32.const u0 + local.set u1 (+2) */
-    EXEC_FAST_OP_I32_EQ_BR_IF     = 0xe9, /* i32.eq + br_if u0 (+2) */
-    EXEC_FAST_OP_I32_NE_BR_IF     = 0xea, /* i32.ne + br_if u0 (+2) */
-    EXEC_FAST_OP_FUSED_SKIP       = 0xf0  /* skipped tail slot of fused superop (trap if reached) */
+    EXEC_FAST_OP_CONST_I32_ADD_LSET    = 0xd8, /* i32.const u0 + i32.add + local.set u1 (+3) */
+    EXEC_FAST_OP_LSET_LGET             = 0xd9, /* local.set u0 + local.get u1 (+2) */
+    EXEC_FAST_OP_LGET_I32_LOAD         = 0xe0, /* local.get u0 + i32.load mem=aux16 off=u1 (+2) */
+    EXEC_FAST_OP_LGET_I64_LOAD         = 0xe1, /* local.get u0 + i64.load mem=aux16 off=u1 (+2) */
+    EXEC_FAST_OP_LGET_CONST_ADD32      = 0xe2, /* local.get u0 + i32.const u1 + i32.add (+3) */
+    EXEC_FAST_OP_LGET_CONST_SUB32      = 0xe3, /* local.get u0 + i32.const u1 + i32.sub (+3) */
+    EXEC_FAST_OP_I32_EQZ_BR_IF         = 0xe4, /* i32.eqz + br_if u0 (+2) */
+    EXEC_FAST_OP_CONST_I32_ADD         = 0xe5, /* i32.const u0 + i32.add (+2) */
+    EXEC_FAST_OP_LGET_LGET             = 0xe6, /* local.get u0 + local.get u1 (+2) */
+    EXEC_FAST_OP_LGET_LSET             = 0xe7, /* local.get u0 + local.set u1 (+2) */
+    EXEC_FAST_OP_CONST_LSET            = 0xe8, /* i32.const u0 + local.set u1 (+2) */
+    EXEC_FAST_OP_I32_EQ_BR_IF          = 0xe9, /* i32.eq + br_if u0 (+2) */
+    EXEC_FAST_OP_I32_NE_BR_IF          = 0xea, /* i32.ne + br_if u0 (+2) */
+    EXEC_FAST_OP_LGET_I32_LOAD_LTEE    = 0xeb, /* local.get u0 + i32.load off=(u32)u1 + local.tee (u32)(u1>>32) (+3) */
+    EXEC_FAST_OP_LGET_I32_LOAD_LSET    = 0xec, /* local.get u0 + i32.load off=(u32)u1 + local.set (u32)(u1>>32) (+3) */
+    EXEC_FAST_OP_LGET_I32_LOAD8_U      = 0xed, /* local.get u0 + i32.load8_u mem=aux16 off=u1 (+2) */
+    EXEC_FAST_OP_LGET_LGET_I32_STORE   = 0xee, /* local.get u0 + local.get (u1>>32) + i32.store off=(u32)u1 (+3) */
+    EXEC_FAST_OP_LGET_CONST_I32_STORE  = 0xef, /* local.get u0 + i32.const (u1>>32) + i32.store off=(u32)u1 (+3) */
+    EXEC_FAST_OP_FUSED_SKIP            = 0xf0  /* skipped tail slot of fused superop (trap if reached) */
 };
 
 typedef struct {
@@ -153,7 +177,9 @@ typedef struct {
     exec_instr *code;
     uint32_t code_size;
     exec_fast_op *fast_code;
+    exec_fast_branch_target *fast_branch_targets;
     uint32_t fast_code_size;
+    uint32_t fast_entry_pc;
     /* Owned by the shared static module until first materialization. All
      * bodies are validated at load time; decoded code is published once,
      * synchronously before entering a frame, and retained for owner lifetime. */
@@ -285,12 +311,21 @@ typedef struct {
     uint32_t seg_start;
     uint32_t locals_base;
     uint32_t stack_base;
-    uint32_t control_base;
     uint32_t caller_post_sp_rel;
     uint16_t local_total;
     int32_t control_top;
     uint64_t frame_generation;
 } exec_fast_frame;
+
+#define EXEC_FAST_MEM_TLB_SIZE 256u
+#define EXEC_FAST_MEM_TLB_MASK (EXEC_FAST_MEM_TLB_SIZE - 1u)
+
+typedef struct {
+    uint64_t rtag;
+    const uint8_t *rptr;
+    uint64_t wtag;
+    exec_memory_page *wpg;
+} exec_fast_mem_tlb_entry;
 
 /* Owned execution state for one thread in one module instance. Modules keep
  * one active state; an inactive thread can retain another without cloning
@@ -318,11 +353,10 @@ typedef struct {
     uint64_t *fast_slots;
     uint32_t fast_slot_capacity;
     uint32_t fast_slot_top;
-    exec_control *fast_controls;
-    uint32_t fast_control_capacity;
-    uint32_t fast_control_top;
     exec_fast_frame *fast_frames;
     uint32_t fast_frame_capacity;
+    exec_fast_mem_tlb_entry *fast_mem_tlb;
+    exec_memory *fast_mem_tlb_memory;
     void *validate_scratch;
     uint32_t validate_scratch_capacity;
 } exec_evaluator_state;
@@ -522,6 +556,26 @@ exec_status exec_memory_copy(exec_memory *destination, uint64_t destination_offs
 exec_status exec_memory_fill(exec_memory *memory, uint64_t offset,
                               uint8_t value, size_t length, exec_error *error);
 void exec_memory_release(exec_memory *memory);
+static inline void exec_memory_invalidate_fast_cache(exec_memory *memory) {
+    if (!memory) return;
+    memory->fast_byte_limit = 0;
+    memory->fast_cache_epoch++;
+    if (!memory->fast_cache_epoch) memory->fast_cache_epoch = 1u;
+}
+static inline void exec_memory_refresh_fast_cache(exec_memory *memory) {
+    if (!memory || memory->is_64 || !memory->page_data || !memory->page_protection) {
+        if (memory) memory->fast_byte_limit = 0;
+        return;
+    }
+    uint64_t visible_pages = memory->process_virtual_memory ?
+        memory->pages : memory->linear_pages;
+    if (visible_pages == 0u || visible_pages > 65536u) {
+        memory->fast_byte_limit = 0;
+        return;
+    }
+    if (!memory->fast_cache_epoch) memory->fast_cache_epoch = 1u;
+    memory->fast_byte_limit = visible_pages << 16;
+}
 void exec_memory_page_retain(exec_memory_page *page);
 exec_memory_page *exec_memory_page_allocate(waste_resource_budget *resources);
 void exec_memory_page_release(exec_memory_page *page);
@@ -719,6 +773,14 @@ exec_status exec_fast_atomic_slow(waste_exec_engine *engine,
                                   const exec_fast_op *op,
                                   uint64_t **sp_inout,
                                   exec_error *error);
+int exec_fast_analyze_controls(const waste_exec_engine *eng,
+                               const exec_func *func,
+                               uint32_t stop_pc,
+                               exec_fast_op *fast_out,
+                               exec_fast_branch_target *targets_out,
+                               uint32_t target_cap,
+                               exec_control *controls_out,
+                               int *control_top_out);
 exec_status exec_table_get_set(waste_exec_context *context,
                                const exec_instr *instruction,
                                exec_error *error);

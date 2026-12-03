@@ -1753,9 +1753,347 @@ static int fast_sig_is_scalar(const exec_func_type *sig) {
     return 1;
 }
 
+typedef struct {
+    uint32_t op_pc;
+    uint32_t start_pc;
+    uint32_t end_pc;
+    uint32_t else_pc;
+    uint32_t base_h;
+    uint16_t params;
+    uint16_t results;
+    uint16_t branch_arity;
+    uint8_t kind;
+    uint8_t has_else;
+    uint8_t is_func;
+    uint8_t entry_reachable;
+    uint8_t then_end_reachable;
+    uint8_t branched_to;
+} exec_fast_cf;
+
+static int fast_op_stack_effect(const waste_exec_engine *eng,
+                                const exec_instr *in,
+                                uint32_t *pop_out,
+                                uint32_t *push_out,
+                                uint8_t *terminates_out) {
+    uint32_t op = in->opcode;
+    *pop_out = 0;
+    *push_out = 0;
+    *terminates_out = 0;
+    if (op == 0x00u) {
+        *terminates_out = 1;
+        return 1;
+    }
+    if (op == 0x01u) return 1;
+    if (op == 0x0fu) {
+        *terminates_out = 1;
+        return 1;
+    }
+    if (op == 0x10u || op == 0x12u) {
+        if (in->resolved_type_index >= eng->type_count) return 0;
+        const exec_func_type *ct = &eng->types[in->resolved_type_index];
+        *pop_out = (uint32_t)ct->param_count;
+        if (op == 0x10u) *push_out = (uint32_t)ct->result_count;
+        else *terminates_out = 1;
+        return 1;
+    }
+    if (op == 0x11u || op == 0x13u) {
+        if (in->u32_imm >= eng->type_count) return 0;
+        const exec_func_type *ct = &eng->types[in->u32_imm];
+        *pop_out = 1u + (uint32_t)ct->param_count;
+        if (op == 0x11u) *push_out = (uint32_t)ct->result_count;
+        else *terminates_out = 1;
+        return 1;
+    }
+    if (op == 0x1au) { *pop_out = 1u; return 1; }
+    if (op == 0x1bu) { *pop_out = 3u; *push_out = 1u; return 1; }
+    if (op == 0x20u || op == 0x23u || op == 0x3fu || (op >= 0x41u && op <= 0x44u)) {
+        *push_out = 1u;
+        return 1;
+    }
+    if (op == 0x21u || op == 0x24u) { *pop_out = 1u; return 1; }
+    if (op == 0x22u || op == 0x40u || (op >= 0x28u && op <= 0x35u)) {
+        *pop_out = 1u; *push_out = 1u; return 1;
+    }
+    if (op >= 0x36u && op <= 0x3eu) { *pop_out = 2u; return 1; }
+    if (op == 0x45u || op == 0x50u ||
+        (op >= 0x67u && op <= 0x69u) ||
+        (op >= 0x79u && op <= 0x7bu) ||
+        (op >= 0x8bu && op <= 0x91u) ||
+        (op >= 0x99u && op <= 0x9fu) ||
+        (op >= 0xa7u && op <= 0xc4u)) {
+        *pop_out = 1u; *push_out = 1u; return 1;
+    }
+    if ((op >= 0x46u && op <= 0x4fu) ||
+        (op >= 0x51u && op <= 0x66u) ||
+        (op >= 0x6au && op <= 0x78u) ||
+        (op >= 0x7cu && op <= 0x8au) ||
+        (op >= 0x92u && op <= 0x98u) ||
+        (op >= 0xa0u && op <= 0xa6u)) {
+        *pop_out = 2u; *push_out = 1u; return 1;
+    }
+    if (op == 0xfcu) {
+        if (in->simd_op <= 7u) { *pop_out = 1u; *push_out = 1u; return 1; }
+        if (in->simd_op == 8u || in->simd_op == 10u || in->simd_op == 11u) {
+            *pop_out = 3u; return 1;
+        }
+        if (in->simd_op == 9u) return 1;
+        return 0;
+    }
+    if (op == 0xfeu) {
+        wasm_atomic_info ainfo;
+        if (!wasm_atomic_get_info(in->simd_op, &ainfo)) return 0;
+        if (ainfo.kind == WASM_ATOMIC_FENCE) return 1;
+        if (ainfo.kind == WASM_ATOMIC_LOAD) { *pop_out = 1u; *push_out = 1u; return 1; }
+        if (ainfo.kind == WASM_ATOMIC_STORE) { *pop_out = 2u; return 1; }
+        if (ainfo.kind == WASM_ATOMIC_WAIT || ainfo.kind == WASM_ATOMIC_CMPXCHG) {
+            *pop_out = 3u; *push_out = 1u; return 1;
+        }
+        *pop_out = 2u; *push_out = 1u; return 1;
+    }
+    return 0;
+}
+
+static void fast_fill_branch_meta(uint32_t pc, uint32_t code_size,
+                                  const exec_fast_cf *tgt,
+                                  uint32_t *target_pc_out,
+                                  uint16_t *stack_h_out,
+                                  uint16_t *arity_out,
+                                  uint8_t *is_return_out,
+                                  uint8_t *is_backward_out) {
+    if (tgt->is_func) {
+        *target_pc_out = code_size - 1u;
+        *stack_h_out = 0u;
+        *arity_out = tgt->branch_arity;
+        *is_return_out = 1u;
+        *is_backward_out = 0u;
+        return;
+    }
+    uint32_t raw_target = (tgt->kind == 0x03u) ? tgt->start_pc : (tgt->end_pc + 1u);
+    *target_pc_out = raw_target;
+    *stack_h_out = (uint16_t)tgt->base_h;
+    *arity_out = tgt->branch_arity;
+    *is_return_out = 0u;
+    *is_backward_out = (tgt->kind == 0x03u && raw_target <= pc) ? 1u : 0u;
+}
+
+int exec_fast_analyze_controls(const waste_exec_engine *eng,
+                               const exec_func *func,
+                               uint32_t stop_pc,
+                               exec_fast_op *fast_out,
+                               exec_fast_branch_target *targets_out,
+                               uint32_t target_cap,
+                               exec_control *controls_out,
+                               int *control_top_out) {
+    if (!eng || !func || !func->validated || !func->code || !func->code_size ||
+        func->type_index >= eng->type_count)
+        return 0;
+    const exec_func_type *sig = &eng->types[func->type_index];
+    if (sig->result_count < 0 || (uint32_t)sig->result_count > EXEC_FAST_BR_ARITY_MASK)
+        return 0;
+
+    exec_fast_cf cf_inline[64];
+    size_t cf_cap = (size_t)(func->max_control ? func->max_control : 1u) + 4u;
+    exec_fast_cf *cf = cf_inline;
+    int owns_cf = 0;
+    if (cf_cap > sizeof(cf_inline) / sizeof(cf_inline[0])) {
+        cf = (exec_fast_cf *)malloc(cf_cap * sizeof(*cf));
+        if (!cf) return 0;
+        owns_cf = 1;
+    }
+
+    int ok = 1;
+    cf[0] = (exec_fast_cf){
+        .op_pc = 0u,
+        .start_pc = 0u,
+        .end_pc = func->code_size - 1u,
+        .else_pc = 0u,
+        .base_h = 0u,
+        .params = 0u,
+        .results = (uint16_t)sig->result_count,
+        .branch_arity = (uint16_t)sig->result_count,
+        .kind = 0x02u,
+        .has_else = 0u,
+        .is_func = 1u,
+        .entry_reachable = 1u,
+        .then_end_reachable = 0u,
+        .branched_to = 0u
+    };
+    uint32_t cf_top = 1u;
+    uint32_t stack_h = 0u;
+    uint8_t reachable = 1u;
+    uint32_t t_pos = 0u;
+    uint32_t limit = (stop_pc < func->code_size) ? stop_pc : func->code_size;
+
+    for (uint32_t i = 0; i < limit; i++) {
+        const exec_instr *in = &func->code[i];
+        uint32_t op = in->opcode;
+        if (op == 0x02u || op == 0x03u || op == 0x04u) {
+            if (cf_top >= cf_cap || in->resolved_target >= func->code_size ||
+                (uint32_t)in->block_param_count > EXEC_FAST_BR_ARITY_MASK) {
+                ok = 0;
+                break;
+            }
+            if (op == 0x04u)
+                stack_h = (stack_h > 0u) ? (stack_h - 1u) : cf[cf_top - 1u].base_h;
+            uint16_t params = in->block_param_count;
+            uint16_t results = in->block_result_count;
+            uint32_t base_h = (stack_h >= params) ? (stack_h - params) : cf[cf_top - 1u].base_h;
+            if (base_h > 65535u) { ok = 0; break; }
+            cf[cf_top++] = (exec_fast_cf){
+                .op_pc = i,
+                .start_pc = i + 1u,
+                .end_pc = in->resolved_target,
+                .else_pc = 0u,
+                .base_h = base_h,
+                .params = params,
+                .results = results,
+                .branch_arity = (op == 0x03u) ? params : results,
+                .kind = (uint8_t)op,
+                .has_else = 0u,
+                .is_func = 0u,
+                .entry_reachable = reachable,
+                .then_end_reachable = 0u,
+                .branched_to = 0u
+            };
+            stack_h = base_h + params;
+            if (fast_out) {
+                if (op == 0x02u || op == 0x03u) fast_out[i].opcode = 0x01u;
+                else fast_out[i].u1 = (uint64_t)(i + 1u);
+            }
+        } else if (op == 0x05u) {
+            if (cf_top <= 1u || cf[cf_top - 1u].kind != 0x04u || cf[cf_top - 1u].has_else) {
+                ok = 0;
+                break;
+            }
+            exec_fast_cf *top = &cf[cf_top - 1u];
+            top->has_else = 1u;
+            top->else_pc = i;
+            top->then_end_reachable = reachable;
+            reachable = top->entry_reachable;
+            stack_h = top->base_h + top->params;
+            if (fast_out) fast_out[top->op_pc].u0 = i + 1u;
+        } else if (op == 0x0bu) {
+            if (cf_top == 0u) { ok = 0; break; }
+            exec_fast_cf *top = &cf[--cf_top];
+            if (top->is_func) {
+                if (fast_out) fast_out[i].opcode = 0x0fu;
+                reachable = (uint8_t)(reachable || top->branched_to);
+                stack_h = top->results;
+            } else {
+                if (fast_out) {
+                    fast_out[i].opcode = 0x01u;
+                    if (top->kind == 0x04u) {
+                        if (top->has_else) fast_out[top->else_pc].u0 = i + 1u;
+                        else fast_out[top->op_pc].u0 = i + 1u;
+                    }
+                }
+                if (top->kind == 0x04u) {
+                    reachable = top->has_else ?
+                        (uint8_t)(top->then_end_reachable || reachable || top->branched_to) :
+                        (uint8_t)(top->entry_reachable || reachable || top->branched_to);
+                } else {
+                    reachable = (uint8_t)(reachable || top->branched_to);
+                }
+                stack_h = top->base_h + top->results;
+            }
+        } else if (op == 0x0cu || op == 0x0du) {
+            uint32_t rel = in->resolved_target;
+            if (rel >= cf_top) { ok = 0; break; }
+            exec_fast_cf *tgt = &cf[cf_top - 1u - rel];
+            if (reachable && tgt->kind != 0x03u) tgt->branched_to = 1u;
+            if (fast_out) {
+                uint32_t target_pc = 0u;
+                uint16_t sh = 0u, ar = 0u;
+                uint8_t is_ret = 0u, is_bw = 0u;
+                fast_fill_branch_meta(i, func->code_size, tgt, &target_pc, &sh, &ar, &is_ret, &is_bw);
+                fast_out[i].subop = (uint8_t)((is_ret ? EXEC_FAST_OP_BR_RETURN : 0u) |
+                                              (is_bw ? EXEC_FAST_OP_BR_BACKWARD : 0u));
+                fast_out[i].aux16 = sh;
+                fast_out[i].u0 = target_pc;
+                fast_out[i].u1 = ar;
+            }
+            if (op == 0x0cu) {
+                reachable = 0u;
+                stack_h = cf[cf_top - 1u].base_h;
+            } else {
+                stack_h = (stack_h > 0u) ? (stack_h - 1u) : cf[cf_top - 1u].base_h;
+            }
+        } else if (op == 0x0eu) {
+            stack_h = (stack_h > 0u) ? (stack_h - 1u) : cf[cf_top - 1u].base_h;
+            uint32_t *depths = NULL;
+            memcpy(&depths, in->v128_imm.bytes, sizeof(depths));
+            uint32_t tbl_len = in->u32_imm;
+            uint32_t tbl_start = t_pos;
+            for (uint32_t k = 0; k <= tbl_len; k++) {
+                uint32_t rel = depths[k];
+                if (rel >= cf_top) { ok = 0; break; }
+                exec_fast_cf *tgt = &cf[cf_top - 1u - rel];
+                if (reachable && tgt->kind != 0x03u) tgt->branched_to = 1u;
+                if (fast_out && targets_out) {
+                    if (t_pos >= target_cap) { ok = 0; break; }
+                    uint32_t target_pc = 0u;
+                    uint16_t sh = 0u, ar = 0u;
+                    uint8_t is_ret = 0u, is_bw = 0u;
+                    fast_fill_branch_meta(i, func->code_size, tgt, &target_pc, &sh, &ar, &is_ret, &is_bw);
+                    targets_out[t_pos].target_pc = target_pc;
+                    targets_out[t_pos].stack_height = sh;
+                    targets_out[t_pos].arity_and_flags = (uint16_t)(
+                        (ar & EXEC_FAST_BR_ARITY_MASK) |
+                        (is_ret ? EXEC_FAST_BR_RETURN : 0u) |
+                        (is_bw ? EXEC_FAST_BR_BACKWARD : 0u));
+                    t_pos++;
+                }
+            }
+            if (!ok) break;
+            if (fast_out && targets_out) {
+                fast_out[i].u0 = tbl_len;
+                fast_out[i].u1 = (uint64_t)(uintptr_t)(targets_out + tbl_start);
+            }
+            reachable = 0u;
+            stack_h = cf[cf_top - 1u].base_h;
+        } else {
+            uint32_t pop = 0u, push = 0u;
+            uint8_t term = 0u;
+            if (!fast_op_stack_effect(eng, in, &pop, &push, &term)) {
+                ok = 0;
+                break;
+            }
+            stack_h = (stack_h >= pop) ? (stack_h - pop) : cf[cf_top - 1u].base_h;
+            stack_h += push;
+            if (term) {
+                reachable = 0u;
+                stack_h = cf[cf_top - 1u].base_h;
+            }
+        }
+    }
+
+    if (ok && controls_out && control_top_out) {
+        if (cf_top - 1u > EXEC_MAX_CONTROL) {
+            ok = 0;
+        } else {
+            for (uint32_t j = 1u; j < cf_top; j++) {
+                controls_out[j - 1u] = (exec_control){
+                    .start_pc = cf[j].start_pc,
+                    .end_pc = cf[j].end_pc,
+                    .stack_height = (uint16_t)cf[j].base_h,
+                    .branch_arity = cf[j].branch_arity,
+                    .kind = cf[j].kind,
+                    .end_arity = (uint8_t)cf[j].results
+                };
+            }
+            *control_top_out = (int)(cf_top - 1u);
+        }
+    }
+    if (ok && fast_out && cf_top != 0u) ok = 0;
+    if (owns_cf) free(cf);
+    return ok;
+}
+
 static void compile_fast_code(const waste_exec_engine *eng, exec_func *func) {
     func->fast_code = NULL;
+    func->fast_branch_targets = NULL;
     func->fast_code_size = 0;
+    func->fast_entry_pc = 0;
     func->fast_eligible = 0;
     if (!eng || !func || !func->validated || !func->code || !func->code_size ||
         func->type_index >= eng->type_count)
@@ -1768,7 +2106,10 @@ static void compile_fast_code(const waste_exec_engine *eng, exec_func *func) {
 
     exec_fast_op *fast = (exec_fast_op *)calloc((size_t)func->code_size + 1u, sizeof(*fast));
     if (!fast) return;
-    fast[func->code_size].opcode = 0x0bu;
+    fast[func->code_size].opcode = 0x0fu;
+    exec_fast_branch_target *targets = NULL;
+    uint32_t *skip_fwd = NULL;
+    size_t total_br_targets = 0;
 
     for (uint32_t i = 0; i < func->code_size; i++) {
         const exec_instr *in = &func->code[i];
@@ -1788,19 +2129,13 @@ static void compile_fast_code(const waste_exec_engine *eng, exec_func *func) {
                        !fast_valtype_is_scalar(in->block_result_type)) {
                 goto ineligible;
             }
-            out->aux16 = in->block_param_count;
-            out->subop = in->block_result_count;
-            out->u0 = in->u32_imm;
-            out->u1 = in->resolved_target;
-        } else if (op == 0x05) {
-            out->u0 = in->u32_imm;
-        } else if (op == 0x0c || op == 0x0d) {
-            out->u0 = in->resolved_target;
+        } else if (op == 0x05 || op == 0x0c || op == 0x0d) {
+            continue;
         } else if (op == 0x0e) {
-            uint32_t *depths = NULL;
-            memcpy(&depths, in->v128_imm.bytes, sizeof(depths));
-            out->u0 = in->u32_imm;
-            out->u1 = (uint64_t)(uintptr_t)depths;
+            if (in->u32_imm == UINT32_MAX ||
+                total_br_targets > SIZE_MAX - (size_t)in->u32_imm - 1u)
+                goto ineligible;
+            total_br_targets += (size_t)in->u32_imm + 1u;
         } else if (op == 0x10 || op == 0x12) {
             if (in->resolved_type_index >= eng->type_count) goto ineligible;
             const exec_func_type *ct = &eng->types[in->resolved_type_index];
@@ -1866,17 +2201,60 @@ static void compile_fast_code(const waste_exec_engine *eng, exec_func *func) {
         }
     }
 
+    if (total_br_targets > UINT32_MAX) goto ineligible;
+    if (total_br_targets) {
+        targets = (exec_fast_branch_target *)calloc(total_br_targets, sizeof(*targets));
+        if (!targets) goto ineligible;
+    }
+
+    if (!exec_fast_analyze_controls(eng, func, UINT32_MAX, fast, targets,
+                                    (uint32_t)total_br_targets, NULL, NULL))
+        goto ineligible;
+
     /* Second pass: fuse common adjacent non-control scalar sequences without
      * altering fast_code indices so all branch/yield targets stay invariant. */
     for (uint32_t i = 0; i < func->code_size; i++) {
         uint8_t op0 = fast[i].opcode;
-        if (i + 2u < func->code_size && op0 == 0x20u && fast[i + 1u].opcode == 0x41u) {
+        if (i + 2u < func->code_size) {
+            uint8_t op1 = fast[i + 1u].opcode;
             uint8_t op2 = fast[i + 2u].opcode;
-            if (op2 == 0x6au || op2 == 0x6bu) {
+            if (op0 == 0x20u && op1 == 0x41u && (op2 == 0x6au || op2 == 0x6bu)) {
                 fast[i].opcode = (op2 == 0x6au) ?
                     (uint8_t)EXEC_FAST_OP_LGET_CONST_ADD32 :
                     (uint8_t)EXEC_FAST_OP_LGET_CONST_SUB32;
                 fast[i].u1 = (uint64_t)fast[i + 1u].u0;
+                fast[i + 1u].opcode = (uint8_t)EXEC_FAST_OP_FUSED_SKIP;
+                fast[i + 2u].opcode = (uint8_t)EXEC_FAST_OP_FUSED_SKIP;
+                i += 2u;
+                continue;
+            }
+            if (op0 == 0x20u && op1 == 0x28u && (op2 == 0x22u || op2 == 0x21u) &&
+                fast[i + 1u].u1 <= UINT32_MAX) {
+                fast[i].opcode = (op2 == 0x22u) ?
+                    (uint8_t)EXEC_FAST_OP_LGET_I32_LOAD_LTEE :
+                    (uint8_t)EXEC_FAST_OP_LGET_I32_LOAD_LSET;
+                fast[i].aux16 = fast[i + 1u].aux16;
+                fast[i].u1 = fast[i + 1u].u1 | ((uint64_t)fast[i + 2u].u0 << 32);
+                fast[i + 1u].opcode = (uint8_t)EXEC_FAST_OP_FUSED_SKIP;
+                fast[i + 2u].opcode = (uint8_t)EXEC_FAST_OP_FUSED_SKIP;
+                i += 2u;
+                continue;
+            }
+            if (op0 == 0x20u && (op1 == 0x20u || op1 == 0x41u) && op2 == 0x36u &&
+                fast[i + 2u].u1 <= UINT32_MAX) {
+                fast[i].opcode = (op1 == 0x20u) ?
+                    (uint8_t)EXEC_FAST_OP_LGET_LGET_I32_STORE :
+                    (uint8_t)EXEC_FAST_OP_LGET_CONST_I32_STORE;
+                fast[i].aux16 = fast[i + 2u].aux16;
+                fast[i].u1 = fast[i + 2u].u1 | ((uint64_t)fast[i + 1u].u0 << 32);
+                fast[i + 1u].opcode = (uint8_t)EXEC_FAST_OP_FUSED_SKIP;
+                fast[i + 2u].opcode = (uint8_t)EXEC_FAST_OP_FUSED_SKIP;
+                i += 2u;
+                continue;
+            }
+            if (op0 == 0x41u && op1 == 0x6au && op2 == 0x21u) {
+                fast[i].opcode = (uint8_t)EXEC_FAST_OP_CONST_I32_ADD_LSET;
+                fast[i].u1 = (uint64_t)fast[i + 2u].u0;
                 fast[i + 1u].opcode = (uint8_t)EXEC_FAST_OP_FUSED_SKIP;
                 fast[i + 2u].opcode = (uint8_t)EXEC_FAST_OP_FUSED_SKIP;
                 i += 2u;
@@ -1893,11 +2271,18 @@ static void compile_fast_code(const waste_exec_engine *eng, exec_func *func) {
             fast[i].opcode = (uint8_t)EXEC_FAST_OP_LGET_I64_LOAD;
             fast[i].aux16 = fast[i + 1u].aux16;
             fast[i].u1 = fast[i + 1u].u1;
+        } else if (op0 == 0x20u && op1 == 0x2du) {
+            fast[i].opcode = (uint8_t)EXEC_FAST_OP_LGET_I32_LOAD8_U;
+            fast[i].aux16 = fast[i + 1u].aux16;
+            fast[i].u1 = fast[i + 1u].u1;
         } else if (op0 == 0x20u && op1 == 0x20u) {
             fast[i].opcode = (uint8_t)EXEC_FAST_OP_LGET_LGET;
             fast[i].u1 = (uint64_t)fast[i + 1u].u0;
         } else if (op0 == 0x20u && op1 == 0x21u) {
             fast[i].opcode = (uint8_t)EXEC_FAST_OP_LGET_LSET;
+            fast[i].u1 = (uint64_t)fast[i + 1u].u0;
+        } else if (op0 == 0x21u && op1 == 0x20u) {
+            fast[i].opcode = (uint8_t)EXEC_FAST_OP_LSET_LGET;
             fast[i].u1 = (uint64_t)fast[i + 1u].u0;
         } else if (op0 == 0x41u && op1 == 0x6au) {
             fast[i].opcode = (uint8_t)EXEC_FAST_OP_CONST_I32_ADD;
@@ -1906,13 +2291,22 @@ static void compile_fast_code(const waste_exec_engine *eng, exec_func *func) {
             fast[i].u1 = (uint64_t)fast[i + 1u].u0;
         } else if (op0 == 0x45u && op1 == 0x0du) {
             fast[i].opcode = (uint8_t)EXEC_FAST_OP_I32_EQZ_BR_IF;
+            fast[i].subop = fast[i + 1u].subop;
+            fast[i].aux16 = fast[i + 1u].aux16;
             fast[i].u0 = fast[i + 1u].u0;
+            fast[i].u1 = fast[i + 1u].u1;
         } else if (op0 == 0x46u && op1 == 0x0du) {
             fast[i].opcode = (uint8_t)EXEC_FAST_OP_I32_EQ_BR_IF;
+            fast[i].subop = fast[i + 1u].subop;
+            fast[i].aux16 = fast[i + 1u].aux16;
             fast[i].u0 = fast[i + 1u].u0;
+            fast[i].u1 = fast[i + 1u].u1;
         } else if (op0 == 0x47u && op1 == 0x0du) {
             fast[i].opcode = (uint8_t)EXEC_FAST_OP_I32_NE_BR_IF;
+            fast[i].subop = fast[i + 1u].subop;
+            fast[i].aux16 = fast[i + 1u].aux16;
             fast[i].u0 = fast[i + 1u].u0;
+            fast[i].u1 = fast[i + 1u].u1;
         } else {
             continue;
         }
@@ -1920,12 +2314,47 @@ static void compile_fast_code(const waste_exec_engine *eng, exec_func *func) {
         i++;
     }
 
+    /* Third pass: collapse contiguous no-op/block/loop/internal-end runs via
+     * stride skips and direct target forwarding. */
+    skip_fwd = (uint32_t *)malloc(((size_t)func->code_size + 1u) * sizeof(*skip_fwd));
+    if (!skip_fwd) goto ineligible;
+    skip_fwd[func->code_size] = func->code_size;
+    for (uint32_t i = func->code_size; i-- > 0;)
+        skip_fwd[i] = (fast[i].opcode == 0x01u) ? skip_fwd[i + 1u] : i;
+
+    for (uint32_t i = 0; i < func->code_size; i++) {
+        uint8_t fop = fast[i].opcode;
+        if (fop == 0x01u) {
+            fast[i].u0 = skip_fwd[i] - i;
+        } else if (fop == 0x04u) {
+            fast[i].u0 = skip_fwd[fast[i].u0];
+            fast[i].u1 = (uint64_t)skip_fwd[(uint32_t)fast[i].u1];
+        } else if (fop == 0x05u) {
+            fast[i].u0 = skip_fwd[fast[i].u0];
+        } else if (fop == 0x0cu || fop == 0x0du ||
+                   fop == EXEC_FAST_OP_I32_EQZ_BR_IF ||
+                   fop == EXEC_FAST_OP_I32_EQ_BR_IF ||
+                   fop == EXEC_FAST_OP_I32_NE_BR_IF) {
+            if (!(fast[i].subop & EXEC_FAST_OP_BR_RETURN))
+                fast[i].u0 = skip_fwd[fast[i].u0];
+        }
+    }
+    for (size_t k = 0; k < total_br_targets; k++) {
+        if (!(targets[k].arity_and_flags & EXEC_FAST_BR_RETURN))
+            targets[k].target_pc = skip_fwd[targets[k].target_pc];
+    }
+
+    func->fast_entry_pc = skip_fwd[0];
+    free(skip_fwd);
     func->fast_code = fast;
+    func->fast_branch_targets = targets;
     func->fast_code_size = func->code_size;
     func->fast_eligible = 1;
     return;
 
 ineligible:
+    free(skip_fwd);
+    free(targets);
     free(fast);
 }
 

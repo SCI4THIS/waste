@@ -3,45 +3,18 @@
         FAST_FLUSH_SEG(cur_pc);
         FAST_GOTO_FAIL(exec_fast_trap_unreachable(VM(err), VM(f)->func_idx, cur_pc));
     } FAST_H_END
-    FAST_H(0x01, FAST_C(0x01) FAST_C(0xbc) FAST_C(0xbd) FAST_C(0xbe) FAST_C(0xbf)) {
+    FAST_H(0x01, FAST_C(0x01)) {
+        FAST_NEXT_N(pc_ptr->u0);
+    } FAST_H_END
+    FAST_H(reinterp, FAST_C(0xbc) FAST_C(0xbd) FAST_C(0xbe) FAST_C(0xbf)) {
         FAST_NEXT();
     } FAST_H_END
 
-    FAST_H(0x02, FAST_C(0x02)) {
-        VM(controls)[VM(ctrl_top)++] = (exec_control){
-            .start_pc = FAST_CUR_PC() + 1u,
-            .end_pc = (uint32_t)pc_ptr->u1,
-            .stack_height = (uint16_t)((uint32_t)(sp - VM(frame_stack)) - pc_ptr->aux16),
-            .branch_arity = pc_ptr->subop,
-            .kind = 0x02u,
-            .end_arity = pc_ptr->subop
-        };
-        FAST_NEXT();
-    } FAST_H_END
-    FAST_H(0x03, FAST_C(0x03)) {
-        VM(controls)[VM(ctrl_top)++] = (exec_control){
-            .start_pc = FAST_CUR_PC() + 1u,
-            .end_pc = (uint32_t)pc_ptr->u1,
-            .stack_height = (uint16_t)((uint32_t)(sp - VM(frame_stack)) - pc_ptr->aux16),
-            .branch_arity = pc_ptr->aux16,
-            .kind = 0x03u,
-            .end_arity = pc_ptr->subop
-        };
-        FAST_NEXT();
-    } FAST_H_END
     FAST_H(0x04, FAST_C(0x04)) {
         uint32_t cur_pc = FAST_CUR_PC();
         FAST_FLUSH_SEG(cur_pc);
         int32_t cond = (int32_t)(uint32_t)*(--sp);
-        VM(controls)[VM(ctrl_top)++] = (exec_control){
-            .start_pc = cur_pc + 1u,
-            .end_pc = (uint32_t)pc_ptr->u1,
-            .stack_height = (uint16_t)((uint32_t)(sp - VM(frame_stack)) - pc_ptr->aux16),
-            .branch_arity = pc_ptr->subop,
-            .kind = 0x04u,
-            .end_arity = pc_ptr->subop
-        };
-        uint32_t next_pc = cond ? (cur_pc + 1u) : pc_ptr->u0;
+        uint32_t next_pc = cond ? (uint32_t)pc_ptr->u1 : pc_ptr->u0;
         VM(seg_start) = next_pc;
         FAST_JUMP(next_pc);
     } FAST_H_END
@@ -51,66 +24,59 @@
         VM(seg_start) = next_pc;
         FAST_JUMP(next_pc);
     } FAST_H_END
-    FAST_H(0x0b, FAST_C(0x0b)) {
-        if (VM(ctrl_top) > 0) {
-            exec_control target = VM(controls)[--VM(ctrl_top)];
-            sp = exec_fast_carry(VM(frame_stack), sp, target.stack_height, target.end_arity);
-            FAST_NEXT();
+    FAST_H(0x0c, FAST_C(0x0c)) {
+        FAST_TAKE_STATIC_BRANCH(pc_ptr, FAST_CUR_PC());
+    } FAST_H_END
+    FAST_H(0x0d, FAST_C(0x0d)) {
+        int32_t cond = (int32_t)(uint32_t)*(--sp);
+        if (!cond) FAST_NEXT();
+        FAST_TAKE_STATIC_BRANCH(pc_ptr, FAST_CUR_PC());
+    } FAST_H_END
+    FAST_H(0x0e, FAST_C(0x0e)) {
+        uint32_t cur_pc = FAST_CUR_PC();
+        FAST_FLUSH_SEG(cur_pc);
+        uint32_t sel = (uint32_t)*(--sp);
+        if (sel > pc_ptr->u0) sel = pc_ptr->u0;
+        const exec_fast_branch_target *tbl =
+            (const exec_fast_branch_target *)(uintptr_t)pc_ptr->u1;
+        exec_fast_branch_target tgt = tbl[sel];
+        if (tgt.arity_and_flags & EXEC_FAST_BR_RETURN) {
+            FAST_GOTO_RETURN();
         }
+        sp = exec_fast_carry(VM(frame_stack), sp, tgt.stack_height,
+                             (uint16_t)(tgt.arity_and_flags & EXEC_FAST_BR_ARITY_MASK));
+        uint32_t next_pc = tgt.target_pc;
+        VM(seg_start) = next_pc;
+        if (tgt.arity_and_flags & EXEC_FAST_BR_BACKWARD) {
+            FAST_SAFEPOINT(next_pc);
+        }
+        FAST_JUMP(next_pc);
+    } FAST_H_END
+    FAST_H(0x0f, FAST_C(0x0f)) {
         uint32_t cur_pc = FAST_CUR_PC();
         if (cur_pc >= VM(func)->fast_code_size && VM(func)->fast_code_size > 0)
             cur_pc = VM(func)->fast_code_size - 1u;
         FAST_FLUSH_SEG(cur_pc);
         FAST_GOTO_RETURN();
     } FAST_H_END
-    FAST_H(0x0c, FAST_C(0x0c)) {
-        VM(br_pc) = FAST_CUR_PC();
-        VM(br_depth_rel) = pc_ptr->u0;
-        FAST_GOTO_BRANCH();
-    } FAST_H_END
-    FAST_H(0x0d, FAST_C(0x0d)) {
-        int32_t cond = (int32_t)(uint32_t)*(--sp);
-        if (!cond) FAST_NEXT();
-        VM(br_pc) = FAST_CUR_PC();
-        VM(br_depth_rel) = pc_ptr->u0;
-        FAST_GOTO_BRANCH();
-    } FAST_H_END
-    FAST_H(0x0e, FAST_C(0x0e)) {
-        VM(br_pc) = FAST_CUR_PC();
-        uint32_t sel = (uint32_t)*(--sp);
-        if (sel > pc_ptr->u0) sel = pc_ptr->u0;
-        const uint32_t *depths = (const uint32_t *)(uintptr_t)pc_ptr->u1;
-        VM(br_depth_rel) = depths[sel];
-        FAST_GOTO_BRANCH();
-    } FAST_H_END
-    FAST_H(0x0f, FAST_C(0x0f)) {
-        FAST_FLUSH_SEG(FAST_CUR_PC());
-        FAST_GOTO_RETURN();
-    } FAST_H_END
 
     FAST_H(0xe4, FAST_C(0xe4)) { /* i32.eqz + br_if (+2) */
         if ((uint32_t)*(--sp) != 0u) FAST_NEXT_N(2);
-        VM(br_pc) = FAST_CUR_PC() + 1u;
-        VM(br_depth_rel) = pc_ptr->u0;
-        FAST_GOTO_BRANCH();
+        FAST_TAKE_STATIC_BRANCH(pc_ptr, FAST_CUR_PC() + 1u);
     } FAST_H_END
     FAST_H(0xe9, FAST_C(0xe9)) { /* i32.eq + br_if (+2) */
         uint32_t b = (uint32_t)sp[-1];
         uint32_t a = (uint32_t)sp[-2];
         sp -= 2;
         if (a != b) FAST_NEXT_N(2);
-        VM(br_pc) = FAST_CUR_PC() + 1u;
-        VM(br_depth_rel) = pc_ptr->u0;
-        FAST_GOTO_BRANCH();
+        FAST_TAKE_STATIC_BRANCH(pc_ptr, FAST_CUR_PC() + 1u);
     } FAST_H_END
     FAST_H(0xea, FAST_C(0xea)) { /* i32.ne + br_if (+2) */
         uint32_t b = (uint32_t)sp[-1];
         uint32_t a = (uint32_t)sp[-2];
         sp -= 2;
         if (a == b) FAST_NEXT_N(2);
-        VM(br_pc) = FAST_CUR_PC() + 1u;
-        VM(br_depth_rel) = pc_ptr->u0;
-        FAST_GOTO_BRANCH();
+        FAST_TAKE_STATIC_BRANCH(pc_ptr, FAST_CUR_PC() + 1u);
     } FAST_H_END
 
     FAST_H(0x10, FAST_C(0x10) FAST_C(0x12)) { /* call / return_call */
@@ -137,33 +103,26 @@
             if (__builtin_expect(callee->fast_eligible &&
                     !VM(ev)->yield_frames[next_depth].valid, 1)) {
                 uint32_t child_locals_base = (uint32_t)(sp - VM(ev)->fast_slots);
-                uint32_t child_ctrl_base = VM(f)->control_base +
-                    (VM(func)->max_control ? VM(func)->max_control : 1u);
                 uint32_t child_total_locals = pcount + callee->local_count;
                 uint32_t need_slots = child_locals_base + child_total_locals + callee->max_stack + 4u;
-                uint32_t need_ctrl = child_ctrl_base + (callee->max_control ? callee->max_control : 1u);
                 if (__builtin_expect(VM(ev)->fast_frame_capacity <= next_depth ||
-                                     VM(ev)->fast_slot_capacity < need_slots ||
-                                     VM(ev)->fast_control_capacity < need_ctrl, 0)) {
+                                     VM(ev)->fast_slot_capacity < need_slots, 0)) {
                     uint32_t cur_sp_rel = (uint32_t)(sp - VM(frame_stack));
                     exec_status st = exec_fast_grow_call_buffers(
-                        VM(ev), next_depth, need_slots, need_ctrl, VM(err));
+                        VM(ev), next_depth, need_slots, VM(err));
                     if (st != EXEC_OK) FAST_GOTO_FAIL(st);
                     VM(f) = &VM(ev)->fast_frames[VM(base_depth) + (uint32_t)VM(cur_idx)];
                     locals = VM(ev)->fast_slots + VM(f)->locals_base;
                     VM(frame_stack) = VM(ev)->fast_slots + VM(f)->stack_base;
                     sp = VM(frame_stack) + cur_sp_rel;
-                    VM(controls) = VM(ev)->fast_controls + VM(f)->control_base;
                 }
                 VM(f)->pc = cur_pc;
-                VM(f)->control_top = VM(ctrl_top);
                 VM(f)->caller_post_sp_rel = (uint32_t)((sp - VM(frame_stack)) - pcount);
 
                 uint64_t *clocs = VM(ev)->fast_slots + child_locals_base;
                 const uint64_t *cargs = sp - pcount;
                 for (uint32_t i = 0; i < pcount; i++) clocs[i] = cargs[i];
-                if (callee->local_count)
-                    memset(clocs + pcount, 0, (size_t)callee->local_count * sizeof(uint64_t));
+                exec_fast_zero_locals(clocs + pcount, callee->local_count);
 
                 VM(cur_idx)++;
                 VM(f) = &VM(ev)->fast_frames[next_depth];
@@ -173,7 +132,6 @@
                 VM(f)->seg_start = 0;
                 VM(f)->locals_base = child_locals_base;
                 VM(f)->stack_base = child_locals_base + child_total_locals;
-                VM(f)->control_base = child_ctrl_base;
                 VM(f)->caller_post_sp_rel = 0;
                 VM(f)->local_total = (uint16_t)child_total_locals;
                 VM(f)->control_top = 0;
@@ -184,16 +142,13 @@
                 locals = clocs;
                 VM(frame_stack) = VM(ev)->fast_slots + VM(f)->stack_base;
                 sp = VM(frame_stack);
-                VM(controls) = VM(ev)->fast_controls + child_ctrl_base;
-                VM(ctrl_top) = 0;
                 VM(seg_start) = 0;
-                FAST_JUMP(0u);
+                FAST_JUMP(callee->fast_entry_pc);
             }
         }
 
         if ((cflags & EXEC_FAST_CALL_SETJMP) && !is_tail) {
             VM(f)->pc = cur_pc;
-            VM(f)->control_top = VM(ctrl_top);
             exec_status st = exec_fast_handle_sigsetjmp(
                 VM(eng), VM(base_depth), VM(cur_idx), cur_pc, (int)pcount, sp, VM(f), VM(err));
             if (st != EXEC_OK) FAST_GOTO_FAIL(st);
@@ -231,7 +186,7 @@
             uint64_t *raw_res = (uint64_t *)(void *)VM(ev)->tail_args_buffer;
             exec_status st = exec_fast_call_external(
                 VM(eng), teng, linked_imp, actual_target, ctype, pcount,
-                VM(base_depth), VM(cur_idx), cur_pc, VM(ctrl_top),
+                VM(base_depth), VM(cur_idx), cur_pc,
                 sp - pcount, raw_res, &call_rcount, VM(err));
             VM(f) = &VM(ev)->fast_frames[VM(base_depth) + (uint32_t)VM(cur_idx)];
             VM(func) = &VM(eng)->funcs[VM(f)->defined_index];
@@ -239,7 +194,6 @@
             locals = VM(ev)->fast_slots + VM(f)->locals_base;
             VM(frame_stack) = VM(ev)->fast_slots + VM(f)->stack_base;
             sp = VM(frame_stack) + sp_rel_before;
-            VM(controls) = VM(ev)->fast_controls + VM(f)->control_base;
             VM(control) = VM(eng)->execution_control;
 
             if (st == EXEC_YIELD) FAST_GOTO_YIELD();
@@ -314,33 +268,26 @@
                     !VM(ev)->yield_frames[next_depth].valid, 1)) {
                 /* Leave [arg0..argN-1, table_operand] intact under child locals for yield sync */
                 uint32_t child_locals_base = (uint32_t)(sp - VM(ev)->fast_slots);
-                uint32_t child_ctrl_base = VM(f)->control_base +
-                    (VM(func)->max_control ? VM(func)->max_control : 1u);
                 uint32_t child_total_locals = pcount + callee->local_count;
                 uint32_t need_slots = child_locals_base + child_total_locals + callee->max_stack + 4u;
-                uint32_t need_ctrl = child_ctrl_base + (callee->max_control ? callee->max_control : 1u);
                 if (__builtin_expect(VM(ev)->fast_frame_capacity <= next_depth ||
-                                     VM(ev)->fast_slot_capacity < need_slots ||
-                                     VM(ev)->fast_control_capacity < need_ctrl, 0)) {
+                                     VM(ev)->fast_slot_capacity < need_slots, 0)) {
                     uint32_t cur_sp_rel = (uint32_t)(sp - VM(frame_stack));
                     exec_status st = exec_fast_grow_call_buffers(
-                        VM(ev), next_depth, need_slots, need_ctrl, VM(err));
+                        VM(ev), next_depth, need_slots, VM(err));
                     if (st != EXEC_OK) FAST_GOTO_FAIL(st);
                     VM(f) = &VM(ev)->fast_frames[VM(base_depth) + (uint32_t)VM(cur_idx)];
                     locals = VM(ev)->fast_slots + VM(f)->locals_base;
                     VM(frame_stack) = VM(ev)->fast_slots + VM(f)->stack_base;
                     sp = VM(frame_stack) + cur_sp_rel;
-                    VM(controls) = VM(ev)->fast_controls + VM(f)->control_base;
                 }
                 VM(f)->pc = cur_pc;
-                VM(f)->control_top = VM(ctrl_top);
                 VM(f)->caller_post_sp_rel = (uint32_t)((sp - VM(frame_stack)) - 1u - pcount);
 
                 uint64_t *clocs = VM(ev)->fast_slots + child_locals_base;
                 const uint64_t *cargs = sp - 1u - pcount;
                 for (uint32_t i = 0; i < pcount; i++) clocs[i] = cargs[i];
-                if (callee->local_count)
-                    memset(clocs + pcount, 0, (size_t)callee->local_count * sizeof(uint64_t));
+                exec_fast_zero_locals(clocs + pcount, callee->local_count);
 
                 VM(cur_idx)++;
                 VM(f) = &VM(ev)->fast_frames[next_depth];
@@ -350,7 +297,6 @@
                 VM(f)->seg_start = 0;
                 VM(f)->locals_base = child_locals_base;
                 VM(f)->stack_base = child_locals_base + child_total_locals;
-                VM(f)->control_base = child_ctrl_base;
                 VM(f)->caller_post_sp_rel = 0;
                 VM(f)->local_total = (uint16_t)child_total_locals;
                 VM(f)->control_top = 0;
@@ -361,10 +307,8 @@
                 locals = clocs;
                 VM(frame_stack) = VM(ev)->fast_slots + VM(f)->stack_base;
                 sp = VM(frame_stack);
-                VM(controls) = VM(ev)->fast_controls + child_ctrl_base;
-                VM(ctrl_top) = 0;
                 VM(seg_start) = 0;
-                FAST_JUMP(0u);
+                FAST_JUMP(callee->fast_entry_pc);
             }
         }
 
@@ -392,7 +336,7 @@
             uint64_t *raw_res = (uint64_t *)(void *)VM(ev)->tail_args_buffer;
             exec_status st = exec_fast_call_external(
                 VM(eng), teng, NULL, target, expected, pcount,
-                VM(base_depth), VM(cur_idx), cur_pc, VM(ctrl_top),
+                VM(base_depth), VM(cur_idx), cur_pc,
                 sp - 1u - pcount, raw_res, &call_rcount, VM(err));
             VM(f) = &VM(ev)->fast_frames[VM(base_depth) + (uint32_t)VM(cur_idx)];
             VM(func) = &VM(eng)->funcs[VM(f)->defined_index];
@@ -400,7 +344,6 @@
             locals = VM(ev)->fast_slots + VM(f)->locals_base;
             VM(frame_stack) = VM(ev)->fast_slots + VM(f)->stack_base;
             sp = VM(frame_stack) + sp_rel_before;
-            VM(controls) = VM(ev)->fast_controls + VM(f)->control_base;
             VM(control) = VM(eng)->execution_control;
 
             if (st == EXEC_YIELD) FAST_GOTO_YIELD();
@@ -475,7 +418,9 @@
     FAST_H(0xe0, FAST_C(0xe0)) { /* local.get + i32.load */
         exec_memory *m = pc_ptr->aux16 == 0u ? mem0 : VM(eng)->memories[pc_ptr->aux16];
         uint64_t val = 0;
-        exec_status st = exec_fast_load_val(m, locals[pc_ptr->u0], pc_ptr->u1, 4u, 0u, &val, VM(err));
+        exec_status st = exec_fast_load_val(
+            m, pc_ptr->aux16 == 0u && mem0 != NULL, VM(tlb),
+            locals[pc_ptr->u0], pc_ptr->u1, 4u, 0u, &val, VM(err));
         if (__builtin_expect(st != EXEC_OK, 0)) {
             FAST_FLUSH_SEG(FAST_CUR_PC() + 1u);
             FAST_GOTO_FAIL(st);
@@ -486,7 +431,9 @@
     FAST_H(0xe1, FAST_C(0xe1)) { /* local.get + i64.load */
         exec_memory *m = pc_ptr->aux16 == 0u ? mem0 : VM(eng)->memories[pc_ptr->aux16];
         uint64_t val = 0;
-        exec_status st = exec_fast_load_val(m, locals[pc_ptr->u0], pc_ptr->u1, 8u, 2u, &val, VM(err));
+        exec_status st = exec_fast_load_val(
+            m, pc_ptr->aux16 == 0u && mem0 != NULL, VM(tlb),
+            locals[pc_ptr->u0], pc_ptr->u1, 8u, 2u, &val, VM(err));
         if (__builtin_expect(st != EXEC_OK, 0)) {
             FAST_FLUSH_SEG(FAST_CUR_PC() + 1u);
             FAST_GOTO_FAIL(st);
@@ -522,25 +469,99 @@
         locals[(uint32_t)pc_ptr->u1] = (uint64_t)pc_ptr->u0;
         FAST_NEXT_N(2);
     } FAST_H_END
+    FAST_H(0xd8, FAST_C(0xd8)) { /* i32.const + i32.add + local.set */
+        uint64_t v = (uint64_t)(uint32_t)((uint32_t)*(--sp) + pc_ptr->u0);
+        locals[(uint32_t)pc_ptr->u1] = v;
+        FAST_NEXT_N(3);
+    } FAST_H_END
+    FAST_H(0xd9, FAST_C(0xd9)) { /* local.set + local.get */
+        locals[pc_ptr->u0] = sp[-1];
+        sp[-1] = locals[(uint32_t)pc_ptr->u1];
+        FAST_NEXT_N(2);
+    } FAST_H_END
+    FAST_H(0xeb, FAST_C(0xeb)) { /* local.get + i32.load + local.tee */
+        exec_memory *m = pc_ptr->aux16 == 0u ? mem0 : VM(eng)->memories[pc_ptr->aux16];
+        uint64_t val = 0;
+        exec_status st = exec_fast_load_val(
+            m, pc_ptr->aux16 == 0u && mem0 != NULL, VM(tlb),
+            locals[pc_ptr->u0], (uint64_t)(uint32_t)pc_ptr->u1, 4u, 0u, &val, VM(err));
+        if (__builtin_expect(st != EXEC_OK, 0)) {
+            FAST_FLUSH_SEG(FAST_CUR_PC() + 1u);
+            FAST_GOTO_FAIL(st);
+        }
+        locals[(uint32_t)(pc_ptr->u1 >> 32)] = val;
+        *sp++ = val;
+        FAST_NEXT_N(3);
+    } FAST_H_END
+    FAST_H(0xec, FAST_C(0xec)) { /* local.get + i32.load + local.set */
+        exec_memory *m = pc_ptr->aux16 == 0u ? mem0 : VM(eng)->memories[pc_ptr->aux16];
+        uint64_t val = 0;
+        exec_status st = exec_fast_load_val(
+            m, pc_ptr->aux16 == 0u && mem0 != NULL, VM(tlb),
+            locals[pc_ptr->u0], (uint64_t)(uint32_t)pc_ptr->u1, 4u, 0u, &val, VM(err));
+        if (__builtin_expect(st != EXEC_OK, 0)) {
+            FAST_FLUSH_SEG(FAST_CUR_PC() + 1u);
+            FAST_GOTO_FAIL(st);
+        }
+        locals[(uint32_t)(pc_ptr->u1 >> 32)] = val;
+        FAST_NEXT_N(3);
+    } FAST_H_END
+    FAST_H(0xed, FAST_C(0xed)) { /* local.get + i32.load8_u */
+        exec_memory *m = pc_ptr->aux16 == 0u ? mem0 : VM(eng)->memories[pc_ptr->aux16];
+        uint64_t val = 0;
+        exec_status st = exec_fast_load_val(
+            m, pc_ptr->aux16 == 0u && mem0 != NULL, VM(tlb),
+            locals[pc_ptr->u0], pc_ptr->u1, 1u, 0u, &val, VM(err));
+        if (__builtin_expect(st != EXEC_OK, 0)) {
+            FAST_FLUSH_SEG(FAST_CUR_PC() + 1u);
+            FAST_GOTO_FAIL(st);
+        }
+        *sp++ = val;
+        FAST_NEXT_N(2);
+    } FAST_H_END
+    FAST_H(0xee, FAST_C(0xee)) { /* local.get + local.get + i32.store */
+        exec_memory *m = pc_ptr->aux16 == 0u ? mem0 : VM(eng)->memories[pc_ptr->aux16];
+        uint64_t val = (uint64_t)(uint32_t)locals[(uint32_t)(pc_ptr->u1 >> 32)];
+        exec_status st = exec_fast_store_val(
+            m, pc_ptr->aux16 == 0u && mem0 != NULL, VM(tlb),
+            locals[pc_ptr->u0], (uint64_t)(uint32_t)pc_ptr->u1, val, 4u, VM(err));
+        if (__builtin_expect(st != EXEC_OK, 0)) {
+            FAST_FLUSH_SEG(FAST_CUR_PC() + 2u);
+            FAST_GOTO_FAIL(st);
+        }
+        FAST_NEXT_N(3);
+    } FAST_H_END
+    FAST_H(0xef, FAST_C(0xef)) { /* local.get + i32.const + i32.store */
+        exec_memory *m = pc_ptr->aux16 == 0u ? mem0 : VM(eng)->memories[pc_ptr->aux16];
+        uint64_t val = (uint64_t)(uint32_t)(pc_ptr->u1 >> 32);
+        exec_status st = exec_fast_store_val(
+            m, pc_ptr->aux16 == 0u && mem0 != NULL, VM(tlb),
+            locals[pc_ptr->u0], (uint64_t)(uint32_t)pc_ptr->u1, val, 4u, VM(err));
+        if (__builtin_expect(st != EXEC_OK, 0)) {
+            FAST_FLUSH_SEG(FAST_CUR_PC() + 2u);
+            FAST_GOTO_FAIL(st);
+        }
+        FAST_NEXT_N(3);
+    } FAST_H_END
 
     /* Hot memory loads & stores */
     FAST_H(0x28, FAST_C(0x28)) {
-        exec_status st = exec_fast_scalar_load(VM(eng), mem0, pc_ptr, sp, 4u, 0u, VM(err));
+        exec_status st = exec_fast_scalar_load(VM(eng), mem0, VM(tlb), pc_ptr, sp, 4u, 0u, VM(err));
         if (__builtin_expect(st != EXEC_OK, 0)) { FAST_FLUSH_SEG(FAST_CUR_PC()); FAST_GOTO_FAIL(st); }
         FAST_NEXT();
     } FAST_H_END
     FAST_H(0x29, FAST_C(0x29)) {
-        exec_status st = exec_fast_scalar_load(VM(eng), mem0, pc_ptr, sp, 8u, 2u, VM(err));
+        exec_status st = exec_fast_scalar_load(VM(eng), mem0, VM(tlb), pc_ptr, sp, 8u, 2u, VM(err));
         if (__builtin_expect(st != EXEC_OK, 0)) { FAST_FLUSH_SEG(FAST_CUR_PC()); FAST_GOTO_FAIL(st); }
         FAST_NEXT();
     } FAST_H_END
     FAST_H(0x2d, FAST_C(0x2d)) {
-        exec_status st = exec_fast_scalar_load(VM(eng), mem0, pc_ptr, sp, 1u, 0u, VM(err));
+        exec_status st = exec_fast_scalar_load(VM(eng), mem0, VM(tlb), pc_ptr, sp, 1u, 0u, VM(err));
         if (__builtin_expect(st != EXEC_OK, 0)) { FAST_FLUSH_SEG(FAST_CUR_PC()); FAST_GOTO_FAIL(st); }
         FAST_NEXT();
     } FAST_H_END
     FAST_H(0x2f, FAST_C(0x2f)) {
-        exec_status st = exec_fast_scalar_load(VM(eng), mem0, pc_ptr, sp, 2u, 0u, VM(err));
+        exec_status st = exec_fast_scalar_load(VM(eng), mem0, VM(tlb), pc_ptr, sp, 2u, 0u, VM(err));
         if (__builtin_expect(st != EXEC_OK, 0)) { FAST_FLUSH_SEG(FAST_CUR_PC()); FAST_GOTO_FAIL(st); }
         FAST_NEXT();
     } FAST_H_END
@@ -553,29 +574,33 @@
                      (opc == 0x2c || opc == 0x30 || opc == 0x31) ? 1u : 2u;
         uint32_t kf = (opc >= 0x30 || opc == 0x2b) ? 2u : 0u;
         if (opc == 0x2c || opc == 0x2e || opc == 0x30 || opc == 0x32 || opc == 0x34) kf |= 1u;
-        exec_status st = exec_fast_scalar_load(VM(eng), mem0, pc_ptr, sp, w, kf, VM(err));
+        exec_status st = exec_fast_scalar_load(VM(eng), mem0, VM(tlb), pc_ptr, sp, w, kf, VM(err));
         if (__builtin_expect(st != EXEC_OK, 0)) { FAST_FLUSH_SEG(FAST_CUR_PC()); FAST_GOTO_FAIL(st); }
         FAST_NEXT();
     } FAST_H_END
 
     FAST_H(0x36, FAST_C(0x36)) {
-        exec_status st = exec_fast_scalar_store(VM(eng), mem0, pc_ptr, &sp, 4u, 0, VM(err));
+        exec_status st = exec_fast_scalar_store(VM(eng), mem0, VM(tlb), pc_ptr, sp, 4u, 0, VM(err));
         if (__builtin_expect(st != EXEC_OK, 0)) { FAST_FLUSH_SEG(FAST_CUR_PC()); FAST_GOTO_FAIL(st); }
+        sp -= 2;
         FAST_NEXT();
     } FAST_H_END
     FAST_H(0x37, FAST_C(0x37)) {
-        exec_status st = exec_fast_scalar_store(VM(eng), mem0, pc_ptr, &sp, 8u, 1, VM(err));
+        exec_status st = exec_fast_scalar_store(VM(eng), mem0, VM(tlb), pc_ptr, sp, 8u, 1, VM(err));
         if (__builtin_expect(st != EXEC_OK, 0)) { FAST_FLUSH_SEG(FAST_CUR_PC()); FAST_GOTO_FAIL(st); }
+        sp -= 2;
         FAST_NEXT();
     } FAST_H_END
     FAST_H(0x3a, FAST_C(0x3a)) {
-        exec_status st = exec_fast_scalar_store(VM(eng), mem0, pc_ptr, &sp, 1u, 0, VM(err));
+        exec_status st = exec_fast_scalar_store(VM(eng), mem0, VM(tlb), pc_ptr, sp, 1u, 0, VM(err));
         if (__builtin_expect(st != EXEC_OK, 0)) { FAST_FLUSH_SEG(FAST_CUR_PC()); FAST_GOTO_FAIL(st); }
+        sp -= 2;
         FAST_NEXT();
     } FAST_H_END
     FAST_H(0x3b, FAST_C(0x3b)) {
-        exec_status st = exec_fast_scalar_store(VM(eng), mem0, pc_ptr, &sp, 2u, 0, VM(err));
+        exec_status st = exec_fast_scalar_store(VM(eng), mem0, VM(tlb), pc_ptr, sp, 2u, 0, VM(err));
         if (__builtin_expect(st != EXEC_OK, 0)) { FAST_FLUSH_SEG(FAST_CUR_PC()); FAST_GOTO_FAIL(st); }
+        sp -= 2;
         FAST_NEXT();
     } FAST_H_END
     FAST_H(store_misc,
@@ -585,8 +610,9 @@
         uint32_t w = (opc == 0x39) ? 8u : (opc == 0x38 || opc == 0x3e) ? 4u :
                      (opc == 0x3c) ? 1u : 2u;
         int is64 = (opc != 0x38);
-        exec_status st = exec_fast_scalar_store(VM(eng), mem0, pc_ptr, &sp, w, is64, VM(err));
+        exec_status st = exec_fast_scalar_store(VM(eng), mem0, VM(tlb), pc_ptr, sp, w, is64, VM(err));
         if (__builtin_expect(st != EXEC_OK, 0)) { FAST_FLUSH_SEG(FAST_CUR_PC()); FAST_GOTO_FAIL(st); }
+        sp -= 2;
         FAST_NEXT();
     } FAST_H_END
 
@@ -912,7 +938,9 @@
     } FAST_H_END
     FAST_H(0xfc, FAST_C(0xfc)) {
         if (pc_ptr->subop > 7u) FAST_FLUSH_SEG(FAST_CUR_PC());
-        exec_status st = exec_fast_fc_op(VM(eng), pc_ptr, &sp, VM(err));
+        uint64_t *tmp_sp = sp;
+        exec_status st = exec_fast_fc_op(VM(eng), pc_ptr, &tmp_sp, VM(err));
+        sp = tmp_sp;
         if (__builtin_expect(st != EXEC_OK, 0)) {
             if (pc_ptr->subop <= 7u) FAST_FLUSH_SEG(FAST_CUR_PC());
             FAST_GOTO_FAIL(st);
@@ -921,7 +949,9 @@
     } FAST_H_END
     FAST_H(0xfe, FAST_C(0xfe)) {
         int handled = 0;
-        exec_status st = exec_fast_inline_atomic(VM(eng), mem0, pc_ptr, &sp, VM(err), &handled);
+        uint64_t *tmp_sp = sp;
+        exec_status st = exec_fast_inline_atomic(VM(eng), mem0, pc_ptr, &tmp_sp, VM(err), &handled);
+        sp = tmp_sp;
         if (handled) {
             if (__builtin_expect(st != EXEC_OK, 0)) {
                 FAST_FLUSH_SEG(FAST_CUR_PC());
@@ -930,7 +960,9 @@
             FAST_NEXT();
         }
         FAST_FLUSH_SEG(FAST_CUR_PC());
-        st = exec_fast_atomic_slow(VM(eng), pc_ptr, &sp, VM(err));
+        tmp_sp = sp;
+        st = exec_fast_atomic_slow(VM(eng), pc_ptr, &tmp_sp, VM(err));
+        sp = tmp_sp;
         if (st == EXEC_YIELD) FAST_GOTO_YIELD();
         if (st != EXEC_OK) FAST_GOTO_FAIL(st);
         FAST_NEXT();

@@ -213,7 +213,6 @@ int waste_vfs_append(waste_vfs *vfs, const char *path, const posix_path_metadata
     entry->data = bytes;
     entry->ready = 1;
     entry->interpreter = interpreter;
-    if (metadata->kind == POSIX_NODE_REGULAR && !interpreter) sha256(bytes, length, entry->sha256);
     vfs->bytes += length;
     return 0;
 }

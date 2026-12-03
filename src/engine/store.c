@@ -163,8 +163,15 @@ static void native_link_finish(native_link_journal *journal, int rollback) {
         journal->memories = entry->next;
         exec_memory discarded = entry->saved;
         if (rollback) {
+            uint64_t prev_epoch = entry->target->fast_cache_epoch;
             discarded = *entry->target;
             *entry->target = entry->saved;
+            uint64_t next_epoch = prev_epoch + 1u;
+            if (next_epoch <= entry->saved.fast_cache_epoch)
+                next_epoch = entry->saved.fast_cache_epoch + 1u;
+            if (!next_epoch) next_epoch = 1u;
+            entry->target->fast_byte_limit = 0;
+            entry->target->fast_cache_epoch = next_epoch;
         }
         /* No address was unmapped from the live process. Releasing scratch
          * vectors must not notify waiters or invalidate scalar results. */

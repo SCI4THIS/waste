@@ -58,6 +58,8 @@ struct cli_guest_session {
     size_t control_length;
     size_t staged_bytes;
     uint64_t deadline, cancel_deadline;
+    uint64_t pump_clock_cached_ns;
+    uint32_t pump_clock_skip;
     int stopped, timed_out, cancelled, exited, exit_code, input_eof, trace_waits;
     char error[256];
     char execution_diagnostic[256];
@@ -88,8 +90,12 @@ static uint64_t session_now(void *opaque) {
 }
 
 static uint64_t session_pump_now(void *opaque) {
-    (void)opaque;
-    return host_now();
+    cli_guest_session *session = opaque;
+    if (!session) return host_now();
+    if (session->pump_clock_cached_ns && (++session->pump_clock_skip & 7u) != 0u)
+        return session->pump_clock_cached_ns;
+    session->pump_clock_cached_ns = host_now();
+    return session->pump_clock_cached_ns;
 }
 
 static uint64_t session_realtime(void *opaque) {
@@ -106,7 +112,6 @@ static uint8_t *session_read_file(const char *, size_t, size_t *);
 
 static exec_stop_reason session_control(void *opaque) {
     cli_guest_session *session = opaque;
-    uint64_t now = host_now();
     if (session->host_stdio) {
         if (native_terminal_resized()) {
             if (native_terminal_resize(&session->terminal, session->store->kernel) < 0)
@@ -120,14 +125,17 @@ static exec_stop_reason session_control(void *opaque) {
         }
     }
     if (session_interrupted) { session->cancelled = 1; return EXEC_STOP_CANCELLED; }
-    if (session->cancel_deadline && now >= session->cancel_deadline &&
-        (!session->deadline || session->cancel_deadline <= session->deadline)) {
-        session->cancelled = 1;
-        return EXEC_STOP_CANCELLED;
-    }
-    if (session->deadline && now >= session->deadline) {
-        session->timed_out = 1;
-        return EXEC_STOP_TIMEOUT;
+    if (session->cancel_deadline || session->deadline) {
+        uint64_t now = host_now();
+        if (session->cancel_deadline && now >= session->cancel_deadline &&
+            (!session->deadline || session->cancel_deadline <= session->deadline)) {
+            session->cancelled = 1;
+            return EXEC_STOP_CANCELLED;
+        }
+        if (session->deadline && now >= session->deadline) {
+            session->timed_out = 1;
+            return EXEC_STOP_TIMEOUT;
+        }
     }
     return EXEC_STOP_NONE;
 }

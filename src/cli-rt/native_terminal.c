@@ -19,6 +19,7 @@ int native_terminal_signal(void) {
     return 0;
 }
 int native_terminal_take_signal(void) {
+    if (!interrupted) return 0;
     sigset_t blocked, saved;
     sigemptyset(&blocked);
     for (unsigned i = 0; i < sizeof(signals) / sizeof(signals[0]); i++)

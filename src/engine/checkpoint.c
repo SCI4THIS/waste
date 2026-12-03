@@ -637,6 +637,8 @@ static exec_status restore_memory(memory_snapshot *snapshot, exec_error *error) 
         memcpy(replacement.mappings, snapshot->mappings,
                (size_t)snapshot->mapping_count * sizeof(*replacement.mappings));
     }
+    uint64_t next_epoch = memory->fast_cache_epoch + 1u;
+    if (!next_epoch) next_epoch = 1u;
     exec_memory_release(memory);
     replacement.max_pages = snapshot->max_pages;
     replacement.virtual_max_pages = snapshot->virtual_max_pages;
@@ -644,6 +646,8 @@ static exec_status restore_memory(memory_snapshot *snapshot, exec_error *error) 
     replacement.is_64 = snapshot->is_64;
     replacement.is_shared = snapshot->is_shared;
     replacement.process_virtual_memory = snapshot->process_virtual_memory;
+    replacement.fast_byte_limit = 0;
+    replacement.fast_cache_epoch = next_epoch;
     *memory = replacement;
     return EXEC_OK;
 }
